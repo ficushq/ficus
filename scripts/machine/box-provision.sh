@@ -727,6 +727,543 @@ slice_dropin_dir() {
   fi
 }
 
+# --- Private /tmp per box -----------------------------------------------------
+#
+# Every box is a unix user on a shared host, so the host's world-writable
+# directories would be shared between boxes: names collide, and files written
+# with the default umask are readable by the others. Each box therefore gets
+# its own view of them, in the mount namespace of the unit that starts all of
+# its processes:
+#   system mode  ficus-box-<user>.service itself
+#   user mode    user@<uid>.service, through a root-owned drop-in: the box's
+#                manager, its server, every command and rootless Docker all
+#                descend from it, so Docker bind mounts of /tmp paths resolve
+#                to the same files the box's commands see
+#
+# /tmp and /var/tmp are bind mounts of directories under BOX_TMP_ROOT, not
+# PrivateTmp=, because systemd deletes a PrivateTmp when the unit stops and an
+# agent box's server stops after every idle window. BOX_TMP_ROOT and the box's
+# directory in it are root-only, and only the two leaves are writable (1777,
+# owned by root, like the real /tmp). They are deliberately NOT in the box's
+# home: systemd follows symlinks in a bind source, so a source path the box can
+# change could be pointed at another box's directory.
+#
+# A missing source directory keeps the unit from starting rather than letting it
+# fall back to the shared /tmp. Every unit with the settings requires
+# ficus-box-tmp@<user>.service, which runs outside the mounts before each start
+# and logs the missing directory; the mount error alone would only say "/tmp: No
+# such file or directory". The tmpfiles rule recreates it at boot,
+# and every provision does.
+#
+# Settings that do not work on this host must never cost a box its start, and a
+# slow host must never cost a box its private /tmp. Every provision tries them
+# on a throwaway unit (try_box_tmp) and tells three answers apart: they work,
+# this host refuses them, or it is unclear (a timeout, say).
+#
+# Not covered: a box user's cron jobs, which start from cron.service, and
+# /var/crash and /run/screen (docs/wiki/machines/runtime-provisioning.md).
+BOX_TMP_ROOT="/var/lib/ficus/box-tmp"
+BOX_TMP_DROPIN=50-ficus-box-tmp.conf
+# This run's result, for report_box_tmp:
+#   private                the box has its own directories
+#   private_until_restart  its running manager has them, but its unit does not
+#                          (refused, or not confirmed again yet): shared after
+#                          the next restart
+#   waiting                still shared; the next provision tries again
+#   failed                 still shared; not tried again until something changes
+BOX_TMP_STATE=private
+BOX_TMP_DETAIL=""
+# What the box's unit gets: the current settings, the ones last seen to work
+# for this box (proven), or none.
+BOX_TMP_USE=current
+
+BOX_TMP_GUARD=ficus-box-tmp@.service
+
+# One template for every box on the host. It is a oneshot that leaves nothing
+# behind, so it runs again before each start of a unit that requires it.
+render_box_tmp_guard() {
+  printf '%s\n' \
+    '[Unit]' \
+    "Description=Check that ${BOX_TMP_ROOT}/%i/tmp and var-tmp exist" \
+    'CollectMode=inactive-or-failed' \
+    'StartLimitIntervalSec=0' \
+    '' \
+    '[Service]' \
+    'Type=oneshot' \
+    "ExecStart=/bin/sh -c 'for d in tmp var-tmp; do [ -d \"${BOX_TMP_ROOT}/\$\$1/\$\$d\" ] || { echo \"${BOX_TMP_ROOT}/\$\$1/\$\$d is missing, so \$\$1 cannot start. The next Ficus provision of the box recreates it.\" >&2; exit 1; }; done' sh %i"
+}
+
+render_box_tmp_requirement() {
+  local guard="${BOX_TMP_GUARD/@/@${UNIX_USER}}"
+  printf '%s\n' "Requires=${guard}" "After=${guard}"
+}
+
+render_box_tmp_directives() {
+  local dir="${BOX_TMP_ROOT}/${UNIX_USER}"
+  # The options are passed to the kernel as written: systemd expands specifiers
+  # only in the path, so the percent sign must NOT be doubled.
+  printf '%s\n' \
+    "BindPaths=${dir}/tmp:/tmp" \
+    "BindPaths=${dir}/var-tmp:/var/tmp" \
+    'TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,size=50%' \
+    'TemporaryFileSystem=/run/lock:mode=1777,nosuid,nodev,noexec,size=5M' \
+    'PrivateIPC=yes'
+}
+
+# The cleanup Ubuntu applies to the real directories: /tmp is emptied at boot
+# and loses entries older than 30 days, /var/tmp is left alone.
+render_box_tmpfiles() {
+  local dir="${BOX_TMP_ROOT}/${UNIX_USER}"
+  printf '%s\n' \
+    "d ${BOX_TMP_ROOT} 0700 root root -" \
+    "d ${dir} 0700 root root -" \
+    "D ${dir}/tmp 1777 root root 30d" \
+    "d ${dir}/var-tmp 1777 root root -"
+}
+
+box_tmpfiles_path() { # BOX_USER
+  printf '%s/etc/tmpfiles.d/ficus-box-%s.conf' "${FICUS_HOST_ROOT}" "$1"
+}
+
+# Never without a uid: user@.service.d applies to every user on the host.
+user_manager_dropin_dir() {
+  local uid
+  uid="$(box_uid)" && [ -n "${uid}" ] || return 1
+  printf '%s/user@%s.service.d' "${SYSTEMD_SYSTEM_DIR}" "${uid}"
+}
+
+box_tmp_check_unit() {
+  printf 'ficus-box-tmp-check-%s.service' "${UNIX_USER}"
+}
+
+# What a refused attempt was made with. The same attempt is not repeated until
+# the settings, systemd or the boot change, so a host where it cannot work does
+# not restart a box's manager on every provision.
+box_tmp_fingerprint() {
+  {
+    render_box_tmp_guard
+    render_box_tmp_directives
+    systemctl --version 2>/dev/null | head -n 1
+    cat "${FICUS_HOST_ROOT}/proc/sys/kernel/random/boot_id" 2>/dev/null || true
+  } | sha256sum | cut -d' ' -f1
+}
+
+# Root-only records beside the directories: `proven` (the settings that last
+# worked for this box), `refused` (a fingerprint) and `restarts` (a fingerprint
+# and how many manager restarts with it stayed unclear).
+box_tmp_record() {
+  printf '%s%s/%s/%s' "${FICUS_HOST_ROOT}" "${BOX_TMP_ROOT}" "${UNIX_USER}" "$1"
+}
+
+write_box_tmp_record() { # NAME, content on stdin
+  "${SUDO[@]}" install -o root -g root -m 0600 /dev/stdin "$(box_tmp_record "$1")"
+}
+
+current_box_tmp_settings() {
+  echo '[Unit]'
+  render_box_tmp_requirement
+  echo '[Service]'
+  render_box_tmp_directives
+}
+
+box_tmp_settings() {
+  case "${BOX_TMP_USE}" in
+    current) current_box_tmp_settings ;;
+    proven) "${SUDO[@]}" cat "$(box_tmp_record proven)" ;;
+  esac
+}
+
+box_tmp_section() { # Unit|Service
+  box_tmp_settings | awk -v want="[$1]" '/^\[/ { section = $0; next } section == want'
+}
+
+# Puts what BOX_TMP_USE names on disk; the caller reloads.
+write_box_tmp_settings() {
+  local dropin
+  if [ "${UNIT_MODE}" = system ]; then
+    install_unit "$(user_home)"
+    return
+  fi
+  dropin="$(user_manager_dropin_dir)" || return 1
+  if [ "${BOX_TMP_USE}" = none ]; then
+    remove_user_manager_dropin "${dropin}"
+    return 0
+  fi
+  "${SUDO[@]}" install -d -m 0755 "${dropin}" || return 1
+  box_tmp_settings | "${SUDO[@]}" install -o root -g root -m 0644 /dev/stdin "${dropin}/${BOX_TMP_DROPIN}"
+}
+
+# The directories, their cleanup rule, the throwaway check unit and, for a
+# user-mode box, the manager's drop-in. Runs before the provision's reload,
+# which loads them, and so before linger can start a new box's manager.
+install_box_tmp() {
+  local root="${FICUS_HOST_ROOT}${BOX_TMP_ROOT}" leaf
+  for leaf in tmp var-tmp; do
+    if [ -e "$(box_tmpfiles_path "${UNIX_USER}")" ] && ! "${SUDO[@]}" test -d "${root}/${UNIX_USER}/${leaf}"; then
+      echo "box-provision.sh: NOTE ${BOX_TMP_ROOT}/${UNIX_USER}/${leaf} was missing, which keeps ${UNIX_USER} from starting; recreating it" >&2
+    fi
+  done
+  "${SUDO[@]}" mkdir -p "${root%/*}" "${FICUS_HOST_ROOT}/etc/tmpfiles.d" "${FICUS_HOST_ROOT}/run/systemd/system" || return 1
+  "${SUDO[@]}" install -d -o root -g root -m 0700 "${root}" "${root}/${UNIX_USER}" || return 1
+  "${SUDO[@]}" install -d -o root -g root -m 1777 "${root}/${UNIX_USER}/tmp" "${root}/${UNIX_USER}/var-tmp" || return 1
+  render_box_tmpfiles | "${SUDO[@]}" install -o root -g root -m 0644 /dev/stdin "$(box_tmpfiles_path "${UNIX_USER}")" || return 1
+  if [ "$("${SUDO[@]}" cat "$(box_tmp_record refused)" 2>/dev/null)" = "$(box_tmp_fingerprint)" ]; then
+    BOX_TMP_STATE=failed
+    BOX_TMP_DETAIL='this host refused the settings; not repeated until the settings, systemd or the boot change'
+    BOX_TMP_USE=none
+    [ "${UNIT_MODE}" = system ] || write_box_tmp_settings
+    return
+  fi
+  if [ "$(cat "${SYSTEMD_SYSTEM_DIR}/${BOX_TMP_GUARD}" 2>/dev/null)" != "$(render_box_tmp_guard)" ]; then
+    render_box_tmp_guard | install_shared_root_file "${SYSTEMD_SYSTEM_DIR}/${BOX_TMP_GUARD}" || return 1
+  fi
+  {
+    echo '[Unit]'
+    render_box_tmp_requirement
+    printf '%s\n' '[Service]' 'Type=exec' "User=${UNIX_USER}" 'ExecStart=/bin/sleep 60'
+    render_box_tmp_directives
+  } | "${SUDO[@]}" install -o root -g root -m 0644 /dev/stdin "${FICUS_HOST_ROOT}/run/systemd/system/$(box_tmp_check_unit)" || return 1
+  [ "${UNIT_MODE}" = system ] || write_box_tmp_settings
+}
+
+# $1 = a user@<uid>.service.d directory. Only our file: the directory may hold
+# an operator's own drop-in.
+remove_user_manager_dropin() {
+  [ -n "$1" ] || return 0
+  "${SUDO[@]}" rm -f "$1/${BOX_TMP_DROPIN}"
+  "${SUDO[@]}" rmdir "$1" 2>/dev/null || true
+}
+
+# A removed box's private directories. $1 = box user; its processes are gone.
+# Kept while a manager drop-in still names them: a Core older than this feature
+# removes a box without its drop-in, and a new box with the same uid then starts
+# through it until its next provision rewrites it.
+remove_box_tmp() {
+  [[ "$1" =~ ^box_[0-9a-f]{12}$ ]] || return 1
+  if grep -qsF -- "${BOX_TMP_ROOT}/$1/" "${SYSTEMD_SYSTEM_DIR}"/user@*.service.d/"${BOX_TMP_DROPIN}"; then
+    return 0
+  fi
+  "${SUDO[@]}" rm -f "$(box_tmpfiles_path "$1")"
+  "${SUDO[@]}" rm -rf --one-file-system "${FICUS_HOST_ROOT}${BOX_TMP_ROOT}/$1"
+}
+
+file_id() { # PATH
+  "${SUDO[@]}" stat -L -c '%d:%i' "$1" 2>/dev/null
+}
+
+# Whether process $1 sees the box's own /tmp: 0 yes, 1 no, 2 when that cannot be
+# read (the process is gone, systemd did not answer).
+process_tmp_private() {
+  local seen own
+  [[ "$1" =~ ^[1-9][0-9]*$ ]] || return 2
+  seen="$(file_id "${FICUS_HOST_ROOT}/proc/$1/root/tmp")" || return 2
+  own="$(file_id "${FICUS_HOST_ROOT}${BOX_TMP_ROOT}/${UNIX_USER}/tmp")" || return 2
+  [ "${seen}" = "${own}" ]
+}
+
+# Whether process $1 has every private setting, with the same three answers.
+# systemd only warns about a directive it does not know, so a unit that starts
+# proves nothing by itself.
+process_fully_private() {
+  local proc="${FICUS_HOST_ROOT}/proc/$1" seen host dir
+  process_tmp_private "$1" || return $?
+  seen="$(file_id "${proc}/root/var/tmp")" || return 2
+  host="$(file_id "${FICUS_HOST_ROOT}${BOX_TMP_ROOT}/${UNIX_USER}/var-tmp")" || return 2
+  [ "${seen}" = "${host}" ] || return 1
+  for dir in /dev/shm /run/lock; do
+    seen="$(file_id "${proc}/root${dir}")" || return 2
+    host="$(file_id "${FICUS_HOST_ROOT}${dir}")" || continue
+    [ "${seen}" != "${host}" ] || return 1
+  done
+  seen="$("${SUDO[@]}" readlink "${proc}/ns/ipc")" || return 2
+  host="$("${SUDO[@]}" readlink "${FICUS_HOST_ROOT}/proc/1/ns/ipc")" || return 2
+  [ "${seen}" != "${host}" ]
+}
+
+unit_main_pid() { # SYSTEM UNIT
+  "${SUDO[@]}" timeout --kill-after=5s 20s systemctl show -p MainPID --value "$1"
+}
+
+# Whether systemd itself says it could not apply a unit's settings: it failed
+# setting up the mounts or namespaces (exit status 226, NAMESPACE) or could not
+# load the unit. Any other failed start can have a passing cause.
+unit_refused() { # SYSTEM UNIT
+  local props
+  props="$("${SUDO[@]}" timeout --kill-after=5s 20s systemctl show -p ExecMainStatus -p LoadState "$1" 2>/dev/null)" || return 1
+  grep -qxE 'ExecMainStatus=226|LoadState=bad-setting' <<<"${props}"
+}
+
+# Try the settings on a unit nothing depends on. Runs after the reload that
+# loaded it. Returns 0 when they work, 1 when this host refuses them and 2 when
+# it stays unclear, with the reason in BOX_TMP_DETAIL.
+check_box_tmp() {
+  local unit rc=0 start=0
+  unit="$(box_tmp_check_unit)"
+  "${SUDO[@]}" timeout --kill-after=5s 20s systemctl start "${unit}" >&2 || start=$?
+  if [ "${start}" = 0 ]; then
+    process_fully_private "$(unit_main_pid "${unit}")" || rc=$?
+    case "${rc}" in
+      0) ;;
+      1) BOX_TMP_DETAIL='a test unit ran without some of the settings' ;;
+      *) BOX_TMP_DETAIL='the test unit could not be inspected' ;;
+    esac
+  elif [ "${start}" = 124 ] || [ "${start}" = 137 ]; then
+    rc=2
+    BOX_TMP_DETAIL='the test unit did not start in time'
+  elif unit_refused "${unit}"; then
+    rc=1
+    BOX_TMP_DETAIL='systemd could not apply the settings to a test unit'
+  else
+    rc=2
+    BOX_TMP_DETAIL='the test unit did not start, for a reason other than the settings'
+  fi
+  "${SUDO[@]}" timeout --kill-after=5s 20s systemctl stop "${unit}" >/dev/null 2>&1 || true
+  if [ "${rc}" != 0 ]; then
+    "${SUDO[@]}" timeout --kill-after=2s 10s systemctl reset-failed "${unit}" >/dev/null 2>&1 || true
+  fi
+  "${SUDO[@]}" rm -f "${FICUS_HOST_ROOT}/run/systemd/system/${unit}"
+  return "${rc}"
+}
+
+# This host refuses the settings: take them out of the box's unit, so that it
+# always starts, and remember not to try the same again.
+refuse_box_tmp() {
+  BOX_TMP_USE=none
+  box_tmp_fingerprint | write_box_tmp_record refused || return 1
+  "${SUDO[@]}" rm -f "$(box_tmp_record proven)" "$(box_tmp_record restarts)"
+  write_box_tmp_settings || return 1
+  reload_system_manager 'removing the private /tmp settings'
+}
+
+# Runs the trial and leaves the box's unit with settings it can start with.
+# BOX_TMP_TRIAL is then works, refused or unclear. Fails only when the unit
+# files could not be written or loaded.
+BOX_TMP_TRIAL=""
+try_box_tmp() {
+  local rc=0 current
+  current="$(current_box_tmp_settings)"
+  check_box_tmp || rc=$?
+  case "${rc}" in
+    0)
+      BOX_TMP_TRIAL=works
+      if [ "$("${SUDO[@]}" cat "$(box_tmp_record proven)" 2>/dev/null)" != "${current}" ]; then
+        printf '%s\n' "${current}" | write_box_tmp_record proven || return 1
+      fi
+      "${SUDO[@]}" rm -f "$(box_tmp_record refused)"
+      ;;
+    1)
+      BOX_TMP_TRIAL=refused
+      refuse_box_tmp
+      ;;
+    *)
+      # Nothing was learned, so nothing changes for the box: it keeps the
+      # settings that worked for it before, or stays without any.
+      BOX_TMP_TRIAL=unclear
+      if ! "${SUDO[@]}" test -s "$(box_tmp_record proven)"; then
+        BOX_TMP_USE=none
+      elif [ "$("${SUDO[@]}" cat "$(box_tmp_record proven)")" != "${current}" ]; then
+        BOX_TMP_USE=proven
+      else
+        return 0
+      fi
+      write_box_tmp_settings || return 1
+      reload_system_manager 'restoring the previous /tmp settings'
+      ;;
+  esac
+}
+
+# What a manager restart would stop although a reprovision leaves it running:
+# containers, and any service or scope the box user started in this manager
+# itself. Prints their names. Everything the sandbox server started (commands,
+# monitors, tmux, local apps) is in the server's own unit, which a reprovision
+# restarts anyway. Docker without containers, D-Bus and the GnuPG services
+# start again on demand. Fails when this cannot be read, so an unreadable slice
+# never counts as idle.
+box_manager_work() {
+  local uid manager units unit name
+  uid="$(box_uid)" || return 1
+  manager="${FICUS_HOST_ROOT}/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service"
+  [ -d "${manager}" ] || return 1
+  units="$("${SUDO[@]}" find "${manager}" -mindepth 1 -type d \( -name '*.service' -o -name '*.scope' \) -prune -print 2>/dev/null)" || return 1
+  while IFS= read -r unit; do
+    name="${unit##*/}"
+    case "${name}" in
+      '' | init.scope | "${USER_UNIT_NAME}" | "${USER_PROXY_NAME}" | docker.service | dbus.service | dbus-broker.service) continue ;;
+      gpg-agent.service | dirmngr.service | keyboxd.service) continue ;;
+    esac
+    grep -qx 'populated 0' "${unit}/cgroup.events" 2>/dev/null || printf '%s\n' "${name}"
+  done <<<"${units}"
+  # A transient timer, path or socket has no process, and is lost with the manager.
+  for unit in "${FICUS_HOST_ROOT}/run/user/${uid}/systemd/transient"/*.timer \
+    "${FICUS_HOST_ROOT}/run/user/${uid}/systemd/transient"/*.path \
+    "${FICUS_HOST_ROOT}/run/user/${uid}/systemd/transient"/*.socket; do
+    [ -e "${unit}" ] && printf '%s\n' "${unit##*/}"
+  done
+  return 0
+}
+
+# stop and start, not restart: in CI a restart hung while the new manager came
+# up. Whether the manager runs afterwards is for the caller to check.
+restart_user_manager() {
+  local uid
+  uid="$(box_uid)" || return 1
+  "${SUDO[@]}" timeout --kill-after=5s 60s systemctl stop "user@${uid}.service" || true
+  "${SUDO[@]}" timeout --kill-after=2s 10s systemctl reset-failed "user@${uid}.service" "user-runtime-dir@${uid}.service" >/dev/null 2>&1 || true
+  "${SUDO[@]}" timeout --kill-after=5s 60s systemctl start "user@${uid}.service"
+}
+
+# How many unclear restarts in a row are allowed before the settings count as
+# refused: each one stops and starts the box's manager twice.
+BOX_TMP_RESTART_LIMIT=3
+
+# Restart an existing box's manager so that it starts with the settings. When it
+# does not come up with them, go back to how it ran before; only a manager that
+# does not start without the settings either fails the provision.
+convert_user_manager() { # MANAGER UNIT
+  local rc=0 count=0 started=0 fingerprint saved
+  echo "box-provision.sh: restarting ${UNIX_USER}'s user manager to give it a private /tmp" >&2
+  if [ "${DEFER_SOCKET_START}" = true ]; then
+    # Core holds this socket closed: the new manager must not start it at
+    # boot. provision_box enables it again, without starting it.
+    run_as_box rm -f "$(user_home)/.config/systemd/user/sockets.target.wants/${USER_SOCKET_NAME}" || return 1
+  fi
+  restart_user_manager || started=$?
+  process_tmp_private "$(unit_main_pid "$1")" || rc=$?
+  # Only a manager that finished starting shows what the settings do. After a
+  # failed or timed-out start, the process can be the old one, or a new one that
+  # has not entered its mounts yet: systemd names it as soon as it is forked.
+  if [ "${rc}" = 1 ] && [ "${started}" != 0 ]; then rc=2; fi
+  if [ "${rc}" = 0 ]; then
+    "${SUDO[@]}" rm -f "$(box_tmp_record restarts)"
+    return 0
+  fi
+  if [ "${rc}" = 1 ] || unit_refused "$1"; then
+    BOX_TMP_STATE=failed
+    BOX_TMP_DETAIL='the user manager did not come up with the settings'
+    refuse_box_tmp || return $?
+  else
+    fingerprint="$(box_tmp_fingerprint)"
+    read -r saved count < <("${SUDO[@]}" cat "$(box_tmp_record restarts)" 2>/dev/null) || true
+    [ "${saved:-}" = "${fingerprint}" ] && [[ "${count:-}" =~ ^[0-9]+$ ]] || count=0
+    count=$((count + 1))
+    if [ "${count}" -ge "${BOX_TMP_RESTART_LIMIT}" ]; then
+      BOX_TMP_STATE=failed
+      BOX_TMP_DETAIL="the user manager did not come up in time with the settings in ${count} provisions"
+      refuse_box_tmp || return $?
+    else
+      BOX_TMP_STATE=waiting
+      BOX_TMP_DETAIL="the user manager did not come up in time with the settings (${count} of ${BOX_TMP_RESTART_LIMIT})"
+      printf '%s %s\n' "${fingerprint}" "${count}" | write_box_tmp_record restarts || return 1
+      BOX_TMP_USE=none
+      "${SUDO[@]}" rm -f "$(box_tmp_record proven)"
+      write_box_tmp_settings || return 1
+      reload_system_manager 'removing the private /tmp settings' || return $?
+    fi
+  fi
+  restart_user_manager
+}
+
+# User mode, after the reload and before linger. A new box's manager starts with
+# the drop-in. One that was already running keeps the mounts it started with, so
+# a box provisioned before this existed needs its manager restarted ONCE, and
+# that waits until it would stop nothing a reprovision leaves running (see
+# box_manager_work). The next provision, or a reboot, converts it.
+adopt_private_tmp() {
+  local uid work unit_manager rc=0
+  uid="$(box_uid)" || return 1
+  unit_manager="user@${uid}.service"
+  if [ "${BOX_TMP_STATE}" = failed ]; then
+    BOX_TMP_TRIAL=refused
+  else
+    try_box_tmp || return $?
+  fi
+  if ! "${SUDO[@]}" systemctl is-active --quiet "${unit_manager}"; then
+    # Failed starts, for instance over a missing directory, must not block the
+    # start that linger or sysu makes next.
+    ! "${SUDO[@]}" systemctl is-failed --quiet "${unit_manager}" ||
+      "${SUDO[@]}" timeout --kill-after=2s 10s systemctl reset-failed "${unit_manager}" "user-runtime-dir@${uid}.service" >/dev/null 2>&1 || true
+    # It starts with whatever its drop-in holds now.
+    [ "${BOX_TMP_USE}" = none ] && rc=1
+  else
+    process_tmp_private "$(unit_main_pid "${unit_manager}")" || rc=$?
+  fi
+  case "${BOX_TMP_TRIAL}:${rc}" in
+    refused:0) BOX_TMP_STATE=private_until_restart ;;
+    refused:*) BOX_TMP_STATE=failed ;;
+    unclear:0)
+      # After an earlier refusal the box has no proven settings to keep.
+      if [ "${BOX_TMP_USE}" = none ]; then
+        BOX_TMP_STATE=private_until_restart
+        BOX_TMP_DETAIL="${BOX_TMP_DETAIL}; the next provision tries again"
+      else
+        BOX_TMP_STATE=private
+        BOX_TMP_DETAIL=""
+      fi
+      ;;
+    *:0)
+      BOX_TMP_STATE=private
+      BOX_TMP_DETAIL=""
+      ;;
+    unclear:*) BOX_TMP_STATE=waiting ;;
+    works:1)
+      if ! work="$(box_manager_work)"; then work=unknown; fi
+      if [ -n "${work}" ]; then
+        BOX_TMP_STATE=waiting
+        # Unit names are the box user's text: one line, plain characters, bounded.
+        BOX_TMP_DETAIL="running=$(tr -c 'A-Za-z0-9@_.:\n-' '?' <<<"${work}" | cut -c1-80 | head -n 5 | paste -sd, -) count=$(wc -l <<<"${work}" | tr -d ' ')"
+      else
+        convert_user_manager "${unit_manager}" || return $?
+      fi
+      ;;
+    *)
+      BOX_TMP_STATE=waiting
+      BOX_TMP_DETAIL='the user manager could not be inspected'
+      ;;
+  esac
+  if [ "${BOX_TMP_STATE}" = private ]; then close_shared_tmp_entries; fi
+}
+
+# System mode, after the units and the reload, before the socket starts. The
+# caller restarts the server, which then runs with what the unit holds now.
+settle_system_box_tmp() {
+  [ "${BOX_TMP_STATE}" != failed ] || return 0
+  try_box_tmp || return $?
+  if [ "${BOX_TMP_TRIAL}" = refused ]; then
+    BOX_TMP_STATE=failed
+  elif [ "${BOX_TMP_USE}" = none ]; then
+    BOX_TMP_STATE=waiting
+  else
+    BOX_TMP_DETAIL=""
+    close_shared_tmp_entries
+  fi
+}
+
+# One line per provision; Core records the state on the box's row and logs any
+# state but private.
+report_box_tmp() {
+  echo "box-provision.sh: FICUS_BOX_TMP box=${UNIX_USER} state=${BOX_TMP_STATE}${BOX_TMP_DETAIL:+ ${BOX_TMP_DETAIL}}" >&2
+}
+
+# What the box left in the host's shared directories stays there (it no longer
+# sees it, and the host's own cleanup removes it), but closed to boxes that
+# still use them. Only top-level entries this user owns, and run AS the box
+# user, so nothing of another box can be touched. Never fatal.
+close_shared_tmp_entries() {
+  local dir uid
+  local -a dirs=()
+  for dir in /tmp /var/tmp /dev/shm /run/lock; do
+    [ -d "${FICUS_HOST_ROOT}${dir}" ] && dirs+=("${FICUS_HOST_ROOT}${dir}")
+  done
+  [ "${#dirs[@]}" -gt 0 ] && uid="$(box_uid)" || return 0
+  # From /: find -exec returns to the directory it started in, and the box user
+  # cannot enter root's home, where an SSH login starts. Its messages are
+  # dropped: they carry file names the box chose, and Core reads this stderr.
+  (cd / && run_as_box find "${dirs[@]}" -mindepth 1 -maxdepth 1 -uid "${uid}" \
+    ! -type l -perm /077 -exec chmod go-rwx -- {} +) >/dev/null 2>&1 ||
+    echo "box-provision.sh: NOTE could not close every old file of ${UNIX_USER} in the shared /tmp" >&2
+  return 0
+}
+
 # --- systemd-oomd backstop ----------------------------------------------------
 #
 # Floors and swap slow a runaway box down; systemd-oomd ends it. Under
@@ -928,10 +1465,11 @@ install_slice_limits() {
   "${SUDO[@]}" install -d -m 0755 "${dir}" || return 1
   printf '[Slice]\n%s\n' "${limits}" \
     | "${SUDO[@]}" install -o root -g root -m 0644 /dev/stdin "${dir}/50-ficus-box.conf" || return 1
-  # The port guard, the host floors and the user managers' Docker oomd policy
-  # reach systemd with the same daemon-reload.
+  # The port guard, the host floors, the private /tmp and the user managers'
+  # Docker oomd policy reach systemd with the same daemon-reload.
   install_port_guard || return 1
   install_host_memory_floors || return 1
+  install_box_tmp || return 1
   if [ "${WITH_DOCKER}" = true ]; then
     install_docker_oomd_dropin || return 1
   fi
@@ -945,6 +1483,8 @@ install_slice_limits() {
 # caller's single reload applies the deletion.
 remove_slice_limits() {
   "${SUDO[@]}" rm -rf "$(user_slice_dropin_dir)" "$(system_slice_dropin_dir)"
+  local manager_dropin
+  if manager_dropin="$(user_manager_dropin_dir)"; then remove_user_manager_dropin "${manager_dropin}"; fi
 }
 
 # --- Box port guard ----------------------------------------------------------
@@ -2045,6 +2585,7 @@ remove_box() {
     if box_slice_empty "${UNIX_USER}"; then
       stop_box_slice "${UNIX_USER}"
     fi
+    remove_box_tmp "${UNIX_USER}" || true
     release_box_lock_file
     return 0
   fi
@@ -2121,6 +2662,9 @@ remove_box() {
   "${SUDO[@]}" userdel -r "${UNIX_USER}" >/dev/null 2>&1 ||
     "${SUDO[@]}" userdel -rf "${UNIX_USER}" >/dev/null 2>&1 ||
     "${SUDO[@]}" userdel "${UNIX_USER}"
+  # Not archived, like the shared /tmp before it. Never fatal: a later
+  # provision's leftover cleanup retries it.
+  remove_box_tmp "${UNIX_USER}" || true
   # The one PID1 reload of this removal: it forgets the deleted units, links
   # and drop-ins. Never fatal: the account is already gone, and the next
   # provision's reload on this host applies the same deletions.
@@ -2278,9 +2822,10 @@ cleanup_removed_box_leftovers() {
   local -a candidates=()
   for path in "${lock_dir}"/ficus-box-box_*.lock "${SYSTEMD_SYSTEM_DIR}"/ficus-box-box_*.socket \
     "${SYSTEMD_SYSTEM_DIR}"/ficus-box-box_*.service "${SYSTEMD_SYSTEM_DIR}"/ficus-box-box_*.slice.d \
-    "${SYSTEMD_SYSTEM_DIR}"/*.wants/ficus-box-box_*; do
-    [[ "${path##*/}" =~ ^ficus-box-(box_[0-9a-f]{12})(\.lock|\.socket|\.service|-proxy\.service|\.slice\.d)$ ]] || continue
-    box="${BASH_REMATCH[1]}"
+    "${SYSTEMD_SYSTEM_DIR}"/*.wants/ficus-box-box_* "${FICUS_HOST_ROOT}${BOX_TMP_ROOT}"/box_* \
+    "${FICUS_HOST_ROOT}"/etc/tmpfiles.d/ficus-box-box_*.conf; do
+    [[ "${path##*/}" =~ ^(ficus-box-)?(box_[0-9a-f]{12})(\.lock|\.socket|\.service|-proxy\.service|\.slice\.d|\.conf)?$ ]] || continue
+    box="${BASH_REMATCH[2]}"
     [ -n "${live[${box}]:-}" ] || [ -n "${seen[${box}]:-}" ] && continue
     seen["${box}"]=1
     candidates+=("${box}")
@@ -2309,6 +2854,18 @@ cleanup_removed_box_leftovers() {
     [ -z "$(find "${dir}" -maxdepth 1 -name '*-ficus-box*.conf' -mmin "-${BOX_LEFTOVER_MIN_AGE_MINUTES}" 2>/dev/null)" ] || continue
     "${SUDO[@]}" rm -f "${dir}/50-ficus-box.conf" "${dir}/60-ficus-box-ports.conf"
     "${SUDO[@]}" rmdir "${dir}" 2>/dev/null || true
+    user_dropins=$((user_dropins + 1))
+    LEFTOVER_DROPINS=$((LEFTOVER_DROPINS + 1))
+    [ "${user_dropins}" -ge "${BOX_LEFTOVER_CLEANUP_LIMIT}" ] && break
+  done
+  # And their user@<uid>.service.d drop-ins, under the same age rule.
+  for dir in "${SYSTEMD_SYSTEM_DIR}"/user@*.service.d; do
+    [[ "${dir##*/}" =~ ^user@([0-9]+)\.service\.d$ ]] || continue
+    uid="${BASH_REMATCH[1]}"
+    [ "${uid}" -ge 1000 ] && [ -f "${dir}/${BOX_TMP_DROPIN}" ] || continue
+    box_uid_exists "${uid}" && continue
+    [ -z "$(find "${dir}/${BOX_TMP_DROPIN}" -mmin "-${BOX_LEFTOVER_MIN_AGE_MINUTES}" 2>/dev/null)" ] || continue
+    remove_user_manager_dropin "${dir}"
     user_dropins=$((user_dropins + 1))
     LEFTOVER_DROPINS=$((LEFTOVER_DROPINS + 1))
     [ "${user_dropins}" -ge "${BOX_LEFTOVER_CLEANUP_LIMIT}" ] && break
@@ -2441,6 +2998,7 @@ cleanup_removed_box() (
   remove_system_unit_files "${box}"
   [ -e "${prefix}.slice.d" ] && dropins=1
   "${SUDO[@]}" rm -rf "${prefix}.slice.d"
+  remove_box_tmp "${box}"
   rm -f "${path}"
   printf '%s %s %s\n' "${units}" "${dropins}" "${had_lock}"
 )
@@ -2882,13 +3440,18 @@ ensure_dirs() {
 # without its env. The user unit keeps `%h` byte-for-byte as it always was.
 render_unit() {
   local home="$1"
-  local -a unit
+  local -a unit box_tmp=() box_tmp_unit=()
+  local line
   if [ "${UNIT_MODE}" = "system" ]; then
+    # No mapfile: the dry run also runs under macOS's bash 3.2.
+    while IFS= read -r line; do box_tmp+=("${line}"); done < <(box_tmp_section Service)
+    while IFS= read -r line; do box_tmp_unit+=("${line}"); done < <(box_tmp_section Unit)
     unit=(
       '[Unit]'
       'Description=Ficus sandbox server'
       'After=network-online.target'
       'Wants=network-online.target'
+      ${box_tmp_unit[@]+"${box_tmp_unit[@]}"}
       ''
       '[Service]'
       'Type=simple'
@@ -2896,6 +3459,7 @@ render_unit() {
       "Group=${UNIX_USER}"
       "WorkingDirectory=${home}"
       "RuntimeDirectory=$(runtime_dir_name)"
+      ${box_tmp[@]+"${box_tmp[@]}"}
       "Environment=FICUS_BOX_PORT=${PORT}"
       'Environment=FICUS_BROWSER_SOCK=/run/ficus-browser/sock'
       "Environment=EXECUTOR_SOCKET=$(box_socket_file)"
@@ -3057,6 +3621,7 @@ reconcile_unit_mode() {
       "${SUDO[@]}" rm -f "${old_unit}" "$(user_socket_path "${home}")" "$(user_proxy_path "${home}")"
       sysu daemon-reload >/dev/null 2>&1 || true
       "${SUDO[@]}" rm -rf "$(user_slice_dropin_dir)"
+      remove_user_manager_dropin "$(user_manager_dropin_dir)"
       "${SUDO[@]}" loginctl disable-linger "${UNIX_USER}" >/dev/null 2>&1 || true
       # sysu starts the manager through PID1 when it is down, and no logind
       # session owns a manager started that way, so stop it explicitly rather
@@ -3184,6 +3749,7 @@ provision_box() {
     # is what keeps the service up; sysu reaches that manager without a session.
     # System mode deliberately has NO linger: skipping the per-box
     # `systemd --user` + dbus pair is the entire point (~13 MB each).
+    adopt_private_tmp || return $?
     "${SUDO[@]}" loginctl enable-linger "${UNIX_USER}"
   fi
 
@@ -3231,6 +3797,7 @@ provision_box() {
     sysu daemon-reload >/dev/null 2>&1 || true
   else
     reload_system_manager 'installing the units and limits' || return $?
+    settle_system_box_tmp || return $?
   fi
   # PID1 housekeeping runs only now, after the reload: a PID1 call before the
   # reload ticket would wait out any reload in progress and make this run miss
@@ -3273,6 +3840,7 @@ provision_box() {
     provision_docker
   fi
 
+  report_box_tmp
   echo "box-provision.sh: provisioned box ${UNIX_USER} (sandbox ${SANDBOX_ID}, port ${PORT}, unit-mode ${UNIT_MODE}, docker ${WITH_DOCKER})" >&2
 
   # Sole stdout line: the box user's useradd-assigned UID, so box-manager can bake

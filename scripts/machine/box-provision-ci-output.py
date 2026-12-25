@@ -8,7 +8,7 @@ Drain the pipe so only the existing producer deadline controls process lifetime.
 import re
 import sys
 
-LIMIT = 128 * 1024
+LIMIT = 160 * 1024
 head = bytearray()
 tail = b""
 window = b""

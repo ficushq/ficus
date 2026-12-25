@@ -56,6 +56,7 @@ import {
   recoverMigrationFencesOnce,
   restoreMachineFromReaping,
   clearBoxSyncedHashes,
+  recordBoxTmpIsolation,
   stampArtifactVersion,
   stampBoxSyncedHash,
   stampMachineEmptySinceIfDrained,
@@ -1788,6 +1789,24 @@ describe('stampArtifactVersion', () => {
     // Re-stamping an existing artifact updates only that key.
     await stampArtifactVersion(machine.id, 'server', 'v3')
     expect((await getMachine(machine.id))?.artifactVersions).toEqual({ server: 'v3', cli: 'v2' })
+  })
+})
+
+describe('recordBoxTmpIsolation', () => {
+  it('records the state on its own machine, and unknown for a provision on another one', async () => {
+    const source = await insertMachine(readyMachineValues('box-tmp-source'))
+    const target = await insertMachine(readyMachineValues('box-tmp-target'))
+    const sandboxId = `${prefix}-tmp-sb`
+    const box = await bindMachineBox({ sandboxId, machineId: source.id, unixUser: 'box' })
+    expect(box.tmpIsolation).toBeNull()
+
+    await recordBoxTmpIsolation(sandboxId, source.id, 'waiting')
+    expect((await getMachineBox(sandboxId))?.tmpIsolation).toBe('waiting')
+    await recordBoxTmpIsolation(sandboxId, source.id, 'private')
+    expect((await getMachineBox(sandboxId))?.tmpIsolation).toBe('private')
+
+    await recordBoxTmpIsolation(sandboxId, target.id, 'private')
+    expect((await getMachineBox(sandboxId))?.tmpIsolation).toBeNull()
   })
 })
 

@@ -44,6 +44,7 @@ import {
   parseListeningLoopbackPorts,
   parseBoxUid,
   parseLeftoverCleanup,
+  parseBoxTmpIsolation,
   parseMachineSnapshotOutput,
   parseStateDirFacts,
   pullPrivateArchive,
@@ -314,6 +315,24 @@ describe('output markers', () => {
     ).toBe(line)
     expect(parseLeftoverCleanup('box-provision.sh: provisioned box box_aaaaaaaaaaaa\n')).toBeNull()
     expect(parseLeftoverCleanup(`echo ${line}\n`)).toBeNull()
+  })
+
+  it('parses the /tmp state line from the script stderr', () => {
+    const line = 'box-provision.sh: FICUS_BOX_TMP box=box_aaaaaaaaaaaa state='
+    expect(parseBoxTmpIsolation(`box-provision.sh: NOTE x\n${line}private\nbox-provision.sh: provisioned\n`)).toEqual({
+      state: 'private',
+      detail: '',
+    })
+    expect(parseBoxTmpIsolation(`${line}waiting running=docker-1.scope count=1\n`)).toEqual({
+      state: 'waiting',
+      detail: 'running=docker-1.scope count=1',
+    })
+    expect(parseBoxTmpIsolation(`${line}private_until_restart why\n`)).toEqual({
+      state: 'private_until_restart',
+      detail: 'why',
+    })
+    expect(parseBoxTmpIsolation(`x ${line}private\n`)).toBeNull()
+    expect(parseBoxTmpIsolation('box-provision.sh: provisioned box box_aaaaaaaaaaaa\n')).toBeNull()
   })
 
   it('parses machine snapshot liveness and sections from the FICUS_ markers only', () => {
@@ -1097,6 +1116,39 @@ describe('ensureBox', () => {
     expect(cleared).toEqual(['sb-mig'])
     expect(order[0]).toBe('clear')
     expect(order).toEqual(['clear', 'provision', 'env'])
+  })
+
+  it('installBoxOnMachine records the reported /tmp state, and a failed write does not fail the provision', async () => {
+    const machine = makeMachine()
+    const recorded: unknown[][] = []
+    const install = (stderr: string, recordTmpIsolation: (...args: unknown[]) => Promise<void>) =>
+      installBoxOnMachine(
+        {
+          machine,
+          sandboxId: 'agent_tmp',
+          unixUser: boxUnixUser('agent_tmp'),
+          port: 50100,
+          role: 'agent',
+          env: {},
+          authToken: 'tok',
+        },
+        {
+          runner: { run: async () => ({ exitCode: 0, stdout: 'FICUS_BOX_UID=4321\n', stderr }) },
+          clearBoxSyncedHashes: async () => {},
+          recordTmpIsolation,
+        }
+      )
+    const record = async (...args: unknown[]) => void recorded.push(args)
+    await install('box-provision.sh: FICUS_BOX_TMP box=box_a state=waiting running=x.service count=1\n', record)
+    await install('box-provision.sh: FICUS_BOX_TMP box=box_a state=private\n', record)
+    await install('an older script says nothing\n', record)
+    expect(recorded).toEqual([
+      ['agent_tmp', machine.id, 'waiting'],
+      ['agent_tmp', machine.id, 'private'],
+    ])
+    await install('box-provision.sh: FICUS_BOX_TMP box=box_a state=failed why\n', async () => {
+      throw new Error('database unavailable')
+    })
   })
 
   // box-provision.sh exits 75 only when the box socket could not bind because

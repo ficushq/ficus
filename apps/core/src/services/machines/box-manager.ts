@@ -20,6 +20,7 @@ import {
   isStaleBoxRestart,
   finishBoxRestart as finishBoxRestartReal,
   clearBoxSyncedHashes as clearBoxSyncedHashesReal,
+  recordBoxTmpIsolation,
   deleteMachineBox as deleteMachineBoxReal,
   externalizeUnverifiedBoxStop as externalizeUnverifiedBoxStopReal,
   findUnverifiedStopRemnant as findUnverifiedStopRemnantReal,
@@ -424,6 +425,8 @@ export interface BoxManagerDeps {
    *  so file-sync re-pushes every asset onto the rebuilt box. Defaults to
    *  queries.ts's clearBoxSyncedHashes. */
   clearBoxSyncedHashes?: (sandboxId: string) => Promise<void>
+  /** Record on the row whether the box has its own /tmp (test seam). */
+  recordTmpIsolation?: (sandboxId: string, machineId: string, state: BoxTmpIsolation) => Promise<void>
   getMachineBox?: (sandboxId: string) => Promise<MachineBox | null>
   deleteMachineBox?: (sandboxId: string) => Promise<void>
   /** Fence a non-squad box whose removal is pending (default: queries.markBoxRemovalPending). */
@@ -683,6 +686,20 @@ export function parseBoxUid(stdout: string): number | null {
 export function parseLeftoverCleanup(stderr: string): string | null {
   const match = stderr.match(/^box-provision\.sh: FICUS_BOX_LEFTOVER_CLEANUP((?: [a-z_]+=[\w-]+)+)$/m)
   return match ? `FICUS_BOX_LEFTOVER_CLEANUP${match[1]}` : null
+}
+
+export type BoxTmpIsolation = 'private' | 'private_until_restart' | 'waiting' | 'failed'
+
+/**
+ * Whether the box has its own /tmp, from the one line box-provision.sh prints on
+ * stderr per provision, with the reason when it does not. Null when an older
+ * script printed none.
+ */
+export function parseBoxTmpIsolation(stderr: string): { state: BoxTmpIsolation; detail: string } | null {
+  const match = stderr.match(
+    /^box-provision\.sh: FICUS_BOX_TMP box=\S+ state=(private|private_until_restart|waiting|failed)(?: (.*))?$/m
+  )
+  return match ? { state: match[1] as BoxTmpIsolation, detail: match[2] ?? '' } : null
 }
 
 /** Serialize `env` to `KEY=value\n` lines, validating every entry. */
@@ -1280,6 +1297,26 @@ export async function installBoxOnMachine(opts: InstallBoxOpts, deps: BoxManager
       `machine ${machine.name} does not reserve the Ficus port range from its ephemeral ports; ` +
         `box sockets there can collide with outgoing connections (provisioning ${sandboxId} continued)`
     )
+  }
+
+  // Recorded on the row (machine detail returns it), so the boxes still on the
+  // machine's shared /tmp can be listed without reading logs.
+  const tmpIsolation = parseBoxTmpIsolation(provRes.stderr)
+  if (tmpIsolation) {
+    if (tmpIsolation.state !== 'private') {
+      log.warn(
+        `machine ${machine.name}: box ${sandboxId} ${
+          tmpIsolation.state === 'private_until_restart'
+            ? "goes back to the machine's shared /tmp when its user manager restarts "
+            : "still uses the machine's shared /tmp "
+        }` + `(${tmpIsolation.state}: ${tmpIsolation.detail})`
+      )
+    }
+    try {
+      await (deps.recordTmpIsolation ?? recordBoxTmpIsolation)(sandboxId, machine.id, tmpIsolation.state)
+    } catch (error) {
+      log.warn(`box ${sandboxId}: failed to record its /tmp state (${tmpIsolation.state}):`, error)
+    }
   }
 
   // box-provision reports the box user's useradd-assigned uid on stdout so we can

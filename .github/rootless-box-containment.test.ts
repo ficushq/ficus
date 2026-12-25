@@ -19,6 +19,7 @@ test('rootless box runtime proof runs on a disposable systemd VM in normal PR CI
   expect(run).toContain('timeout --kill-after=90s 10m')
   expect(run).toContain("grep -Fxq '5 real rootless containment phases passed'")
   expect(run).toContain("grep -Fxq '1 killed-daemon recovery phase passed'")
+  expect(run).toContain("grep -Fxq '1 private tmp phase passed'")
   expect(run.slice(run.indexOf('out=$(sudo'), run.indexOf('|| status=$?'))).not.toContain('GITHUB_STEP_SUMMARY')
   expect(run).not.toMatch(/sysctl.*(?:unprivileged_userns|apparmor)|continue-on-error|workflow_dispatch/)
 })
@@ -242,7 +243,7 @@ head -c 150000 /dev/zero | tr '\\0' b
     expect(result.stdout).toContain('FICUS_CI_PROVISION_OUTPUT_LIMIT')
     expect(result.stdout).toContain('FICUS_BOX_LOCK_TIMEOUT holder_pid=456')
     expect(result.stdout).toContain('FICUS_CI_PROVISION_EXIT status=0 capture_status=74')
-    expect(Buffer.byteLength(result.stdout)).toBeLessThan(140_000)
+    expect(Buffer.byteLength(result.stdout)).toBeLessThan(172_000)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

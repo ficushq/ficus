@@ -1408,7 +1408,7 @@ jobs:
           version=$(dpkg-query -W -f='${Version}' docker-ce)
           sudo timeout --kill-after=15s 180s apt-get update -qq
           sudo env DEBIAN_FRONTEND=noninteractive timeout --kill-after=15s 180s \
-            apt-get install -y -qq --no-install-recommends "docker-ce-rootless-extras=$version" uidmap slirp4netns dbus-user-session
+            apt-get install -y -qq --no-install-recommends "docker-ce-rootless-extras=$version" uidmap slirp4netns dbus-user-session openssh-server postgresql
       - name: Prove real daemon, shim and payload ancestry across recreation
         run: |
           set -euo pipefail
@@ -1420,7 +1420,7 @@ jobs:
           printf '%s\n' "$out"
           if (( status != 0 )); then
             # Keep the last (failed) provision record complete; earlier success
-            # records remain in job output. Its128KiB budget also fits the1MiB
+            # records remain in job output. Its 160 KiB budget also fits the 1 MiB
             # summary ceiling after HTML escaping. Before-provision failures
             # have no record, so retain their original fixture diagnostics.
             diagnostic=$(printf '%s\n' "$out" | awk '
@@ -1441,6 +1441,7 @@ jobs:
           fi
           grep -Fxq '5 real rootless containment phases passed' <<<"$out"
           grep -Fxq '1 killed-daemon recovery phase passed' <<<"$out"
+          grep -Fxq '1 private tmp phase passed' <<<"$out"
 
   # Managed BigBrain containment on a DISPOSABLE runner (never a shared or production host):
   # real toolkit install, root launcher, two vaults with their own accounts, loop mounts,
