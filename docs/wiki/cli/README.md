@@ -290,6 +290,8 @@ Choose the action by who should do the work each time:
 | `spawn_agent`        | A small self-contained check or chore. The fresh agent knows only its prompt.                   |
 | `create_work_stream` | A recurring deliverable that needs a flow, review or delivery.                                  |
 
+Scheduling an action needs the permission to do it directly: `inbox:write`, `agents:create` or `workstreams:create`. Squad workers can therefore schedule messages but not agents or work streams, and cannot trigger, enable or retime a schedule that starts them. The refusal names the missing permission. See [who can schedule what](../permissions.md#schedules).
+
 Two chores that suit `spawn_agent`: checking a couple of public web pages for a mention, and pruning stopped Docker containers. Each is a fixed set of steps that needs nobody's history, so a message that wakes the manager every week would only cost a turn. `ficus schedule create --help` lists the options each action needs.
 
 A schedule aimed at an agent is disabled permanently when that agent goes dormant, which flow workers do when their work stream ends. One sent with `--target-manager` resolves the squad's manager each time it fires, so it does not depend on the agent that created it. Consultants use that form because they may be short-lived.
