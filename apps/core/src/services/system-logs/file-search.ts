@@ -5,9 +5,9 @@ import { lineTimestamp, selectLines } from './search'
 import { type LogSearchRange, SystemLogProviderError } from './types'
 
 const PROBE_BYTES = 64 * 1024
-const BISECT_UNTIL_BYTES = 1024 * 1024
-/** Lines from stdout and stderr can reach the file slightly out of order, so read a little past the end. */
-const ORDER_SLACK_MS = 10_000
+/** The file is looked at in this many places, but not closer together than the minimum. */
+const MAX_SAMPLES = 256
+const MIN_SAMPLE_DISTANCE = 256 * 1024
 /** A log that shows no timestamp in this much text does not have them. */
 const MAX_BYTES_WITHOUT_TIMESTAMP = 8 * 1024 * 1024
 
@@ -22,17 +22,38 @@ async function timestampAfter(file: FileHandle, offset: number): Promise<string 
   return null
 }
 
-/** Bisect to an offset at or shortly before the first line of the range, so a large file is not read from its start. */
-async function findStart(file: FileHandle, size: number, since: string): Promise<number> {
-  let before = 0
-  let after = size
-  while (after - before > BISECT_UNTIL_BYTES) {
-    const middle = before + Math.floor((after - before) / 2)
-    const timestamp = await timestampAfter(file, middle)
-    if (timestamp !== null && timestamp < since) before = middle
-    else after = middle
+/**
+ * The part of the file to read for the range, so a large file is not read from
+ * its start. Timestamps mostly increase, but not where the server's clock was
+ * set back: times then occur twice, and a search that expects sorted lines
+ * misses one of the two places. So the part covers every sample in the range
+ * and every step back between two samples. The margin covers lines slightly
+ * out of order and steps back too short to show in the samples.
+ */
+export async function findPart(
+  file: FileHandle,
+  size: number,
+  since: string,
+  until: string
+): Promise<{ start: number; end: number }> {
+  const distance = Math.max(MIN_SAMPLE_DISTANCE, Math.ceil(size / MAX_SAMPLES))
+  let start = size
+  let end = 0
+  let previous = { offset: 0, timestamp: '' }
+  const include = (from: number, to: number) => {
+    start = Math.min(start, from)
+    end = Math.max(end, to)
   }
-  return before
+  for (let offset = 0; offset < size; offset += distance) {
+    const timestamp = await timestampAfter(file, offset)
+    if (timestamp === null) continue
+    const mayHoldRange = previous.timestamp <= until && timestamp >= since
+    if (mayHoldRange || timestamp < previous.timestamp) include(previous.offset, offset)
+    previous = { offset, timestamp }
+  }
+  if (previous.timestamp <= until) include(previous.offset, size)
+  const margin = 3 * distance
+  return { start: Math.max(start - margin, 0), end: Math.min(end + margin, size) }
 }
 
 /**
@@ -42,19 +63,17 @@ async function findStart(file: FileHandle, size: number, since: string): Promise
 export async function openFileRange(path: string, range: LogSearchRange): Promise<Readable> {
   const since = new Date(range.sinceMs).toISOString()
   const until = new Date(range.untilMs).toISOString()
-  const stopAfter = new Date(range.untilMs + ORDER_SLACK_MS).toISOString()
   const file = await open(path, 'r')
-  let size: number
-  let start: number
+  let part: { start: number; end: number }
   try {
-    size = (await file.stat()).size
-    start = await findStart(file, size, since)
+    const { size } = await file.stat()
+    if (size === 0) return Readable.from([])
+    part = await findPart(file, size, since, until)
   } finally {
     await file.close()
   }
-  if (size === 0) return Readable.from([])
 
-  const raw = createReadStream(path, { start, end: size - 1 })
+  const raw = createReadStream(path, { start: part.start, end: part.end - 1 })
   // Reported to the reader below; without a listener a file that vanishes now would end the API process.
   raw.on('error', () => {})
   let inRange: boolean | null = null
@@ -69,7 +88,6 @@ export async function openFileRange(path: string, range: LogSearchRange): Promis
       yield* selectLines(raw as AsyncIterable<Buffer>, (line) => {
         const timestamp = lineTimestamp(line)
         if (timestamp) {
-          if (timestamp > stopAfter) return 'stop'
           inRange = timestamp >= since && timestamp <= until
         } else if (inRange === null) {
           bytesWithoutTimestamp += line.length

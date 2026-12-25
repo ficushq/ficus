@@ -121,18 +121,15 @@ describe('system logs search options', () => {
 })
 
 describe('buildSystemLogsWsUrl', () => {
-  it('sends only the search options that were given, encoded and as typed', () => {
+  it('announces a search without putting any of it in the URL', () => {
     const url = buildSystemLogsWsUrl({
       apiUrl: 'http://localhost:3000',
       component: 'api',
       tail: 5,
       follow: false,
-      search: { since: '24h', until: undefined, grep: 'pool & freeze+|#1' },
+      search: { since: '24h', grep: 'pool' },
     })
-    const params = new URL(url).searchParams
-    expect(params.get('since')).toBe('24h')
-    expect(params.has('until')).toBe(false)
-    expect(params.get('grep')).toBe('pool & freeze+|#1')
+    expect(url).toBe('ws://localhost:3000/ws/system/logs?component=api&tailLines=5&follow=false&search=message')
   })
 
   it('builds ws URL from http API URL and clamps tail', () => {

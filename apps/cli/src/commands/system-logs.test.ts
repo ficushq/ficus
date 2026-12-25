@@ -14,6 +14,7 @@ const NO_PERMISSION = 'agent-token-without-system-logs'
 type Mode = 'tail' | 'search' | 'search-refused' | 'follow' | 'stream-fails' | 'server-error'
 let mode: Mode = 'tail'
 let lastRequest: URL | null = null
+let lastMessage: unknown = null
 let core: Server<URL>
 let tunnel: TCPSocketListener<TunnelState>
 let upgradeDroppingProxy: Server<undefined>
@@ -45,18 +46,27 @@ beforeAll(async () => {
           ws.close(4500, 'Log search failed')
           return
         }
-        const search = mode === 'search' ? { search: { since: '2026-12-25T00:00:00.000Z' } } : {}
-        ws.send(JSON.stringify({ type: 'info', message: 'Streaming system logs via file', ...search }))
+        if (mode === 'search') {
+          ws.send(JSON.stringify({ type: 'search-ready' }))
+          return
+        }
+        ws.send(JSON.stringify({ type: 'info', message: 'Streaming system logs via file' }))
         ws.send(new TextEncoder().encode('[worker] first line\n[worker] second line\n'))
         if (mode === 'stream-fails') {
           ws.send(JSON.stringify({ type: 'error', message: 'Worker log file is missing', code: 'TARGET_MISSING' }))
           ws.close(4500, 'Log stream failed')
-        } else if (mode === 'tail' || mode === 'search') {
+        } else if (mode === 'tail') {
           ws.send(JSON.stringify({ type: 'info', message: 'Tail complete' }))
           ws.close(1000, 'Tail complete')
         }
       },
-      message() {},
+      message(ws, data) {
+        lastMessage = JSON.parse(String(data))
+        const search = { since: '2026-12-25T00:00:00.000Z' }
+        ws.send(JSON.stringify({ type: 'info', message: 'Searching system logs via file', search }))
+        ws.send(new TextEncoder().encode('[worker] first line\n[worker] second line\n'))
+        ws.close(1000, 'Search complete')
+      },
     },
   })
 
@@ -119,6 +129,7 @@ afterAll(() => {
 afterEach(() => {
   mode = 'tail'
   lastRequest = null
+  lastMessage = null
 })
 
 function capture() {
@@ -210,13 +221,14 @@ describe('streamSystemLogs through the sandbox tunnel', () => {
 describe('streamSystemLogs search', () => {
   const searching = () => ({ ...opts(tunnelUrl(), GOOD), search: { since: '24h', grep: 'line' } })
 
-  it('prints the matches of a server that searches', async () => {
+  it('sends the search as a message, not in the URL, and prints the matches', async () => {
     mode = 'search'
-    const { out, deps } = capture()
+    const { out, err, deps } = capture()
     await streamSystemLogs(searching(), deps)
     expect(out.join('')).toBe('[worker] first line\n[worker] second line\n')
-    expect(lastRequest?.searchParams.get('since')).toBe('24h')
-    expect(lastRequest?.searchParams.get('grep')).toBe('line')
+    expect(lastMessage).toEqual({ type: 'search', since: '24h', grep: 'line' })
+    expect(lastRequest?.search).toBe('?component=worker&tailLines=5000&follow=false&search=message')
+    expect(err.join('')).toBe('\x1b[33m[Searching system logs via file]\x1b[0m\n')
   })
 
   it('gives the reason a search was refused, once', async () => {
@@ -228,7 +240,7 @@ describe('streamSystemLogs search', () => {
     expect(err.join('')).not.toContain('already')
   })
 
-  it('fails instead of printing the plain tail of an older server that ignores the options', async () => {
+  it('fails instead of printing the plain tail of an older server that does not ask for the search', async () => {
     const { out, deps } = capture()
     expect(await failureOf(streamSystemLogs(searching(), deps))).toContain('does not support --since')
     expect(out).toEqual([])

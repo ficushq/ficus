@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, open, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openFileRange } from './file-search'
+import { findPart, openFileRange } from './file-search'
 
 let dir: string
 beforeAll(async () => {
@@ -45,6 +45,81 @@ describe('openFileRange', () => {
     expect(await range(log, '2026-12-24T00:00:00Z', '2026-12-24T00:00:00Z')).toBe(line(0))
     expect(await range(log, '2026-12-26T00:00:00Z', '2026-12-27T00:00:00Z')).toBe('')
   })
+
+  test('reads only a small part of a large file', async () => {
+    const start = Date.parse('2026-12-24T00:00:00Z')
+    const path = join(dir, 'large.log')
+    const line = (second: number) => `${new Date(start + second * 1000).toISOString()} ${'x'.repeat(975)}\n`
+    await writeFile(path, Array.from({ length: 30_000 }, (_, second) => line(second)).join(''))
+    const file = await open(path)
+    try {
+      const { size } = await file.stat()
+      const part = await findPart(file, size, '2026-12-24T04:00:00.000Z', '2026-12-24T04:00:10.000Z')
+      expect(part.start).toBeLessThan(size * 0.48)
+      expect(part.end).toBeGreaterThan(size * 0.48)
+      expect(part.end - part.start).toBeLessThan(size / 10)
+    } finally {
+      await file.close()
+    }
+  })
+
+  // Each case lists stretches of log as [first second, last second]; a stretch starting lower is a clock set back.
+  test.each([
+    [
+      'a long way',
+      [
+        [0, 30_000],
+        [10_000, 40_000],
+      ],
+    ],
+    [
+      'a little',
+      [
+        [0, 25_100],
+        [24_900, 40_000],
+      ],
+    ],
+    [
+      'just after the range began',
+      [
+        [0, 25_020],
+        [5_000, 40_000],
+      ],
+    ],
+    [
+      'while the log was past the range',
+      [
+        [0, 40_000],
+        [24_000, 25_030],
+      ],
+    ],
+    [
+      'after running ahead for a while',
+      [
+        [0, 10_000],
+        [30_000, 38_000],
+        [10_000, 40_000],
+      ],
+    ],
+  ] as Array<[string, Array<[number, number]>]>)(
+    'misses nothing when the clock was set back %s',
+    async (_, stretches) => {
+      const start = Date.parse('2026-12-24T00:00:00Z')
+      const filler = 'x'.repeat(450)
+      const [since, until] = [25_000, 25_050]
+      const all: string[] = []
+      const expected: string[] = []
+      for (const [first, last] of stretches) {
+        for (let second = first; second <= last; second++) {
+          const line = `${new Date(start + second * 1000).toISOString()} [a] ${all.length} ${filler}\n`
+          all.push(line)
+          if (second >= since && second <= until) expected.push(line)
+        }
+      }
+      const iso = (second: number) => new Date(start + second * 1000).toISOString()
+      expect(await range(all.join(''), iso(since), iso(until))).toBe(expected.join(''))
+    }
+  )
 
   test('returns nothing for an empty file', async () => {
     expect(await range('', '2026-12-24T00:00:00Z', '2026-12-25T00:00:00Z')).toBe('')

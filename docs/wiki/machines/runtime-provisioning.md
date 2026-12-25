@@ -612,7 +612,11 @@ there, and what a reprovision's restart of the server does to it:
 | Agent commands, terminals     | Nothing. They do not use tmux, and what they leave in the background stays in the unit.                          | They end. For a planned reprovision Core first refuses new commands and drains running ones.        |
 | A person's or an agent's tmux | The whole pane.                                                                                                  | A pane ends with its tmux server if that runs in the unit. A process that detached from it runs on. |
 
-The scope's name does not tell these apart, so provisioning looks at what really
+A monitor's helpers are in the scope only if tmux moved the pane before the
+launcher started them. On a quiet machine they can start first, and then they
+stay in the server's unit and end with it.
+
+The scope's name does not tell whose it is, so provisioning looks at what really
 happens. When tmux scopes are all that is left to wait for, it stops the
 server's unit and its socket first, as the restart after every provision would,
 and gives the scopes 12 seconds to empty. If they do, the box switches. If one

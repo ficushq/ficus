@@ -12,6 +12,12 @@
 
 `ficus system logs` without a search option returns the newest `--tail` lines per component, at most 5,000. On a busy instance that is only minutes; search a time range to look further back.
 
+Core logs warnings and errors to stderr, and every provider shows both outputs of a process:
+
+- `systemd` and `k8s` get them from one log, which already has both in order. `file` shows whatever the configured file receives, so the supervisor must send stdout and stderr to the same file.
+- `docker logs` prints the container's stderr on its own stderr. Core runs it with both outputs on one pipe, which keeps Docker's order, and with `--timestamps`, which it takes off again. Docker's own messages carry no timestamp, so they are reported as errors and never shown as log lines. The line limit covers both outputs together.
+- `pm2` keeps two files and prints the newest lines of one after those of the other. Core holds these lines back for up to a second, puts them in the order of their own timestamps and keeps the newest `--tail`. Live lines follow as they arrive, so the order between stdout and stderr is approximate there, and everywhere when `LOG_TIMESTAMPS` is off.
+
 Native local launchd and systemd-user installs intentionally set `FICUS_SYSTEM_LOG_PROVIDER=file` and point both component targets at `~/.ficus/logs/ficus[-<label>]-api.log` and `~/.ficus/logs/ficus[-<label>]-worker.log`; each supervisor sends stdout and stderr to the same private component file. Hosted systemd installs remain journal-backed.
 
 There is no auto-detection beyond the pm2 fallback: a systemd install shows "unavailable" until `FICUS_SYSTEM_LOG_PROVIDER=systemd` is present in the service environment. The setup toolkit writes it into the generated `.env`; installs created before that line existed add it to `<dest>/.env` manually and restart `ficus-api`/`ficus-worker`.
@@ -54,7 +60,7 @@ ficus system logs -c api --since 24h --grep 'pool.*(freeze|stall)'
 ficus system logs --since 2026-12-25T08:00Z --until 2026-12-25T09:00Z -t 5000
 ```
 
-`--since`, `--until` and `--grep` are query parameters (`since`, `until`, `grep`) of the same `GET /ws/system/logs` request, with the same `system:logs` permission. They need `follow=false`; the CLI sets it. The server reads the whole range, filters it, and only then applies the line limit, so the newest `--tail` matching lines are returned together with the number of all lines that matched. The code is in `apps/core/src/services/system-logs/search.ts`.
+A search uses the same `GET /ws/system/logs` WebSocket and the same `system:logs` permission as a tail. The server reads the whole range, filters it, and only then applies the line limit, so the newest `--tail` matching lines are returned together with the number of all lines that matched. The code is in `apps/core/src/services/system-logs/search.ts`.
 
 - **Times** are a duration before now (`90s`, `30m`, `24h`, `7d`) or an ISO time. An ISO time without a zone is UTC, like the timestamps in the logs. The server resolves them against its own clock. Without `--since`, the 24 hours before the end are searched.
 - **The pattern** is an extended regular expression (`grep -E`), case-sensitive and matched per line. A separate `grep` process receives it as one argument; no shell is involved, and a slow pattern cannot block the API. Back-references and repeat counts such as `{3}` are refused, because they can take very long or use a lot of memory.
@@ -69,17 +75,21 @@ ficus system logs --since 2026-12-25T08:00Z --until 2026-12-25T09:00Z -t 5000
 | Searches at a time | One per caller and API process; a second one is refused, not queued                        |
 | Pattern length     | 256 characters                                                                             |
 
+The CLI connects with `follow=false&search=message`, the server answers `{"type":"search-ready"}`, and the CLI sends `{"type":"search","since":…,"until":…,"grep":…}` as its first message, within 10 seconds. The pattern is not part of the URL because a reverse proxy may record URLs. The caller waits for `search-ready` because messages that arrive while a device token is still being checked are dropped.
+
 A search does not use the database. It ends, with every process it started, when the caller disconnects. The lines are the ones a tail shows: Core's logger redacts secrets before it writes them. The pattern is never written to the log, where it could expose a secret and would match the next search for it.
 
-| Provider  | How the range is read                                                                                                                                                                               |
-| --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `systemd` | `journalctl --since --until`. Retention is the journal's.                                                                                                                                           |
-| `file`    | By the timestamp at the start of each line; lines without one (stack traces) belong to the line above. It needs `LOG_TIMESTAMPS` left on, and does not read rotated files, only the configured one. |
-| `docker`  | `docker logs --since --until`, with the container's stdout and stderr. The order between the two is approximate.                                                                                    |
-| `k8s`     | The pod log API from the start time; the end is applied by Core. It returns only what the kubelet still holds for the current container, not earlier restarts.                                      |
-| `pm2`     | Not supported; the command says so. PM2 can only show the newest lines.                                                                                                                             |
+| Provider  | How the range is read                                                                                                                                                                                                          |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `systemd` | `journalctl --since --until`. Retention is the journal's.                                                                                                                                                                      |
+| `file`    | By the timestamp at the start of each line; lines without one (stack traces) belong to the line above. It needs `LOG_TIMESTAMPS` left on, and does not read rotated files, only the configured one. See below for large files. |
+| `docker`  | `docker logs --since --until`, with the container's stdout and stderr. The order between the two is approximate.                                                                                                               |
+| `k8s`     | The pod log API from the start time; the end is applied by Core. It returns only what the kubelet still holds for the current container, not earlier restarts.                                                                 |
+| `pm2`     | Not supported; the command says so. PM2 can only show the newest lines.                                                                                                                                                        |
 
-An older server ignores the search parameters. The CLI notices that the server did not confirm the search and fails, instead of printing the newest lines as if they were the result.
+**Large files and clock changes.** The `file` provider does not read a large file from its start. It reads the timestamp in up to 256 evenly spaced places and then only the part that can hold the range. Where the server's clock was set back, the same times occur twice in the file. The samples show this, and the part then covers both places, so the search is complete but reads more. Only a jump that begins and ends between two neighbouring samples (1/256 of the file, at least 256 KB) can stay unnoticed, and only when the lines it misplaced are far from the rest of the range.
+
+**Versions.** An older CLI puts `since`, `until` and `grep` in the URL. That still works, and Core redacts `grep` in its own request log, but a proxy may record it; update the CLI to avoid that. An older server does not ask for the search. The CLI notices this and fails with a message to update the server, instead of printing the newest lines as if they were the result.
 
 ## CLI connection failures
 
