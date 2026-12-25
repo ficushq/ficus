@@ -610,20 +610,20 @@ tmux_scopes() {
     done <"$scope/cgroup.procs"
   done 2>/dev/null
 }
-# As Core starts one, again until tmux moved the launcher before it had started
-# its helpers: which of the two comes first is a race.
+# As Core starts one. On a busy machine the launcher starts its helpers before
+# Core's command has moved it back out of tmux's scope; this VM is mostly too
+# quick for that, so the command pauses once just before that move.
 start_monitor() {
-  for _ in $(seq 1 20); do
-    in_server "$(monitor_command launch.sh)" >/dev/null
-    sleep 1
-    if tmux_scopes | grep '/monitors/.*/run\.sh' >/dev/null; then
-      check 'the monitor runs' "$(probe_monitor)" ''
-      return 0
-    fi
-  done
-  echo 'CHECK FAILED: no monitor left a process in a tmux scope' >&2
-  tmux_scopes >&2
-  return 1
+  local launch before='    # Out of the creating command'
+  launch="$(monitor_command launch.sh)"
+  check 'fixture: the launch command has the place to pause at' "$(grep -c "^$before" <<<"$launch")" 1
+  in_server "$(sed "s/^$before/    sleep 1\n&/" <<<"$launch")" >/dev/null
+  if ! tmux_scopes | grep '/monitors/.*/run\.sh' >/dev/null; then
+    echo 'CHECK FAILED: the monitor left no process in a tmux scope' >&2
+    { tmux_scopes; userctl list-units --no-pager --type=scope; userctl show-environment | grep -E '^(DBUS|XDG_RUNTIME)'; cat "/home/$BOX/${MONITOR_DIR_NAME#@HOME@/}/logs/current.log"; } >&2 || true
+    return 1
+  fi
+  check 'the monitor runs' "$(probe_monitor)" ''
 }
 restart_server() { userctl restart ficus-sandbox-server.service; } # as Core does after each provision
 manager_pid() { systemctl show -p MainPID --value "user@$uid.service"; }
@@ -640,6 +640,10 @@ assert_tmux_scopes() {
   timeout --kill-after=5s 60s systemctl start "user@$uid.service"
   manager="$(manager_pid)"
   restart_server
+
+  in_server "tmux -L probe new-session -d 'sleep 902'; sleep 1"
+  check 'fixture: this tmux puts panes into scopes' "$(tmux_scopes | grep -c 'sleep 902')" 1
+  in_server 'tmux -L probe kill-server'
 
   # A process a person started in tmux that survives its tmux server, as it
   # survives a reprovision: the box waits for it, and for nothing else.
