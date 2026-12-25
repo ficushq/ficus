@@ -1,7 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
 import { eq, inArray, notInArray, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
-import type { AgentStatus, MessageSearchQuery, SquadMessageSearchResponse } from '@ficus/shared'
+import {
+  MESSAGE_SEARCH_INCOMPLETE_CODE,
+  type AgentStatus,
+  type MessageSearchQuery,
+  type SquadMessageSearchResponse,
+} from '@ficus/shared'
 import { agentsRouter } from './agents'
 import { squadsRouter } from './squads'
 import { identityMiddleware } from '../middleware/identity'
@@ -201,6 +206,25 @@ describe('GET /api/squads/:id/messages/search', () => {
       }),
     ])
   })
+
+  it('tells such a CLI when the search is unfinished instead of answering with a short array', async () => {
+    let listings = 0
+    let scans = 0
+    // Listing the whole history times out, the recent part is searched, and nothing older answers.
+    setDatabaseQueryObserverForTest((statement) => {
+      const failed = statement.includes('row_number()')
+        ? ++listings === 1 || scans > 0
+        : statement.includes('ilike') && ++scans > 1
+      if (failed) throw Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' })
+    })
+    try {
+      const res = await search(squad.id, admin.token, { q: 'needle' })
+      expect(res.status).toBe(422)
+      expect(((await res.json()) as { code: string }).code).toBe(MESSAGE_SEARCH_INCOMPLETE_CODE)
+    } finally {
+      setDatabaseQueryObserverForTest(undefined)
+    }
+  })
 })
 
 describe('squad search shows only what the caller could read one conversation at a time', () => {
@@ -215,6 +239,22 @@ describe('squad search shows only what the caller could read one conversation at
       expect(one.status).toBe(200)
     }
     expect((await search(otherSquad.id, worker.token, { q: 'needle', in: 'all' })).status).toBe(403)
+  })
+
+  it('refuses a worker and a manager the search of a connected squad', async () => {
+    const manager = await createAgent('manager', { agentTypeId: 'manager' })
+    await squad.addRelationship(otherSquad.id, 'collaborates')
+    await otherSquad.addRelationship(squad.id, 'collaborates')
+    try {
+      for (const agent of [byName.get('live')!, manager]) {
+        const { token } = await createTestAgentToken({ agentId: agent.id, squadId: squad.id })
+        expect((await search(squad.id, token, { q: 'needle', in: 'all' })).status).toBe(200)
+        expect((await search(otherSquad.id, token, { q: 'needle', in: 'all' })).status).toBe(403)
+      }
+    } finally {
+      await squad.removeRelationship(otherSquad.id)
+      await otherSquad.removeRelationship(squad.id)
+    }
   })
 
   it('needs agents:read in the squad, exactly like the agent search', async () => {
@@ -307,7 +347,8 @@ describe('a search is bounded', () => {
     )
   })
 
-  it('gives up with a timeout error, soon after its budget, when the database does not answer', async () => {
+  /** Run `check` while every read of `messages` waits for a lock. */
+  async function whileMessagesAreLocked(check: () => Promise<void>) {
     let release = () => {}
     const held = new Promise<void>((resolve) => (release = resolve))
     let locked = () => {}
@@ -319,11 +360,7 @@ describe('a search is bounded', () => {
     })
     await ready
     try {
-      const bounds = { statementTimeoutMs: 50, budgetMs: 100 }
-      const agentId = byName.get('live')!.id
-      await expect(searchAgentMessages(agentId, query({ q: 'needle' }), bounds)).rejects.toBeInstanceOf(
-        MessageSearchTimeoutError
-      )
+      await check()
     } finally {
       release()
       await blocker
@@ -331,5 +368,41 @@ describe('a search is bounded', () => {
     // The timeout was local to the search's transactions: the pool is usable and unbounded again.
     const [row] = await db.execute<{ timeout: string }>(sql`select current_setting('statement_timeout') as timeout`)
     expect(row!.timeout).toBe('0')
+  }
+
+  it('gives up with a timeout error, soon after its budget, when the database does not answer', () =>
+    whileMessagesAreLocked(async () => {
+      const bounds = { statementTimeoutMs: 50, budgetMs: 100 }
+      const outcome = await searchAgentMessages(byName.get('live')!.id, query({ q: 'needle' }), bounds).catch(
+        (error: unknown) => error
+      )
+      expect(outcome).toBeInstanceOf(MessageSearchTimeoutError)
+    }))
+
+  it('cuts off a message list with a search filter when the database does not answer', () =>
+    whileMessagesAreLocked(async () => {
+      const outcome = await byName
+        .get('live')!
+        .listMessages({ search: 'needle', searchTimeoutMs: 50 })
+        .catch((error: unknown) => error)
+      expect(outcome).toBeInstanceOf(MessageSearchTimeoutError)
+    }))
+
+  it('bounds both the page and the count of a filtered list, and leaves other lists alone', async () => {
+    const live = byName.get('live')!
+    const timeouts = async (options: Parameters<Agent['listMessages']>[0]) => {
+      const set: unknown[] = []
+      setDatabaseQueryObserverForTest((statement, params) => {
+        if (statement.includes('statement_timeout')) set.push(params[0])
+      })
+      try {
+        await live.listMessages(options)
+      } finally {
+        setDatabaseQueryObserverForTest(undefined)
+      }
+      return set
+    }
+    expect(await timeouts({ search: 'needle', searchIn: 'tools', limit: 5 })).toEqual(['5000', '5000'])
+    expect(await timeouts({ limit: 5 })).toEqual([])
   })
 })

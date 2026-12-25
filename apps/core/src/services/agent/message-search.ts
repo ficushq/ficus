@@ -202,6 +202,26 @@ async function searchStatement<T>(timeoutMs: number, run: (tx: DbTx) => Promise<
   })
 }
 
+/**
+ * Statement timeout for message listing with a `search` filter. A list page and its count each match the whole
+ * conversation in one statement and cannot stop with a cursor, so this is the time a sliced search gets in
+ * total, not per statement: over ten times what a conversation of 25,000 messages took (about 0.3 s).
+ */
+const LIST_SEARCH_TIMEOUT_MS = SEARCH_BUDGET_MS
+
+/** Run one statement of a message listing that has a `search` filter, bounded like a search statement. */
+export async function listSearchStatement<T>(
+  run: (tx: DbTx) => Promise<T>,
+  timeoutMs = LIST_SEARCH_TIMEOUT_MS
+): Promise<T> {
+  try {
+    return await searchStatement(timeoutMs, run)
+  } catch (error) {
+    if (isStatementTimeout(error)) throw new MessageSearchTimeoutError('message search timed out', { cause: error })
+    throw error
+  }
+}
+
 /** Whether Postgres cancelled the statement for its timeout, rather than because nobody waits for it any more. */
 const isStatementTimeout = (error: unknown) =>
   getPostgresError(error)?.code === '57014' && currentQueryCancellationScope()?.state !== 'abandoned'

@@ -67,7 +67,7 @@ import { AGENT_TOKEN_PREFIX } from '../services/auth/token-prefixes'
 import * as pendingDelivery from '../services/agent/pending-delivery'
 import { maintenanceStore } from '../services/maintenance/store'
 import { decodeMessageCursor, encodeMessageCursor, InvalidMessageCursorError } from '../services/agent/message-cursor'
-import { logMessageSearch, messageSearchCondition } from '../services/agent/message-search'
+import { listSearchStatement, logMessageSearch, messageSearchCondition } from '../services/agent/message-search'
 import * as lifecycle from '../services/agent/lifecycle'
 import { withoutDelta } from '../services/execution/usage-delta'
 import { mapMessage } from './message-mapper'
@@ -249,6 +249,8 @@ export interface ListMessagesOptions {
   search?: string
   /** Where `search` looks: message text (default), tool calls and results, or both. */
   searchIn?: MessageSearchScope
+  /** Test seam: how long each statement may run when `search` is set. */
+  searchTimeoutMs?: number
   /** Include rows an edit of the latest message replaced. They are hidden from history by default. */
   includeReplaced?: boolean
   /** Skip the totalCount query on the first page (totalCount is then 0, as on later pages). */
@@ -1149,24 +1151,28 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         )!
       )
 
-    // Build query
-    let query = db
-      .select()
-      .from(messages)
-      .where(and(...conditions))
-      .orderBy(desc(messages.createdAt), desc(messages.enqueueOrder))
-      .$dynamic()
+    // A search filter is unindexed matching, so its statements may hold a connection only for a bounded time.
+    const read = <T>(run: (executor: Pick<typeof db, 'select'>) => Promise<T>): Promise<T> =>
+      options?.search ? listSearchStatement(run, options.searchTimeoutMs) : run(db)
 
-    // Apply limit+1 to detect hasMore, or fetch all if no limit
     const limit = options?.limit
-    if (limit !== undefined) {
-      query = query.limit(limit + 1)
-    }
-    if (options?.offset) {
-      query = query.offset(options.offset)
-    }
+    const results = await read(async (executor) => {
+      let query = executor
+        .select()
+        .from(messages)
+        .where(and(...conditions))
+        .orderBy(desc(messages.createdAt), desc(messages.enqueueOrder))
+        .$dynamic()
 
-    const results = await query
+      // Apply limit+1 to detect hasMore, or fetch all if no limit
+      if (limit !== undefined) {
+        query = query.limit(limit + 1)
+      }
+      if (options?.offset) {
+        query = query.offset(options.offset)
+      }
+      return query
+    })
 
     const hasMore = limit !== undefined && results.length > limit
     const pageMessages = hasMore ? results.slice(0, limit) : results
@@ -1175,10 +1181,12 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
     // the messages matching the active filters (role, time range, search), not the whole conversation.
     let totalCount = 0
     if (!options?.cursor && !options?.beforeId && !options?.offset && !options?.skipCount) {
-      const [countResult] = await db
-        .select({ count: sql<number>`count(*)::int` })
-        .from(messages)
-        .where(and(...filterConditions))
+      const [countResult] = await read(async (executor) =>
+        executor
+          .select({ count: sql<number>`count(*)::int` })
+          .from(messages)
+          .where(and(...filterConditions))
+      )
       totalCount = countResult?.count ?? 0
     }
     if (options?.search)

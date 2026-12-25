@@ -181,7 +181,8 @@ export async function withMessageSearchLimit(
       c.header('Retry-After', String(BUSY_RETRY_AFTER_SECONDS))
       return c.json(
         {
-          error: 'The database is too busy to search messages right now. Try again in a few seconds.',
+          error:
+            'The database did not finish this message search in time. Try again in a few seconds, or search a shorter time range (before, after).',
           code: MESSAGE_SEARCH_TIMEOUT_CODE,
         },
         503

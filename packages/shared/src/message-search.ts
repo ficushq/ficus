@@ -117,5 +117,7 @@ export interface SquadMessageSearchResponse extends Omit<MessageSearchResponse, 
 
 /** Error code of the 429 answered when too many message searches are already running. */
 export const MESSAGE_SEARCH_BUSY_CODE = 'message_search_busy'
-/** Error code of the 503 answered when the database could not search even a small part of the history in time. */
+/** Error code of the 503 answered when the database did not finish a search in time and there is nothing to show for it. */
 export const MESSAGE_SEARCH_TIMEOUT_CODE = 'message_search_timeout'
+/** Error code of the 422 answered to an old CLI whose response format cannot say that a search is unfinished. */
+export const MESSAGE_SEARCH_INCOMPLETE_CODE = 'message_search_incomplete'

@@ -14,6 +14,7 @@ import { parseOptionalJsonObjectBody } from '../middleware/json-body-errors'
 import { zValidator } from '../lib/zod-validator'
 import { z } from 'zod'
 import {
+  MESSAGE_SEARCH_INCOMPLETE_CODE,
   messageSearchQuerySchema,
   createSquadSchema,
   updateSquadSchema,
@@ -1042,7 +1043,16 @@ export const squadsRouter = new Hono()
             userId: identityUserId(identity),
           })
           if (c.req.query('in') !== undefined) return c.json(found)
-          // CLIs from before `in` existed never send it and expect a plain array of messages.
+          // CLIs from before `in` existed never send it and expect a plain array of messages. An array cannot say
+          // that the search ran out of time, so say so instead of returning what looks like every match.
+          if (found.searchedBackTo)
+            return c.json(
+              {
+                error: `This search only got back to ${found.searchedBackTo} in the time it has. Update the Ficus CLI to continue it.`,
+                code: MESSAGE_SEARCH_INCOMPLETE_CODE,
+              },
+              422
+            )
           return c.json(
             found.results.map(({ id, role, createdAt, agent }) => ({
               id,

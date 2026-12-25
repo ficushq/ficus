@@ -741,7 +741,8 @@ agents together, with the same parameters, matching and paging. Each result also
 those conversations, so a worker can search its own squad and no other. Terminated agents and subagents
 are not included, nor are personal Assistant agents, which have no squad; an agent that has both a squad
 and an owner is included only for that owner. A request without `in` gets the plain array of messages that
-CLIs from before this contract expect.
+CLIs from before this contract expect, or a 422 with code `message_search_incomplete` when the search ran
+out of time, which an array cannot say.
 
 There is one implementation of message search (`apps/core/src/services/agent/message-search.ts`). The web
 chat's history search and `ficus agent search` call the first endpoint, `ficus squad search-messages` the
@@ -812,6 +813,10 @@ bounded (`message-search.ts`, `message-search-limit.ts`):
 - **Each search is short.** After 5 seconds it answers with what it found and `searchedBackTo`. If the
   database could not finish even one slice in that time, the answer is a 503 with code
   `message_search_timeout` and `Retry-After`.
+- **A list with `search` is bounded too**, more simply. The page and its count each match the whole
+  conversation in one statement, so each gets 5 seconds instead of 2, again without parallel workers. There
+  is no cursor to continue from: past that the answer is the same 503, and a shorter time range (`before`,
+  `after`) or the search endpoint is the way on. Listing without `search` is unchanged.
 - **Few searches run at once**, counted over both endpoints and the list's `search` filter: one per agent
   or system token, two for all of them together, and three per person. People are counted apart from
   agents, so agents searching never make a person's search wait for a turn. Up to four more searches of an
