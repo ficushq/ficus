@@ -198,7 +198,7 @@ Only repositories whose webhooks reach this instance directly are read, once per
 
 Not read back: pushes, Dependabot alerts, labels and assignments on pull requests, deleted comments, and a pull request that was reopened. Issue assignments, labels and state are polled at all times (see [Automatic GitHub watches](#automatic-github-watches)).
 
-Instances that get their events through the hosted relay need none of this second part: the platform keeps a delivery for 72 hours until Ficus acknowledges it, which it does after processing.
+Instances that get their events through the hosted relay need none of this second part: the platform queues deliveries until Ficus acknowledges them, which it does after processing. It stops queueing for an instance that has been offline for 24 hours, and what happens after that is not read back.
 
 GitHub's own redelivery API was not used. It needs to manage webhooks: the _Webhooks_ permission or `admin:repo_hook` for each repository, or the private key of a GitHub App for the App's webhook. Ficus has neither, and asking every account for them is a larger grant than reading pull requests, which it can already do.
 
