@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, jest, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import type { EventMap } from '@ficus/shared'
 import { PUSH_DISMISS_MAX_KEYS, actionPushKey, inboxPushKey, questionPushKey } from '@ficus/shared/push-dismiss'
@@ -14,6 +14,7 @@ import {
   type DismissDevice,
   type DismissTransport,
 } from './dismiss'
+import { heldWaitCloseConfirmation } from '../../test-utils/wait-close-confirmation'
 
 const uuid = () => randomUUID()
 
@@ -205,13 +206,11 @@ describe('trigger recipients', () => {
     const h = harness()
     const emitter = fakeEmitter()
     const checked: string[][] = []
-    registerPushDismissTriggers(emitter, () => h.dismissals, {
-      delayMs: 0,
-      closedWaitIds: async (ids) => {
-        checked.push(ids)
-        return ids
-      },
+    const { confirmation, settled } = heldWaitCloseConfirmation(async (ids) => {
+      checked.push(ids)
+      return ids
     })
+    registerPushDismissTriggers(emitter, () => h.dismissals, confirmation)
     const [alice, bob, ws, wait, unpushed] = [uuid(), uuid(), uuid(), uuid(), uuid()]
     const actionId = `workstream-review:${ws}:${wait}`
     // The watcher notice keeps its ws: key and carries the wait it is about.
@@ -219,7 +218,7 @@ describe('trigger recipients', () => {
     h.dismissals.recordPush([bob], actionPushKey(actionId), pushRefsFor({ actionId, waitId: wait }))
 
     emitter.emit('workStream.waitsClosed', { waitIds: [wait, unpushed] })
-    await Bun.sleep(10)
+    await settled()
     // Only waits that were pushed cost a confirmation query.
     expect(checked).toEqual([[wait]])
     await h.queue.flushAll()
@@ -231,17 +230,19 @@ describe('trigger recipients', () => {
   test('a wait close that did not commit dismisses nothing', async () => {
     const h = harness()
     const emitter = fakeEmitter()
-    registerPushDismissTriggers(emitter, () => h.dismissals, { delayMs: 0, closedWaitIds: async () => [] })
+    const { confirmation, settled } = heldWaitCloseConfirmation(async () => [])
+    registerPushDismissTriggers(emitter, () => h.dismissals, confirmation)
     const [alice, wait] = [uuid(), uuid()]
     h.dismissals.recordPush([alice], `action:${wait}`, [pushRef.wait(wait)])
     emitter.emit('workStream.waitsClosed', { waitIds: [wait] })
-    await Bun.sleep(10)
+    expect(await settled()).toEqual([[]])
     await h.queue.flushAll()
     expect(h.sent).toEqual([])
     expect(h.record.has(alice, `action:${wait}`)).toBe(true)
   })
 
-  test('the confirmation waits for the closing transaction before checking', async () => {
+  test('the confirmation waits for the closing transaction before checking', () => {
+    jest.useFakeTimers()
     const h = harness()
     const emitter = fakeEmitter()
     const checked: string[][] = []
@@ -252,14 +253,18 @@ describe('trigger recipients', () => {
         return ids
       },
     })
-    const wait = uuid()
-    h.dismissals.recordPush([uuid()], `action:${wait}`, [pushRef.wait(wait)])
-    emitter.emit('workStream.waitsClosed', { waitIds: [wait] })
-    await Bun.sleep(10)
-    expect(checked).toEqual([])
-    await Bun.sleep(60)
-    expect(checked).toEqual([[wait]])
-    off()
+    try {
+      const wait = uuid()
+      h.dismissals.recordPush([uuid()], `action:${wait}`, [pushRef.wait(wait)])
+      emitter.emit('workStream.waitsClosed', { waitIds: [wait] })
+      jest.advanceTimersByTime(39)
+      expect(checked).toEqual([])
+      jest.advanceTimersByTime(1)
+      expect(checked).toEqual([[wait]])
+    } finally {
+      off()
+      jest.useRealTimers()
+    }
   })
 
   test('feed-seen dismisses ws:<id> for that user only', async () => {
