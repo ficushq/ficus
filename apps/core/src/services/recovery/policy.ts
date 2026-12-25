@@ -104,7 +104,8 @@ export function continueRecovery(previous: RecoveryState, actor: 'manager' | 'ow
   }
 }
 
-export function recoverySummary(state: RecoveryState): RecoverySummary {
+/** `unbound`: no current attempt owns the hold, so the text must not present Continue as a choice. */
+export function recoverySummary(state: RecoveryState, { unbound = false } = {}): RecoverySummary {
   return {
     attempted: state.attempted,
     attemptCount: state.failures,
@@ -112,9 +113,9 @@ export function recoverySummary(state: RecoveryState): RecoverySummary {
     text: state.legacyImportUnbound
       ? 'The previous recovery has no proven current execution binding. Its history and retry budget were kept. Inspect it and use Stop; Continue cannot move it to another attempt.'
       : state.requeueLimit
-        ? `I stopped resuming this run. ${state.lastError} Continue starts it again in a new run, which may stop Core again; Stop keeps it held.`
+        ? `I stopped resuming this run. ${state.lastError}${unbound ? '' : ' Continue starts it again in a new run, which may stop Core again; Stop keeps it held.'}`
         : state.requestValidation
-          ? `The provider rejected the tool-search function name in the model request. Recovery is held after ${state.failures} actual failure${state.failures === 1 ? '' : 's'}. Correct the request or safely re-plan before Continue; do not replay the unchanged invalid request. The last error was: ${state.lastError}`
+          ? `The provider rejected the tool-search function name in the model request. Recovery is held after ${state.failures} actual failure${state.failures === 1 ? '' : 's'}. ${unbound ? '' : 'Correct the request or safely re-plan before Continue; do not replay the unchanged invalid request. '}The last error was: ${state.lastError}`
           : `I tried to ${state.attempted.charAt(0).toLowerCase()}${state.attempted.slice(1)} ${state.failures} time${state.failures === 1 ? '' : 's'}. The last error was: ${state.lastError ?? 'No unexplained failure was recorded.'}`,
   }
 }

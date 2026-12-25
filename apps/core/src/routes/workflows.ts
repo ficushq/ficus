@@ -9,6 +9,7 @@ import { approveMergeReview, mergeReviewApprovalSchema, mergeReviewState } from 
 import { workflowWarnings, withWarnings } from '../services/workflows/decision-step-warnings'
 import { listWorkflowReviewers } from '../services/workflows/reviewers'
 import { outputDeliveryHistory, outputDeliveryHistoryPage } from '../services/integrations/outputs/runtime'
+import { listStreamRecoveryHolds } from '../services/recovery/stream-holds'
 import { listOpenWaits, toWaitJson } from '../services/work-streams/waits'
 import { getFlowUsage } from '../services/workflows/usage'
 import { loadWorkflowRunBrief } from '../services/workflows/run-brief'
@@ -132,19 +133,31 @@ export const workflowsRouter = new Hono()
       if (!run?.activated) return c.json(null)
       const withDeliveries = c.req.valid('query').integrationDeliveries !== '0'
       // Independent reads; none of them calls a provider (the history uses stored proof only).
-      const [notice, openWaits, integrationDeliveries, usage, files, reviewContexts, assets, mergeReview] =
-        await Promise.all([
-          stackNotice(db, stream),
-          listOpenWaits(db, stream.id),
-          withDeliveries ? outputDeliveryHistory(stream.id) : undefined,
-          getFlowUsage(stream.id, run.state),
-          listWorkflowAttachments(stream.id, run.state),
-          loadReviewContexts(db, stream.id, run.state, { attemptAgents: run.attemptAgents, createdAt: run.createdAt }),
-          listStreamAssets(stream.id),
-          mergeReviewState(db, stream, run),
-        ])
+      const [
+        notice,
+        openWaits,
+        recoveryHolds,
+        integrationDeliveries,
+        usage,
+        files,
+        reviewContexts,
+        assets,
+        mergeReview,
+      ] = await Promise.all([
+        stackNotice(db, stream),
+        listOpenWaits(db, stream.id),
+        listStreamRecoveryHolds(run),
+        withDeliveries ? outputDeliveryHistory(stream.id) : undefined,
+        getFlowUsage(stream.id, run.state),
+        listWorkflowAttachments(stream.id, run.state),
+        loadReviewContexts(db, stream.id, run.state, { attemptAgents: run.attemptAgents, createdAt: run.createdAt }),
+        listStreamAssets(stream.id),
+        mergeReviewState(db, stream, run),
+      ])
       return c.json({
         workStreamId: run.workStreamId,
+        // First, because the held attempt below still reads `running`. Present only while held.
+        ...(recoveryHolds.length ? { recoveryHolds } : {}),
         source: run.source.source,
         state: workflowRunWithCompatibleBriefNames(run.state),
         version: run.version,

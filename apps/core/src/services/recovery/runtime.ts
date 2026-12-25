@@ -11,7 +11,12 @@ import { ToolFeedbackError } from '../../tools/tool-feedback'
 import { createHash } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
-import { FORENSIC_ASK_REFUSAL, CREDENTIAL_INPUT_REFUSAL, HumanRequestRefusalError } from '@ficus/shared'
+import {
+  FORENSIC_ASK_REFUSAL,
+  CREDENTIAL_INPUT_REFUSAL,
+  HumanRequestRefusalError,
+  RECOVERY_ATTEMPT_BUDGET,
+} from '@ficus/shared'
 import {
   recordRecoveryFailure,
   settleRecoveryOperation,
@@ -102,6 +107,21 @@ async function observeModelProgress(origin: RecoveryOrigin) {
   await pending
 }
 
+// The whole command, so nothing can be chained to it. The server refuses another agent's claim,
+// and releasing a claim again changes nothing.
+const SLOT_RELEASE_COMMAND = /^\s*ficus slot release [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\s*$/i
+
+/**
+ * The only calls a held agent may still make: giving back its own slot claim, and telling its contact
+ * (the tool limits that to one notice per hold). Neither retries the held operation or settles the hold.
+ */
+function allowedDuringHold(name: string, params: unknown): boolean {
+  if (name === 'notify_contact') return true
+  if (name !== 'bash' && name !== 'squad_bash') return false
+  const command = (params as { command?: unknown } | null)?.command
+  return typeof command === 'string' && SLOT_RELEASE_COMMAND.test(command)
+}
+
 const activeOperations = new Set<string>()
 
 class RecoveryBusyError extends Error {
@@ -149,7 +169,11 @@ export function wrapToolWithRecovery<T extends ToolDefinition>(
             signal?.throwIfAborted()
             for (;;) {
               const wait = await recoveryRetryDelay(source, operation).catch((error) => {
-                if (error instanceof RecoveryHeldError) throw error
+                if (error instanceof RecoveryHeldError) {
+                  if (!error.record || !allowedDuringHold(tool.name, params)) throw error
+                  context.held = error.record
+                  return 0
+                }
                 log.warn('Recovery preflight unavailable; preserving the tool operation', error)
                 return 0
               })
@@ -160,6 +184,8 @@ export function wrapToolWithRecovery<T extends ToolDefinition>(
           failed: async (error) => {
             // Inner transport retries report here too; a harmless interruption spends nothing.
             if (harmlessInterruption(error)) return undefined
+            // Nor may a failed release or notice open a second hold for someone to decide.
+            if (context.held) return undefined
             const record = await recordRecoveryFailure(source, {
               operationKey: operation,
               attempted: attemptedAction(tool.name),
@@ -211,6 +237,13 @@ export function wrapToolWithRecovery<T extends ToolDefinition>(
                 cause: error,
               })
             }
+            if (context.held) {
+              const message = error instanceof Error ? error.message : String(error)
+              throw new Error(
+                `${message}\n\nThis failure does not count toward the recovery budget. ${await recoveryHoldGuidance(context.held)}`,
+                { cause: error }
+              )
+            }
             let record = context.latest
             if (!context.observed(error)) {
               try {
@@ -239,7 +272,7 @@ export function wrapToolWithRecovery<T extends ToolDefinition>(
                     ? ''
                     : RESTART_RECOVERY_BRIEF
                   : 'Inspect the affected state inside your authorized workspace before an explicit safe retry. Do not repeat unknown external side effects.'
-                : `The unexplained-failure budget is exhausted. ${recoveryHoldGuidance(record)}`
+                : `${record.state.cycleFailures >= RECOVERY_ATTEMPT_BUDGET ? 'The unexplained-failure budget is exhausted. ' : ''}${await recoveryHoldGuidance(record)}`
             let message = error instanceof Error ? error.message : String(error)
             if (restart && !message.includes(`[reason: core_restart; restart id: ${restart.restartId}]`))
               message = `${commandCanceledForRestartError(restart).message} ${message}`

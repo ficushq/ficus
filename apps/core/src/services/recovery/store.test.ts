@@ -2161,9 +2161,10 @@ test.each(['flow', 'standalone'] as const)(
           error: new Error('Lost outcome'),
         }
       )
-    const guidance = api.recoveryHoldGuidance(record!)
+    const guidance = await api.recoveryHoldGuidance(record!)
     expect(guidance).toContain(`Recovery ${record!.id} (expectedVersion ${record!.version})`)
-    expect(guidance).toContain('The squad manager or an eligible owner decides Continue or Stop')
+    expect(guidance).toContain(`decided by the squad manager (agent ${squad.managerAgentId})`)
+    expect(guidance).toContain('Accepted now: Continue, Stop or forward to the owner')
     expect(guidance).toContain('End your turn and wait for that authorized decision')
     expect(guidance).not.toContain('Use ficus')
     expect(guidance).not.toContain('resolve-input')

@@ -1660,7 +1660,7 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
             log.error(`Could not open the requeue-limit hold for execution ${this.id}:`, holdError)
             throw new RecoveryHeldError()
           }
-          throw new RecoveryHeldError(held)
+          throw await RecoveryHeldError.for(held)
         }
       }
       const retryDelay = await recoveryRetryDelay(

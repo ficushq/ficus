@@ -19,6 +19,7 @@ import { Agent } from '../entities/Agent'
 import { InboxMessage, type SendInboxMessageInput } from '../entities/InboxMessage'
 import { WorkStream } from '../entities/WorkStream'
 import { createLogger } from '../lib/infra/logger'
+import { toolRecoveryContext } from '../services/recovery/context'
 
 const log = createLogger('tools')
 
@@ -86,8 +87,11 @@ export function createNotifyContactTool(ctx: NotifyContactToolContext): ToolDefi
       params: { title: string; message: string; url?: string }
     ): Promise<AgentToolResult<unknown>> {
       // The same tool call executed again returns its first notification instead of sending another.
-      const idempotencyKey =
-        ctx.executionId && toolCallId
+      // During a recovery hold the key is the hold's own, so the agent can send one notice for it.
+      const held = toolRecoveryContext.getStore()?.held
+      const idempotencyKey = held
+        ? await (await import('../services/recovery/store')).heldContactNoticeKey(held.id)
+        : ctx.executionId && toolCallId
           ? `notify-contact:${toolCallIdempotencyKey(ctx.agentId, ctx.executionId, toolCallId)}`
           : undefined
       // Build message content with optional URL
@@ -96,10 +100,15 @@ export function createNotifyContactTool(ctx: NotifyContactToolContext): ToolDefi
         content += `\n\n[Link](${params.url})`
       }
 
+      const alreadySent = () => {
+        const error = held
+          ? 'You already sent your one notice for this recovery hold; nothing was sent. End your turn and wait for the decision.'
+          : 'This tool call already sent a different notification; nothing was sent.'
+        return { content: [{ type: 'text' as const, text: `Error: ${error}` }], details: { error } }
+      }
       const previous = idempotencyKey ? await InboxMessage.findByIdempotencyKey(idempotencyKey) : null
       if (previous && (previous.subject !== params.title || previous.content !== content)) {
-        const error = 'This tool call already sent a different notification; nothing was sent.'
-        return { content: [{ type: 'text' as const, text: `Error: ${error}` }], details: { error } }
+        return alreadySent()
       }
       if (previous) {
         const where =
@@ -140,9 +149,11 @@ export function createNotifyContactTool(ctx: NotifyContactToolContext): ToolDefi
         content,
         metadata: { url: params.url, routedTo, workStreamId },
       }
-      const message = idempotencyKey
-        ? (await InboxMessage.sendOnce(input, idempotencyKey)).message
-        : await InboxMessage.send(input)
+      const { message, created } = idempotencyKey
+        ? await InboxMessage.sendOnce(input, idempotencyKey)
+        : { message: await InboxMessage.send(input), created: true }
+      // A concurrent call sent first.
+      if (!created && (message.subject !== params.title || message.content !== content)) return alreadySent()
 
       log.info(`notify_contact:${ctx.agentId}: Sent to ${routedTo}: ${params.title}`)
 
