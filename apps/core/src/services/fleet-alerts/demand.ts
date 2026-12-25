@@ -5,7 +5,7 @@ import {
   LIVE_AGENT_STATUSES,
 } from '@ficus/shared'
 import { sql } from 'drizzle-orm'
-import { executeWithoutJit } from '../../db/without-jit'
+import { db } from '../../db'
 import { isInboxMessageWakeEligible } from '../../entities/InboxMessage'
 import { liveMonitorCondition } from '../monitors/live-monitors'
 import { getStreamDemandClocks, type StreamDemandRoute } from './scoped-progress'
@@ -160,7 +160,7 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
   const now = input.now.toISOString()
   const progressCutoff = new Date(input.now.getTime() - FOREGROUND_PROGRESS_WINDOW_MS).toISOString()
   const activityCutoff = new Date(input.now.getTime() - SUPERVISED_ACTIVITY_WINDOW_MS).toISOString()
-  const rows = await executeWithoutJit<DemandRow>(sql`
+  const rows = await db.execute<DemandRow>(sql`
     WITH active_squads AS (
       SELECT id, manager_agent_id
       FROM squads

@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm'
-import { executeWithoutJit } from '../../db/without-jit'
+import { db } from '../../db'
 import { currentWorkflowActorSql } from '../workflows/membership-sql'
 
 export interface StreamDemandRoute {
@@ -29,7 +29,7 @@ interface ClockRow extends Record<string, unknown> {
  */
 export async function getStreamDemandClocks(routes: StreamDemandRoute[], now: Date) {
   if (routes.length === 0) return new Map<string, ClockRow>()
-  const rows = await executeWithoutJit<ClockRow>(sql`
+  const rows = await db.execute<ClockRow>(sql`
     WITH routes(key, stream_id, agent_id, attempt_id, step_id, delivery_version, request_id, ready_at) AS (VALUES ${sql.join(
       routes.map(
         (route) => sql`(${route.key}::text, ${route.streamId}::uuid, ${route.agentId ?? null}::uuid,

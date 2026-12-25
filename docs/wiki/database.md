@@ -72,12 +72,41 @@ opens a transaction, and as a query on a connection otherwise.
 
 ### Long statements and JIT
 
-Postgres compiles a statement to machine code (JIT) when its estimated cost is over 100,000, and does so
-again on every run. A long statement with many subqueries passes that limit with hardly any data: the
-squad demand snapshot took 5.9 s on an almost empty database, of which 1 ms was reading. The pool
-connection is taken the whole time. Run such a statement with `executeWithoutJit` (`db/without-jit.ts`),
-which turns JIT off for that one transaction. To check a statement, look for a `JIT:` section at the end
-of `EXPLAIN (ANALYZE)`.
+Core runs with Postgres's JIT compilation off. Postgres compiles a statement to machine code when its
+estimated cost is over 100,000, and does so again on every run. A long statement with many subqueries
+passes that limit with hardly any data, and the pool connection is taken while it compiles.
+
+`disableJitForCore` (`db/jit.ts`) stores `jit = off` for Core's login role in Core's database. It runs
+before the migrations on every API and worker start and in `bun db:migrate`; the test database setup
+runs the same SQL.
+
+- **Behind a pooler:** Postgres applies the setting to each session it opens, so it needs nothing from
+  PgBouncer. A startup parameter would be ignored or refused, and a plain `SET` would stay on a server
+  connection that other clients share.
+- **No operator step:** a role may change its own defaults. If the database refuses, Core logs a warning
+  and starts with JIT as it was.
+- **Sessions already open keep their old setting.** On the first start with this change, connections
+  another process or the pooler already holds change only when they are replaced, by default within an hour.
+- **To use JIT anyway:** `ALTER ROLE <role> IN DATABASE <db> SET jit = on`. Core keeps an existing choice
+  for its role and database.
+
+Measured on Postgres 18.6 with synthetic data, default JIT limits, JIT on and off in turn. No live
+instance was measured. The small set has 300,000 messages, 5,000 agents and 3,000 streams (medians of 5
+runs); the large set has four times as much (medians of 2).
+
+| Statement                     | Small, JIT on | Small, off | Large, JIT on | Large, off   |
+| ----------------------------- | ------------- | ---------- | ------------- | ------------ |
+| Squad demand snapshot         | 8,029 ms      | 2,614 ms   | 47.9 s        | 42.9 s       |
+| Its stream clocks, 200 routes | 405 ms        | 341 ms     | 1,709 ms      | 1,742 ms     |
+| Eight scans of all messages   | not compiled  | 63–148 ms  | 371–1,973 ms  | 362–2,057 ms |
+
+The statements came from the main page-load requests, eight worker jobs and part of the focused tests,
+so this is not every Core statement. The message scans came from the tests. No statement got clearly
+faster with JIT: on the large set, five of the eight scans and the clocks were up to 15% faster with it
+and the others slower, which two runs cannot tell from noise.
+
+To check a statement, look for a `JIT:` section at the end of `EXPLAIN (ANALYZE)`, in a session with
+`SET jit = on`.
 
 ### Work under the GitHub authority lock
 

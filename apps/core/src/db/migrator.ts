@@ -12,6 +12,7 @@ import { backfillTrackedIssues } from './tracked-issue-backfill'
 import { backfillAssistantActivity } from './assistant-activity-backfill'
 import { backfillAssistantConversationKinds } from './assistant-conversation-kind-backfill'
 import { assertMigrationsMatchBuild } from './migration-build-manifest'
+import { disableJitForCore } from './jit'
 import { backfillStoredText } from './stored-text-backfill'
 import { backfillDeliveryModeNames } from './delivery-mode-rename-backfill'
 import { backfillParkedStreamArrivals } from './work-stream-arrivals-backfill'
@@ -489,6 +490,8 @@ export async function migrateDatabase(connection: postgres.ReservedSql, config: 
   // hooks above only exist in code built with these migrations, so refuse before any
   // transaction or DDL.
   assertMigrationsMatchBuild(config.migrationsFolder)
+  // First, so sessions opened while a long migration runs already get it.
+  await disableJitForCore(connection)
   await applyMigrations(connection, readMigrationFiles(config), config)
   await backfillMessageEnqueueOrder(connection)
   await backfillTrackedIssues(connection)
