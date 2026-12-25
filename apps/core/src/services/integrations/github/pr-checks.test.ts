@@ -317,6 +317,17 @@ test('a passing outage keeps the stored state and says nothing until the next po
   expect(published(recovered.events)[0]!.data.state).toBe('success')
 })
 
+test('an outage on the first reading does not turn old checks into news', async () => {
+  const old = JSON.parse(
+    JSON.stringify(finishedPullRequest('SUCCESS')).replaceAll(/"(completedAt|updatedAt|createdAt)":"[^"]+"/g, (field) =>
+      field.replace(/:"[^"]+"/, `:"${minutesAgo(300)}"`)
+    )
+  )
+  const down = await github({ pullRequest: old, rules: () => new Response('', { status: 502 }) }).poll(null)
+  expect(down.events).toEqual([])
+  expect((await github({ pullRequest: old }).poll(down.nextCursor)).events).toEqual([])
+})
+
 test('a missing permission is reported once per commit instead of silence', async () => {
   const refused = github({ pullRequest: pullRequest(true, { commits: null }), errors: [{ type: 'FORBIDDEN' }] })
   const checks = { version: 1, headSha: head, firstSeenAt: Date.now() - 10 * 60_000, sawPush: false }

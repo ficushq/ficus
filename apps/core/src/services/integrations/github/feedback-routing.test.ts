@@ -2684,9 +2684,9 @@ test('production poll runner/plugin/durable cursor publisher holds feedback then
     ) => {
       const path = new URL(String(input)).pathname
       expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer test-access-${connection!.id}`)
-      // The checks watch of the same pull request reads GraphQL; this test follows its feedback.
-      if (path === '/graphql') return Response.json({ data: { repository: null } })
       paths.push(path)
+      // The checks watch that decides on this stream's CI notices; without an answer it says nothing.
+      if (path === '/graphql') return Response.json({ data: { repository: null } })
       const repo = { id: 10, full_name: 'acme/project' }
       const body =
         path === '/repositories/10' || path === '/repos/acme/project'
@@ -2725,7 +2725,10 @@ test('production poll runner/plugin/durable cursor publisher holds feedback then
       await integrationEventPollingRuntime.runOnce()
     }
     await integrationEventPollingRuntime.runOnce() // empty baseline, no backfill
-    expect(paths).toHaveLength(5)
+    // Five feedback reads, and one read of the pull request's checks: a stream without a flow is told
+    // about CI through that watch too.
+    expect(paths.filter((path) => path === '/graphql')).toHaveLength(1)
+    expect(paths).toHaveLength(6)
     expect((await h.effects()).inbox).toBe(0)
     comments = [h.native]
     serverDate = 'Fri, 02 Oct 2026 10:01:00 GMT'

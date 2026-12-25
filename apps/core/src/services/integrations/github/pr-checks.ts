@@ -191,6 +191,9 @@ export async function pollGitHubPrChecks(
   const resource = `${owner}/${repo}#${number}`.toLowerCase()
   const firstObservation = !stored
   const state = checksReportState(stored, headSha, now)
+  // An observation that could not be completed must not count as the first one: the rule about a pull
+  // request first watched long after its checks finished applies to the first complete reading.
+  const incomplete = (pending?: unknown) => outcome({ pending, checks: stored ? state : undefined })
   const event = (notice: ChecksNotice): VerifiedIngressEvent => ({
     type: PULL_REQUEST_CHECKS_EVENT,
     metadata: { synthetic: true },
@@ -218,7 +221,7 @@ export async function pollGitHubPrChecks(
     return refused ? report(reportUnreadableChecks(resource, state, now)) : unchanged()
   }
   const commit = pr.commits?.nodes?.[0]?.commit
-  if (commit?.oid !== headSha) return outcome({ checks: state })
+  if (commit?.oid !== headSha) return incomplete()
   const pending = pendingChecks(commit) ? { version: 1, headSha, observedAt, connectionRevision } : undefined
 
   const contexts = await readPages(commit.statusCheckRollup?.contexts, async (after) => {
@@ -231,13 +234,13 @@ export async function pollGitHubPrChecks(
   })
   if (contexts === 'too-many' || suites === 'too-many')
     return report(reportUnreadableChecks(resource, state, now), pending)
-  if (!contexts || !suites) return outcome({ pending, checks: state })
+  if (!contexts || !suites) return incomplete(pending)
 
   const observation = readHeadChecks(headSha, contexts, suites, pr.createdAt)
   let current = state
   if (checksSettled(state, observation, now) && state.required === undefined && pr.baseRefName) {
     const required = await readRequiredChecks(request, `${owner}/${repo}`, pr.baseRefName)
-    if (required === undefined) return outcome({ pending, checks: state })
+    if (required === undefined) return incomplete(pending)
     current = { ...state, required }
   }
   return report(reportChecks(resource, current, observation, now, firstObservation), pending)
