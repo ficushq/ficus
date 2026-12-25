@@ -395,17 +395,20 @@ export async function deliverMergeApprovalWake(stream: Pick<Stream, 'id' | 'stat
  * completion-ready at the same version, the approval it announces is current, and the recipient is
  * still the delivery participant.
  */
-export async function isCurrentMergeApprovalMessage(message: { metadata: unknown; recipientId: string | null }) {
+export async function isCurrentMergeApprovalMessage(
+  message: { metadata: unknown; recipientId: string | null },
+  store: DbHandle = db
+) {
   const metadata = message.metadata as { workStreamId?: unknown; waitId?: unknown; flowVersion?: unknown } | null
   if (typeof metadata?.workStreamId !== 'string' || typeof metadata.waitId !== 'string' || !message.recipientId)
     return false
-  const [stream] = await db.select().from(workStreams).where(eq(workStreams.id, metadata.workStreamId))
-  const [run] = await db
+  const [stream] = await store.select().from(workStreams).where(eq(workStreams.id, metadata.workStreamId))
+  const [run] = await store
     .select()
     .from(workStreamFlowRuns)
     .where(eq(workStreamFlowRuns.workStreamId, metadata.workStreamId))
   if (!stream || !run?.activated || stream.status !== 'active' || stream.pause) return false
   if (run.state.status !== 'completion-ready' || run.version !== metadata.flowVersion) return false
-  const approval = await currentMergeApproval(db, stream.id)
+  const approval = await currentMergeApproval(store, stream.id)
   return approval?.waitId === metadata.waitId && completionDeliveryOwner(run)?.agentId === message.recipientId
 }

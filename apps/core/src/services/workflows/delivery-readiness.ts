@@ -16,7 +16,7 @@ import { outputRecipients } from '../integrations/outputs/routing-audience'
 // Associations whose approval GitHub can count toward a protected merge; GitHub keeps stale
 // approvals, so an approval from anyone else must never make a head look actionable.
 import { WRITE_ASSOCIATIONS } from '../integrations/outputs/approval-routing'
-import { listOpenWaitsForStreams } from '../work-streams/waits'
+import { listOpenWaitsForStreams, type DbHandle } from '../work-streams/waits'
 import { restsOnPullRequest } from '../work-streams/pull-request-rest'
 import {
   classifyDeliveryPresentation,
@@ -321,11 +321,11 @@ function deliveryParticipant(
   return target?.agentId
 }
 
-async function loadFlowState(workStreamId: string) {
-  const [stream] = await db.select().from(workStreams).where(eq(workStreams.id, workStreamId))
-  const [run] = await db.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, workStreamId))
+async function loadFlowState(workStreamId: string, store: DbHandle = db) {
+  const [stream] = await store.select().from(workStreams).where(eq(workStreams.id, workStreamId))
+  const [run] = await store.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, workStreamId))
   if (!stream || !run) return undefined
-  const [squad] = await db
+  const [squad] = await store
     .select({ managerId: squads.managerAgentId })
     .from(squads)
     .where(eq(squads.id, stream.squadId))
@@ -342,14 +342,15 @@ async function loadFlowState(workStreamId: string) {
 async function mayWake(
   flow: NonNullable<Awaited<ReturnType<typeof loadFlowState>>>,
   version: number,
-  fallbackToManager = false
+  fallbackToManager = false,
+  store: DbHandle = db
 ): Promise<string | undefined> {
   const { stream, run, managerId } = flow
   if (stream.pause || !run.activated) return undefined
   if (stream.status !== 'active' && !(stream.status === 'queued' && restsOnPullRequest(run, stream.metadata)))
     return undefined
   if (run.state.status !== 'completion-ready' || run.version !== version) return undefined
-  if ((await listOpenWaitsForStreams([stream.id])).get(stream.id)?.length) return undefined
+  if ((await listOpenWaitsForStreams([stream.id], store)).get(stream.id)?.length) return undefined
   return deliveryParticipant(run, stream, managerId) ?? (fallbackToManager ? (managerId ?? undefined) : undefined)
 }
 
@@ -369,8 +370,8 @@ function currentMissedMerge(evidence: Evidence) {
   return merged ? { version: evidence.version, pullRequests: merged } : undefined
 }
 
-const loadEvidence = async (workStreamId: string): Promise<Evidence> =>
-  (await loadDeliveryEvidence(db, [workStreamId]))[0]
+const loadEvidence = async (workStreamId: string, store: DbHandle = db): Promise<Evidence> =>
+  (await loadDeliveryEvidence(store, [workStreamId]))[0]
 
 /** Wake the delivery participant (or the manager) once per flow version to finish a missed merge. */
 async function wakeForMissedMerge(
@@ -452,19 +453,19 @@ export async function wakeDeliveryParticipantIfReady(
 }
 
 /** Rechecked when the inbox delivers the wake: still the same flow version, recipient and an actionable state. */
-export async function isCurrentDeliveryReadinessMessage(message: {
-  metadata: unknown
-  recipientId: string | null
-}): Promise<boolean> {
+export async function isCurrentDeliveryReadinessMessage(
+  message: { metadata: unknown; recipientId: string | null },
+  store: DbHandle = db
+): Promise<boolean> {
   const metadata = message.metadata as { workStreamId?: unknown; flowVersion?: unknown; reason?: unknown } | null
   if (typeof metadata?.workStreamId !== 'string' || typeof metadata.flowVersion !== 'number' || !message.recipientId)
     return false
   try {
-    const flow = await loadFlowState(metadata.workStreamId)
+    const flow = await loadFlowState(metadata.workStreamId, store)
     if (metadata.reason === 'merged') {
       // Superseded once the flow moved on (finished, reworked) or the merge evidence changed.
-      if (!flow || (await mayWake(flow, metadata.flowVersion, true)) !== message.recipientId) return false
-      const merged = currentMissedMerge(await loadEvidence(metadata.workStreamId))
+      if (!flow || (await mayWake(flow, metadata.flowVersion, true, store)) !== message.recipientId) return false
+      const merged = currentMissedMerge(await loadEvidence(metadata.workStreamId, store))
       return (
         !!merged &&
         merged.version === metadata.flowVersion &&
@@ -472,16 +473,18 @@ export async function isCurrentDeliveryReadinessMessage(message: {
           deliveryMergedKey(metadata.workStreamId, metadata.flowVersion, mergedPullRequests(message.metadata))
       )
     }
-    if (!flow || (await mayWake(flow, metadata.flowVersion)) !== message.recipientId) return false
+    if (!flow || (await mayWake(flow, metadata.flowVersion, false, store)) !== message.recipientId) return false
     // A newer head (or lost readiness) supersedes the queued notice; its own wake, if any, follows.
-    const readiness = currentReadiness(await loadEvidence(metadata.workStreamId))
+    const readiness = currentReadiness(await loadEvidence(metadata.workStreamId, store))
     return (
       !!readiness &&
       readiness.version === metadata.flowVersion &&
       deliveryReadinessKey(metadata.workStreamId, readiness.version, readiness.pullRequests) ===
         deliveryReadinessKey(metadata.workStreamId, metadata.flowVersion, readyHeads(message.metadata))
     )
-  } catch {
+  } catch (error) {
+    // A failed read has already ended the caller's transaction, so only its owner can settle this.
+    if (store !== db) throw error
     return false
   }
 }

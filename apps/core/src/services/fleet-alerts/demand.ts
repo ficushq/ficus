@@ -477,7 +477,7 @@ export async function getSquadDemandSnapshots(input: {
 
   // Use delivery's authoritative policy for integration subscriptions, question
   // origins, and attempt gates. Never inspect payloads or mutate inbox history.
-  const { isCurrentFlowMessage } = await import('../workflows/execution')
+  const { currentFlowMessages } = await import('../workflows/execution')
   // Participants are alternatives within one attempt (or a legacy/delivery
   // route), but independent attempts must retain their separate clocks.
   const routesByStream = new Map<StreamDemand, StreamDemandRoute[]>()
@@ -502,11 +502,8 @@ export async function getSquadDemandSnapshots(input: {
   const stalledCutoff = new Date(input.now.getTime() - FOREGROUND_PROGRESS_WINDOW_MS)
   const snapshots = new Map<string, SquadDemandSnapshot>()
   for (const row of rows) {
-    const eligible: InboxDemand[] = []
-    for (const message of row.messages ?? []) {
-      limit.check()
-      if (await isCurrentFlowMessage(message)) eligible.push(message)
-    }
+    const undelivered = row.messages ?? []
+    const eligible = undelivered.length ? await limit.reads((store) => currentFlowMessages(undelivered, store)) : []
     const wakingAgents = new Set(eligible.filter(isInboxMessageWakeEligible).map((message) => message.recipientId))
     const messages = eligible.filter(
       (message) => message.agentStatus !== 'dormant' || wakingAgents.has(message.recipientId)

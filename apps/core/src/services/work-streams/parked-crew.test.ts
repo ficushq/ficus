@@ -19,6 +19,7 @@ import {
   assistantConversationAgents,
   assistantConversations,
   assistantTasks,
+  setDatabaseQueryObserverForTest,
   executionAdmissionReservations,
   executions,
   inbox,
@@ -46,7 +47,14 @@ import {
   setBoxMigratingLockedCheckForTests,
   setPickupExecutionLockedHookForTests,
 } from '../execution/pickup'
-import { attachFlow, dispatchFlow, ensureFlowDispatch, getFlow, isCurrentFlowMessage } from '../workflows/execution'
+import {
+  attachFlow,
+  currentFlowMessages,
+  dispatchFlow,
+  ensureFlowDispatch,
+  getFlow,
+  isCurrentFlowMessage,
+} from '../workflows/execution'
 import { promoteEligibleQueuedStreams } from './admission'
 import { listPendingArrivals } from './arrivals'
 import {
@@ -919,6 +927,58 @@ test('only the Assistant’s own mail gets through: an agent, a workspace voice 
     const [row] = await db.select().from(inbox).where(eq(inbox.id, message.id))
     expect(row!.deliveredAt).toBeNull()
   }
+})
+
+test('many messages are checked together with the same result as one by one, inside one transaction', async () => {
+  const { id: parkedId, agentId: parkedAgentId } = await parkedStream()
+  const [free] = await db.insert(agents).values({ agentTypeId: profile, squadId, status: 'idle' }).returning()
+  const parkedFlow = { workStreamId: parkedId, flowVersion: 1, attemptId: 1 }
+  const mail = (recipientId: string | null, metadata: Record<string, unknown> = {}, senderType = 'system') => ({
+    id: randomUUID(),
+    recipientId,
+    senderType,
+    metadata,
+  })
+  const cases: Array<[ReturnType<typeof mail>, boolean]> = [
+    [mail(free!.id), true],
+    [mail(parkedAgentId), false],
+    [mail(parkedAgentId.toUpperCase()), false],
+    [mail(parkedAgentId, { assistantForPerson: true }, 'agent'), true],
+    [mail(free!.id, { source: 'work-stream-resume', workStreamId: competitorId }), true],
+    [mail(free!.id, { source: 'work-stream-resume', workStreamId: parkedId }), false],
+    [mail(free!.id, { source: 'work-stream-resume', workStreamId: 'no stream' }), false],
+    [mail(free!.id, { source: 'workflow', workStreamReadmission: true, ...parkedFlow }), false],
+    [mail(free!.id, { source: 'workflow-wait-resolution', ...parkedFlow }), false],
+    [mail(free!.id, { source: 'work-stream-continuation', ...parkedFlow }), false],
+    [mail(free!.id, { source: 'merge-finish', reason: 'refused', ...parkedFlow }), false],
+    [mail(free!.id, { source: 'merge-review-approval', waitId: randomUUID(), ...parkedFlow }), false],
+    [mail(free!.id, { source: 'delivery-readiness', ...parkedFlow }), false],
+    [mail(free!.id, { source: 'recovery-decision' }), false],
+    [mail(free!.id, { source: 'integration-notification' }), false],
+    [mail(free!.id, { source: 'integration-output', integrationDeliveryId: randomUUID() }), false],
+    [mail(free!.id, { source: 'agent-question-answer' }), true],
+    [mail('not an agent'), true],
+    [mail(null), true],
+    [mail(free!.id), true],
+  ]
+  const all = cases.map(([message]) => message)
+  const accepted = cases.filter(([, current]) => current).map(([message]) => message)
+
+  const oneByOne = []
+  for (const message of all) if (await isCurrentFlowMessage(message)) oneByOne.push(message)
+  expect(oneByOne).toEqual(accepted)
+
+  // A check that asks the pool instead of the transaction it was given is refused by the test preload.
+  let parkedReads = 0
+  setDatabaseQueryObserverForTest((query) => {
+    if (query.includes('parked_binding')) parkedReads++
+  })
+  try {
+    expect(await db.transaction((tx) => currentFlowMessages(all, tx))).toEqual(accepted)
+  } finally {
+    setDatabaseQueryObserverForTest(undefined)
+  }
+  expect(parkedReads).toBe(1)
 })
 
 test('an Assistant’s message wakes a dormant agent of a parked stream, as a person’s chat does', async () => {

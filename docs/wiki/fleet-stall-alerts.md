@@ -8,7 +8,9 @@ A squad keeps every agent it ever had, and finished streams, executions and mess
 
 Two parts still depend on more than open work: undelivered mail to terminated agents is kept and is looked at again each time, and an active stream without a workflow reads its agents' executions that have no workflow context.
 
-All reads of one check share a limit of 10 seconds (`snapshot-time-limit.ts`), including the wait for a pool connection. Postgres ends the statement itself, so the connection is free again. The round then skips the stall check and logs `Squad stall check skipped this round`. No incident is opened, updated or resolved from a missing snapshot, and stall alerts that are already due wait for the next complete check, because the stall may be over. Provider, sandbox and slot alerts continue as usual.
+Whether an undelivered message may be delivered now is decided by the same rules that delivery uses (`currentFlowMessages` in `workflows/execution.ts`). The rule for parked crews applies to all mail and is read for all recipients of a squad in one statement. Ordinary mail needs nothing else. Mail with a rule of its own, such as workflow assignments, answers and integration events, is then checked message by message.
+
+All reads of one check share a limit of 10 seconds (`snapshot-time-limit.ts`), including these delivery checks and the wait for a pool connection. Each statement gets only the time that is still left, and Postgres ends it itself, so the connection is free again. The round then skips the stall check and logs `Squad stall check skipped this round`. No incident is opened, updated or resolved from a missing snapshot, and stall alerts that are already due wait for the next complete check, because the stall may be over. Provider, sandbox and slot alerts continue as usual.
 
 ## Foreground progress and the demand clock
 
