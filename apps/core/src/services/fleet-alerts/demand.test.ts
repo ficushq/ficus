@@ -1202,14 +1202,17 @@ describe('actionable squad demand', () => {
         },
       })
     }
-    const snapshot = async () => (await getSquadDemandSnapshots({ now: NOW })).get(targetSquadId)!
+    // Times as text: toMatchObject does not compare the value of a Date.
+    const snapshot = async () =>
+      JSON.parse(JSON.stringify((await getSquadDemandSnapshots({ now: NOW })).get(targetSquadId)))
+    const since = at(550).toISOString()
 
     test('is demand by itself, from saved rows alone, and names the agent and tool', async () => {
       await addRunningCall({})
       expect(await snapshot()).toMatchObject({
         count: 1,
-        unservedSince: at(550),
-        stalled: [{ agentId: liveTargetAgentId, since: at(550), toolName: 'squad_bash' }],
+        unservedSince: since,
+        stalled: [{ agentId: liveTargetAgentId, since, toolName: 'squad_bash' }],
       })
     })
 
@@ -1235,7 +1238,7 @@ describe('actionable squad demand', () => {
       await addRunningCall({})
       expect(await snapshot()).toMatchObject({
         count: 1,
-        stalled: [{ agentId: liveTargetAgentId, workStreamId: id, since: at(550), toolName: 'squad_bash' }],
+        stalled: [{ agentId: liveTargetAgentId, workStreamId: id, since, toolName: 'squad_bash' }],
       })
     })
 
@@ -1243,8 +1246,9 @@ describe('actionable squad demand', () => {
       await addWorkStream({ agentIds: [liveTargetAgentId], createdAt: at(10) })
       await addRunningCall({})
       expect(await snapshot()).toMatchObject({
-        unservedSince: at(550),
-        stalled: [{ agentId: liveTargetAgentId, since: at(550), toolName: 'squad_bash' }],
+        count: 2,
+        unservedSince: since,
+        stalled: [{ agentId: liveTargetAgentId, since, toolName: 'squad_bash' }],
       })
     })
 
