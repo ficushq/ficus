@@ -1904,17 +1904,16 @@ proxy_wait_command() {
 sysu() {
   local attempt rc err uid
   uid="$(box_uid)" || return 1
-  err="$(mktemp)"
   for attempt in 1 2 3; do
     rc=0
-    {
+    # stderr is captured in memory, never in a file; stdout passes through fd 3.
+    { err="$({
       "${SUDO[@]}" timeout --kill-after=5s 20s systemctl start "user@${uid}.service" &&
         "${SUDO[@]}" timeout --kill-after=5s 20s runuser -u "${UNIX_USER}" -- \
           env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/${uid}" systemctl --user "$@"
-    } 2>"${err}" || rc=$?
-    if [ "${rc}" = 0 ] || [ "${attempt}" = 3 ] || ! grep -q 'Transport endpoint is not connected' "${err}"; then
-      cat "${err}" >&2
-      rm -f "${err}"
+    } 2>&1 >&3 3>&-)" || rc=$?; } 3>&1
+    if [ "${rc}" = 0 ] || [ "${attempt}" = 3 ] || [[ "${err}" != *'Transport endpoint is not connected'* ]]; then
+      [ -z "${err}" ] || printf '%s\n' "${err}" >&2
       return "${rc}"
     fi
     echo "box-provision.sh: NOTE ${UNIX_USER} user manager bus disconnected during 'systemctl --user $1'; retrying" >&2

@@ -205,6 +205,37 @@ else
   SUDO=(sudo)
 fi
 
+# Files this script needs while it runs go in a private directory under a
+# root-owned one that box users cannot enter, never in /tmp or another
+# world-writable directory: bootstrap also runs on machines that already host
+# boxes. The program is the same text as PROVISION_SCRATCH_PROGRAM in
+# apps/core/src/services/machines/provision-scratch.ts (which explains it).
+PROVISION_SCRATCH_ROOT="${FICUS_HOST_ROOT}/var/lib/ficus/provision"
+PROVISION_SCRATCH_PROGRAM='set -eu
+umask 077
+root=$1 uid=$2 gid=$3
+for path in "${root%/*}" "$root"; do
+  [ ! -L "$path" ] || { echo "refusing linked provisioning directory: $path" >&2; exit 3; }
+done
+[ -d "${root%/*}" ] || install -d -m 0755 -o root -g root "${root%/*}"
+install -d -m 0710 -o root -g "$gid" "$root"
+find "$root" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf -- {} + 2>/dev/null || true
+[ "${4:-}" != prepare ] || exit 0
+dir=$(mktemp -d "$root/run.XXXXXXXX")
+chown "$uid:$gid" "$dir"
+printf "%s\n" "$dir"'
+
+# Sets SCRATCH_DIR to this run's private directory, owned by the calling user.
+# The EXIT trap at the end of this script removes it, also after a failure.
+SCRATCH_DIR=''
+ensure_scratch_dir() {
+  [ -z "${SCRATCH_DIR}" ] || return 0
+  SCRATCH_DIR="$("${SUDO[@]}" sh -c "${PROVISION_SCRATCH_PROGRAM}" sh "${PROVISION_SCRATCH_ROOT}" "$(id -u)" "$(id -g)")"
+}
+remove_scratch_dir() {
+  [ -z "${SCRATCH_DIR}" ] || "${SUDO[@]}" rm -rf -- "${SCRATCH_DIR}"
+}
+
 # Every apt-get in this script waits for the dpkg lock instead of failing on
 # it. On a FRESH droplet's first boot, cloud-init and unattended-upgrades run
 # their own apt-get and hold /var/lib/dpkg/lock-frontend for a minute or more
@@ -327,15 +358,14 @@ install_docker_packages() {
     # standalone script cannot source. Every attempt failing stops bootstrap;
     # there is no unverified fallback source.
     local docker_key_url=https://download.docker.com/linux/ubuntu/gpg docker_key
-    docker_key=$(mktemp)
+    ensure_scratch_dir
+    docker_key="${SCRATCH_DIR}/docker.asc"
     if ! curl -fsSL --connect-timeout 5 --max-time 10 --retry 2 --retry-delay 2 --retry-all-errors \
       -o "${docker_key}" "${docker_key_url}" || [ ! -s "${docker_key}" ]; then
-      rm -f "${docker_key}"
       echo "bootstrap.sh: could not fetch Docker's apt signing key from ${docker_key_url} after 3 attempts" >&2
       exit 1
     fi
     "${SUDO[@]}" gpg --batch --yes --dearmor -o "${DOCKER_KEYRING}" <"${docker_key}"
-    rm -f "${docker_key}"
     "${SUDO[@]}" chmod a+r "${DOCKER_KEYRING}"
 
     printf '%s\n' "${expected_source}" | "${SUDO[@]}" tee "${DOCKER_APT_LIST}" >/dev/null
@@ -496,15 +526,14 @@ install_devbox() {
     return 0
   fi
   # dpkg arch (amd64|arm64) matches the release asset naming exactly.
-  local arch asset tmp
+  local arch asset
   arch="$(dpkg --print-architecture)"
   asset="devbox_${DEVBOX_VERSION}_linux_${arch}.tar.gz"
-  tmp="$(mktemp -d)"
+  ensure_scratch_dir
   curl -fsSL "https://github.com/jetify-com/devbox/releases/download/${DEVBOX_VERSION}/${asset}" \
-    -o "${tmp}/devbox.tar.gz"
-  tar -xzf "${tmp}/devbox.tar.gz" -C "${tmp}"
-  "${SUDO[@]}" install -m 0755 "${tmp}/devbox" "${DEVBOX_BIN}"
-  rm -rf "${tmp}"
+    -o "${SCRATCH_DIR}/devbox.tar.gz"
+  tar -xzf "${SCRATCH_DIR}/devbox.tar.gz" -C "${SCRATCH_DIR}"
+  "${SUDO[@]}" install -m 0755 "${SCRATCH_DIR}/devbox" "${DEVBOX_BIN}"
 }
 
 # ---------------------------------------------------------------------------
@@ -1857,7 +1886,8 @@ forwarding_selftest() {
 
   local tag tmp akf
   tag="tau-fwd-probe-$$"
-  tmp="$(mktemp -d)" || return 2
+  # In the calling user's own home, because ssh reads the key as that user.
+  tmp="$(mktemp -d "${HOME}/.ficus-fwd-probe.XXXXXXXX")" || return 2
   if ! ssh-keygen -q -t ed25519 -N '' -C "${tag}" -f "${tmp}/key" 2>/dev/null; then
     rm -rf "${tmp}"
     return 2
@@ -2542,5 +2572,6 @@ fi
 
 # Route all incidental stdout from the provisioning steps to stderr so the only
 # thing on real stdout is the single capabilities marker line below.
+trap remove_scratch_dir EXIT
 main 1>&2
 print_capabilities

@@ -15,6 +15,7 @@ import {
 import { buildBoxProvisionArtifact } from './box-provision-artifact'
 import { tarCodecFlag, startBoxAndAwaitHealth, type BoxManagerDeps } from './box-manager'
 import { devboxInstallCommand } from './devbox-seed'
+import { PROVISION_SCRATCH_ROOT } from './provision-scratch'
 import type { SshResult, SshRunner } from './ssh'
 
 const repoRoot = join(import.meta.dir, '../../../../../')
@@ -390,7 +391,7 @@ describe('machine script docker contract', () => {
 })
 
 describe('bootstrapMachine', () => {
-  it('pushes the script, runs it, pushes box-provision, and stamps ready', async () => {
+  it('streams and runs the script, pushes box-provision, and stamps ready', async () => {
     const { runner, calls } = makeFakeRunner((command) => {
       if (command.startsWith('install ')) return { exitCode: 0, stdout: '', stderr: '' }
       // The bootstrap run.
@@ -408,21 +409,16 @@ describe('bootstrapMachine', () => {
       },
     })
 
-    // Order: push bootstrap.sh, run bootstrap.sh, push box-provision.sh.
-    expect(calls.length).toBe(3)
-    expect(calls[0].command).toContain('install ')
-    expect(calls[0].command).toContain('/tmp/ficus-bootstrap.sh')
+    // Order: stream + run bootstrap.sh in one command, push box-provision.sh.
+    expect(calls.length).toBe(2)
     expect(calls[0].stdin).toBe(bootstrapSh)
-
-    expect(calls[1].command).toContain('bash ')
-    expect(calls[1].command).toContain('/tmp/ficus-bootstrap.sh')
-    expect(calls[1].command).toContain('--version')
-    expect(calls[1].command).toContain(expectedVersion)
+    expect(calls[0].command).toContain(PROVISION_SCRATCH_ROOT)
+    expect(calls[0].command).toContain(`bash "$file" --version '${expectedVersion}' </dev/null`)
 
     // box-provision.sh lands in root-owned /opt/ficus/bin, so its push is
-    // privileged (sudo install), unlike the world-writable /tmp bootstrap push.
-    expect(calls[2].command).toContain('sudo install ')
-    expect(calls[2].command).toContain('/opt/ficus/bin/box-provision.sh')
+    // privileged (sudo install).
+    expect(calls[1].command).toContain('sudo install ')
+    expect(calls[1].command).toContain('/opt/ficus/bin/box-provision.sh')
 
     // Return value + stamped row.
     expect(caps.arch).toBe('aarch64')
@@ -851,6 +847,13 @@ describe('bootstrap.sh skips redundant apt work on re-run (stubbed host)', () =>
     )
     stub('gpg', 'echo "gpg $*" >> "$HOST_ROOT/calls"; while [ $# -gt 0 ]; do [ "$1" = -o ] && cat > "$2"; shift; done')
     stub('dpkg', 'echo amd64')
+    // An unprivileged test cannot give files to root.
+    stub('chown', 'true')
+    stub(
+      'install',
+      `args=(); while [ $# -gt 0 ]; do case "$1" in -o | -g) shift ;; *) args+=("$1") ;; esac; shift; done
+exec /usr/bin/install "\${args[@]}"`
+    )
     stub('systemctl', 'true')
     stub(
       'dpkg-query',
@@ -2710,7 +2713,7 @@ describe('one prebuilt-preferring source: stamp == reconciler target == pushed b
 
   function okRunner() {
     return makeFakeRunner((command) => {
-      if (command.includes('install ')) return { exitCode: 0, stdout: '', stderr: '' }
+      if (command.startsWith('sudo install ')) return { exitCode: 0, stdout: '', stderr: '' }
       return { exitCode: 0, stdout: `${CAPS_LINE}\n`, stderr: '' }
     })
   }
@@ -2750,8 +2753,8 @@ describe('one prebuilt-preferring source: stamp == reconciler target == pushed b
     // The pushed bootstrap.sh content is the prebuilt one (it is also what the
     // stamp hashed), and the --version flag carries the same hash.
     expect(calls[0].stdin).toBe(SENTINEL_BOOTSTRAP)
-    expect(calls[1].command).toContain(target)
-    expect(calls[2].stdin).toBe(SENTINEL_BOX_PROVISION)
+    expect(calls[0].command).toContain(target)
+    expect(calls[1].stdin).toBe(SENTINEL_BOX_PROVISION)
   })
 
   it('an artifact missing machine/box-provision.sh throws BEFORE any row write (no bogus "unreachable" stamp)', async () => {

@@ -38,6 +38,7 @@ import { BOX_PORT_BUSY_EXIT_CODE, BoxPortBusyError } from './box-port-busy'
 import { BOX_LOCK_TIMEOUT_EXIT_CODE, BoxLockTimeoutError } from './box-lock-timeout'
 import { BOX_SESSIONS_REMAIN_EXIT_CODE, BoxSessionsRemainError } from './box-sessions-remain'
 import { BOX_HOST_MEMORY_PRESSURE_EXIT_CODE, BoxHostMemoryPressureError } from './box-host-memory-pressure'
+import { buildScratchFileCommand } from './provision-scratch'
 import { buildPushFileCommand, defaultSshRunner, defaultSshStreamer } from './ssh'
 import type { SshRunner, SshStreamer } from './ssh'
 import { machineTunnels } from './tunnel-manager'
@@ -2347,9 +2348,9 @@ export async function pullPrivateArchive(
  * Restore a previously pulled `~/.private` archive onto a (new) box — the
  * reverse of {@link pullPrivateArchive}, and the foundation the box migrate
  * primitive builds on. Reads the core-side tar at `archivePath` (a
- * `.../private.tar.gz` the pull wrote), pushes its bytes to a machine-side
- * scratch path (root-installed 0600, so no co-located box user can read the
- * private tree in transit), then runs `box-provision.sh --restore`, which
+ * `.../private.tar.gz` the pull wrote), streams its bytes into a private
+ * root-owned directory on the machine and, in the same command, runs
+ * `box-provision.sh --restore`, which
  * extracts it into the box HOME (the tar's top member is `.private`) and
  * re-owns/locks the tree (box user, 0700). Idempotent: re-restoring simply
  * overwrites.
@@ -2385,37 +2386,25 @@ export async function restorePrivateArchive(
   if (!bytes || bytes.byteLength === 0) return
 
   const unixUser = boxUnixUser(sandboxId)
-  const scratchPath = `/tmp/ficus-restore-${sandboxId}.tar.gz`
-  // Reuse ssh.ts's push-file builder (quoted path, validated mode); `install`
-  // runs under sudo so the 0600 scratch tar lands root-owned.
-  const pushCmd = `sudo ${buildPushFileCommand(scratchPath, '0600')}`
-  // A multi-GB squad workspace tar must not die on the runner's 30s default;
-  // migration passes a large budget (the scratch push AND the extraction both
-  // scale with archive size). Absent = runner default (non-migrate callers).
   const timeoutMs = opts.timeoutMs ?? DEFAULT_BOX_SSH_TIMEOUT_MS
-  const runOpts = { timeoutMs }
-  const pushRes = await runner.run(machine, pushCmd, { stdin: bytes, ...runOpts })
-  if (pushRes.exitCode !== 0) {
-    throw new Error(`private archive push failed for ${sandboxId} (exit ${pushRes.exitCode}): ${pushRes.stderr.trim()}`)
-  }
-
-  const restoreCmd =
-    `sudo bash ${BOX_PROVISION_PATH} --unix-user ${shellQuote(unixUser)} ` +
-    `--restore ${shellQuote(scratchPath)} ${boxProvisionLockArgs(timeoutMs)}`
-  try {
-    const res = await runner.run(machine, restoreCmd, runOpts)
-    if (res.exitCode !== 0) {
-      throw new Error(`box-provision --restore failed for ${sandboxId} (exit ${res.exitCode}): ${res.stderr.trim()}`)
-    }
-  } finally {
-    // The scratch tar is a full copy of the box's private tree sitting in the
-    // machine-shared /tmp (root-owned 0600). Remove it win or lose; best-effort
-    // — a failed rm must never mask the restore's own outcome.
-    try {
-      await runner.run(machine, `sudo rm -f ${shellQuote(scratchPath)}`)
-    } catch {
-      // best-effort cleanup only
-    }
+  // The archive is a full copy of the box's private tree, so it is stored and
+  // removed by root in a directory no box user can enter (provision-scratch.ts).
+  const command = buildScratchFileCommand({
+    fileName: 'restore.tar.gz',
+    content: bytes,
+    run:
+      `bash ${BOX_PROVISION_PATH} --unix-user ${shellQuote(unixUser)} ` +
+      `--restore "$file" ${boxProvisionLockArgs(timeoutMs)} </dev/null`,
+  })
+  // A multi-GB workspace tar must not die on the runner's 30s default, so
+  // callers pass a larger budget. The transfer and the extraction both scale
+  // with the archive and share this one command, hence twice the budget.
+  const res = await runner.run(machine, `sudo bash -c ${shellQuote(command)}`, {
+    stdin: bytes,
+    timeoutMs: 2 * timeoutMs,
+  })
+  if (res.exitCode !== 0) {
+    throw new Error(`box-provision --restore failed for ${sandboxId} (exit ${res.exitCode}): ${res.stderr.trim()}`)
   }
 }
 
