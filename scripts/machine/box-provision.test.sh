@@ -2287,13 +2287,14 @@ d /var/lib/ficus/box-tmp/${BOX}/var-tmp 1777 root root -"
   # systemd removes a scope as its last process ends, which can be while the
   # provisioner reads the directory it is in. Forced here in the real find: of two
   # emptied scopes, the one it visits first removes the other, already listed one.
-  tmux_box app.slice/tmux-spawn-2c0d6e1a-7f7b-4b0e-9a39-0d6f0f3c8a11.scope
-  cat >"${R}/fakedb/on-server-stop" <<EOF
+  vanishing_scopes() {
+    tmux_box app.slice/tmux-spawn-2c0d6e1a-7f7b-4b0e-9a39-0d6f0f3c8a11.scope
+    cat >"${R}/fakedb/on-server-stop" <<EOF
 for e in "\$STUB_R/${MANAGER_CG}/${SERVER_CG}" "\$STUB_R/${MANAGER_CG}"/app.slice/tmux-spawn-*.scope; do echo 'populated 0' >"\$e/cgroup.events"; done
 touch "\$STUB_R/fakedb/scopes-emptied"
 EOF
-  mkdir -p "${R}/.shims"
-  cat >"${R}/.shims/find" <<EOF
+    mkdir -p "${R}/.shims"
+    cat >"${R}/.shims/find" <<EOF
 #!/usr/bin/env bash
 real=$(command -v find)
 [ -e "\$STUB_R/fakedb/scopes-emptied" ] && [ "\$1" = "\$STUB_R/${MANAGER_CG}" ] || exec "\$real" "\$@"
@@ -2302,14 +2303,23 @@ for a in "\$@"; do
   [ "\$a" != -prune ] || args+=(-exec sh -c 'case "\$1" in *.scope) for s in "\${1%/*}"/tmux-spawn-*.scope; do [ "\$s" = "\$1" ] || { rm -r "\$s"; echo gone >>"\$STUB_R/fakedb/scopes-vanished"; }; done ;; esac' sh {} \;)
   args+=("\$a")
 done
-exec "\$real" "\${args[@]}"
+[ ! -e "\$STUB_R/fakedb/unreadable" ] || { "\$real" "\${args[@]}"; echo "find: '\$1/x.slice': Permission denied" >&2; exit 1; }
+exec -a find "\$real" "\${args[@]}"
 EOF
-  chmod +x "${R}/.shims/find"
+    chmod +x "${R}/.shims/find"
+  }
+  vanishing_scopes
   user_provision
   expect_eq 'tmux scope removed while it is looked at: one vanished during the scan' \
     "$(cat "${R}/fakedb/scopes-vanished" 2>/dev/null)" gone
   expect_eq 'tmux scope removed while it is looked at: the box converts' \
     "$PROV_RC $(manager_starts) $(tmp_state)" '0 1 private'
+  rm -rf "${R}"
+  vanishing_scopes
+  touch "${R}/fakedb/unreadable"
+  user_provision
+  expect_eq 'tmux scope removed while another directory cannot be read: the box waits' \
+    "$PROV_RC $(manager_starts) $(tmp_state)" '0 0 waiting running=unknown count=1'
   rm -rf "${R}"
 
   # The server did not stop in time, so nothing is known about the scope.

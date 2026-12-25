@@ -1079,14 +1079,20 @@ try_box_tmp() {
 # below. Docker without containers, D-Bus and the GnuPG services start again on
 # demand. Fails when this cannot be read, so an unreadable slice never counts
 # as idle. A unit that ends while this looks is gone, not unreadable: systemd
-# removes a tmux scope in the moment its last process ends, and find would fail.
+# removes a tmux scope in the moment its last process ends, and find then fails.
+# Ubuntu's find does so even with -ignore_readdir_race, so its message decides.
 box_manager_work() {
-  local uid manager units unit name
+  local uid manager units errors unit name
   uid="$(box_uid)" || return 1
   manager="${FICUS_HOST_ROOT}/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service"
   [ -d "${manager}" ] || return 1
-  units="$("${SUDO[@]}" find "${manager}" -ignore_readdir_race -mindepth 1 -type d \( -name '*.service' -o -name '*.scope' \) -prune -print 2>/dev/null)" || return 1
+  if ! units="$("${SUDO[@]}" env LC_ALL=C find "${manager}" -mindepth 1 -type d \( -name '*.service' -o -name '*.scope' \) -prune -print 2>&1)"; then
+    errors="$(grep '^find: ' <<<"${units}")" || return 1
+    ! grep -qv ': No such file or directory$' <<<"${errors}" || return 1
+  fi
   while IFS= read -r unit; do
+    # Not a path: a message.
+    case "${unit}" in /*) ;; *) continue ;; esac
     name="${unit##*/}"
     case "${name}" in
       '' | init.scope | "${USER_UNIT_NAME}" | "${USER_PROXY_NAME}" | docker.service | dbus.service | dbus-broker.service) continue ;;
