@@ -54,7 +54,8 @@ export const PERMISSION_DESCRIPTIONS = {
   'workspace:read': 'Browse, search, read, and download squad workspace files.',
   'workspace:write': 'Upload files into squad workspaces.',
   'schedules:read': 'View schedules and their execution history.',
-  'schedules:create': 'Create schedules for recurring work.',
+  'schedules:create':
+    'Create schedules. What a schedule does also needs its own permission, such as creating work streams.',
   'schedules:update': 'Edit, enable, disable, and manage existing schedules.',
   'schedules:delete': 'Delete schedules.',
   'schedules:trigger': 'Run a schedule immediately.',
