@@ -337,6 +337,7 @@ async function send(
           metadata: {
             source: 'integration-notification',
             integrationEventId: event.id,
+            ...(event.fact.late ? { late: true } : {}),
             ...(rawGitHubFactsSourceId(event) ? { integrationFactualReason: GITHUB_FACTUAL_PARENT_OBSOLETE } : {}),
             ...(workStreamId ? { workStreamId } : {}),
           },
@@ -354,7 +355,8 @@ async function send(
       throw error
     })
     afterCommit.forEach((callback) => callback())
-    if (message && !message.deliveredAt) {
+    // A late one waits for the rest of its backlog (late-delivery.ts); the reconciler sends them together.
+    if (message && !message.deliveredAt && !event.fact.late) {
       // Acceptance is recorded only by the agent queue receipt, never by this insert.
       const { deliverInboxMessagesToAgent } = await import('../../inbox/inboxDelivery')
       await deliverInboxMessagesToAgent(recipientId, [message.id])
@@ -464,6 +466,7 @@ export async function notifyGitHubCreatedStream(event: Event, workStreamId: stri
         metadata: {
           source: 'integration-notification',
           integrationEventId: event.id,
+          ...(event.fact.late ? { late: true } : {}),
           integrationCreationNotice: true,
           workStreamId: stream.id,
           integrationRuleId: run.triggerId,
@@ -477,7 +480,7 @@ export async function notifyGitHubCreatedStream(event: Event, workStreamId: stri
     throw error
   })
   afterCommit.forEach((callback) => callback())
-  if (message && !message.deliveredAt) {
+  if (message && !message.deliveredAt && !event.fact.late) {
     const { deliverInboxMessagesToAgent } = await import('../../inbox/inboxDelivery')
     await deliverInboxMessagesToAgent(message.recipientId, [message.id])
   }

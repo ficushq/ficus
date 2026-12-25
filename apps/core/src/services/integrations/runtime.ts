@@ -107,6 +107,10 @@ import { EventPollingRunner } from './event-polling-runner'
 import { DbEventPollingCursorStore } from './db-event-polling-cursor-store'
 import { DbEventPollingDispatchStore } from './db-event-polling-dispatch-store'
 import { GitHubPrWatchPolicy } from './github/watch-policy'
+import { githubWebhookGap } from './github/webhook-gap'
+import { publishReadBackGitHubEvent } from './github/ingress'
+import { discoverGitHubRelayInterests } from './relay/github-interests'
+import { webhookDeliveryHealth, webhookDeliveryIssues } from '../webhooks/retry'
 import { nudgeGitHubChecks } from './github/checks-nudge'
 import { notifyPendingPrChecksChanged } from './github/pr-checks-store'
 import { listGitHubPrWorkStreamCandidates, listGitHubTriggerSquads } from './github/database-watch-source'
@@ -515,6 +519,15 @@ const githubPrWatchPolicy = new GitHubPrWatchPolicy({
   lastRealDeliveries: getLastRealWebhookDeliveriesForRepos,
   lastRelayDeliveries: getLastGitHubRelayDeliveries,
   expandRepositories: expandGitHubRepositories,
+  gap: githubWebhookGap,
+  listRepositoryInterests: () =>
+    discoverGitHubRelayInterests({
+      listWorkStreams: listGitHubPrWorkStreamCandidates,
+      listSquads: listGitHubTriggerSquads,
+      resolveConnection: async (squadId, connectionId) =>
+        (await resolveGitHubConnection(squadId, connectionId))?.connection,
+      expandRepositories: expandGitHubRepositories,
+    }),
 })
 const observedPollingSquads = new WeakMap<object, string[]>()
 export const integrationEventPollingRuntime = new EventPollingRunner({
@@ -523,20 +536,23 @@ export const integrationEventPollingRuntime = new EventPollingRunner({
   onCursorSaved: async (watch, previous, next) => {
     notifyPendingPrChecksChanged(watch, previous, next)
     await notifyDeliverySnapshotChanged(watch, previous, next)
+    // A scan that ran out of budget continues in the next tick.
+    if (watch.catchUpRound !== undefined && !next.pendingScan)
+      githubWebhookGap.markDone(watch.resourceKey, watch.catchUpRound)
   },
   dispatchStore: new DbEventPollingDispatchStore(),
   resolveCapability: (watch) =>
     integrationRegistry.capability(watch.providerKey, watch.connection.adapterVersion, 'event_polling'),
   observe: async (event, watch) => {
-    const handled = await publishIntegrationOutputs(
-      watch.providerKey,
-      watch.providerKey === 'github' ? { ...event, githubObservation: { kind: 'poll' } } : event,
-      {
-        kind: 'connection',
-        connectionId: watch.connection.id,
-        squadId: watch.connection.squadId,
-      }
-    )
+    const assignment = { connectionId: watch.connection.id, squadId: watch.connection.squadId }
+    const handled =
+      watch.providerKey === 'github' && watch.catchUpRound !== undefined
+        ? await publishReadBackGitHubEvent(event, assignment)
+        : await publishIntegrationOutputs(
+            watch.providerKey,
+            watch.providerKey === 'github' ? { ...event, githubObservation: { kind: 'poll' } } : event,
+            { kind: 'connection', ...assignment }
+          )
     observedPollingSquads.set(event, handled)
     // Without webhooks, a polled push is what says that the commit's checks start over.
     if (watch.providerKey === 'github') await nudgeGitHubChecks(event)
@@ -720,7 +736,9 @@ export const integrationRoutesService = Object.assign(integrationConnectionServi
                       ),
                       entry.key === 'linear'
                         ? await (await import('./linear/team-access')).linearTeamAccessSetupIssues()
-                        : []
+                        : entry.key === 'github'
+                          ? webhookDeliveryIssues(await webhookDeliveryHealth('github'))
+                          : []
                     ),
       }))
     ),

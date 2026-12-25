@@ -151,7 +151,7 @@ export interface GitHubFeedbackEnvelope {
   /** Checked against the source association table, never trusted as an approval hint. */
   revisionId?: string
   /** Provenance assigned by verified ingress, not provider text/metadata. */
-  observation?: { kind: 'webhook' | 'poll'; deliveryId?: string }
+  observation?: { kind: 'webhook' | 'poll'; deliveryId?: string; late?: boolean }
   content: GitHubFeedbackContent | null
   /** Normalizer-owned parent snapshot for raw OFF freshness only; never a trust/quote grant. */
   rawParent?: GitHubFeedbackContent

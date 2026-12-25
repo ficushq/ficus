@@ -34,6 +34,13 @@ export interface WebhookContext {
   rawBody: string
   /** Transport-independent observability only; handlers must not branch on it. */
   metadata?: Readonly<Record<string, unknown>>
+  /** Processed again some time after it was received: agents are told that its feedback is late. */
+  late?: boolean
+  /**
+   * Present when the delivery is retried after a failure. A handler calls it right before work that must
+   * not run twice (operator commands): from then on the delivery is never processed again.
+   */
+  beforeUnrepeatableWork?: () => Promise<void>
 }
 
 /**
@@ -110,4 +117,6 @@ export interface StoreWebhookEventInput {
   error?: string
   /** Provider delivery ID; a verified delivery with a stored ID is rejected as a duplicate. */
   deliveryId?: string
+  /** Lease the first attempt, so the delivery is processed again unless that attempt settles it (`retry.ts`). */
+  retry?: boolean
 }

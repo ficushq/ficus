@@ -101,7 +101,8 @@ async function executeRuleCommands(
   rule: WebhookActionRule,
   payload: Record<string, unknown>,
   handlerName: string,
-  handledSquadIds: string[] = []
+  handledSquadIds: string[] = [],
+  beforeCommands?: () => Promise<void>
 ): Promise<void> {
   const cwd = rule.cwd || MONOREPO_ROOT
   const secretEnv = { ...(await githubWebhookEnvironment()), ...(await webhookScriptAuthEnv()) }
@@ -111,6 +112,8 @@ async function executeRuleCommands(
       ? { ...secretEnv }
       : undefined
 
+  // Operator commands (a deploy, which may restart this very process) run at most once per delivery.
+  await beforeCommands?.()
   for (const command of rule.commands) {
     log.info(`Running: \`${command.run}\` from ${cwd}`)
     const opts: { cwd: string; timeout?: number; env?: Record<string, string> } = { cwd }
@@ -208,7 +211,13 @@ export const handleGithubPush: WebhookHandler = async (ctx) => {
   log.info(`Commit: ${commitId} - ${commitMsg}`)
 
   try {
-    await executeRuleCommands(rule, ctx.payload as Record<string, unknown>, 'push', ctx.integrationHandledSquadIds)
+    await executeRuleCommands(
+      rule,
+      ctx.payload as Record<string, unknown>,
+      'push',
+      ctx.integrationHandledSquadIds,
+      ctx.beforeUnrepeatableWork
+    )
   } catch (error) {
     const errorMsg = error instanceof Error ? error.message : String(error)
     log.error('push command failed:', errorMsg)

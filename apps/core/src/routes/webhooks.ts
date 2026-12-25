@@ -21,7 +21,10 @@ import {
   storeWebhookEvent,
   markWebhookProcessed,
   markWebhookError,
+  runWebhookAttempt,
+  webhookDeliveryHealth,
 } from '../services/webhooks'
+import { githubWebhookGap } from '../services/integrations/github/webhook-gap'
 import { getProvider, hasProvider, InteractionResponseType } from '../channels'
 import { handleDiscordInteraction } from '../channels/discord/interactions'
 import { dispatchParsedChannelEvent } from '../channels/handler'
@@ -360,12 +363,15 @@ webhooksRouter.post('/:provider', async (c) => {
     return c.json({ error: 'Webhook delivery rejected' }, 400)
   }
 
+  // GitHub's processing is safe to repeat, late and out of order. Linear's is not: it can run operator
+  // commands and has no check for events that newer state has overtaken.
+  const handlers = webhookRegistry.getHandlers(provider, eventType)
+  const retried = provider === 'github' && handlers.length > 0
   const integration = processor.integration ?? provider
-  if (firstPartyIntegrationPlugin(integration) && !(await isIntegrationEnabled(integration)))
-    return c.json({ received: true, ignored: 'integration_disabled' })
-
   let eventId: string
   try {
+    if (firstPartyIntegrationPlugin(integration) && !(await isIntegrationEnabled(integration)))
+      return c.json({ received: true, ignored: 'integration_disabled' })
     eventId = await storeWebhookEvent({
       provider,
       eventType,
@@ -374,10 +380,13 @@ webhooksRouter.post('/:provider', async (c) => {
       signature: headers['x-hub-signature-256'] || headers['x-signature'] || headers['linear-signature'] || null,
       verified: true,
       deliveryId: processor.getDeliveryId?.(ctx),
+      retry: retried,
     })
   } catch (error) {
     // A provider retry of a delivery already stored: acknowledge it without processing it again.
     if (error instanceof DuplicateWebhookDeliveryError) return c.json({ received: true, duplicate: true })
+    // GitHub does not send a failed delivery again: what it said is read back from GitHub instead.
+    if (provider === 'github') githubWebhookGap.reportLostDelivery()
     throw error
   }
 
@@ -399,7 +408,6 @@ webhooksRouter.post('/:provider', async (c) => {
   // It is independent of handler success and never delays this response path.
   materializeActivity()
 
-  const handlers = webhookRegistry.getHandlers(provider, eventType)
   log.info(`${provider}:${eventType} - ${handlers.length} handler(s) registered`)
 
   if (handlers.length === 0) {
@@ -409,6 +417,10 @@ webhooksRouter.post('/:provider', async (c) => {
 
   // Process asynchronously through the same trusted dispatch path used by
   // transport-authenticated synthetic ingress.
+  if (retried) {
+    void runWebhookAttempt(eventId, 1, ctx)
+    return c.json({ received: true, eventType, handlers: handlers.length })
+  }
   ;(async () => {
     try {
       await dispatchVerifiedWebhookContext(ctx)
@@ -436,5 +448,6 @@ webhooksStatusRouter.get('/:provider/status', requirePermission('webhooks:read')
     type: 'standard',
     registered: true,
     secretConfigured: !!processor.getSecret(),
+    ...(provider === 'github' ? { deliveries: await webhookDeliveryHealth(provider) } : {}),
   })
 })

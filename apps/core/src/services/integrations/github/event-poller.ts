@@ -15,6 +15,8 @@ export interface GitHubPrPollingConfig {
   number: number
   /** Latest durable verified real delivery for replay-free polling resumption. */
   lastVerifiedWebhookDeliveryAt?: string
+  /** Deliveries after this may have been lost: read back what happened since (see webhook-gap.ts). */
+  catchUpSince?: string
 }
 
 type CollectionKey = 'issueComments' | 'reviews' | 'reviewComments'
@@ -149,7 +151,7 @@ function nested(object: NativeObject, ...path: string[]): unknown {
   return value
 }
 
-function synthetic(
+export function synthetic(
   type: string,
   payload: NativeObject,
   identity: NativeObject,
@@ -218,7 +220,7 @@ function webhookUser(value: unknown): unknown {
   return user
 }
 
-function webhookIssue(issue: NativeObject): NativeObject {
+export function webhookIssue(issue: NativeObject): NativeObject {
   const normalized: NativeObject = {
     ...issue,
     ...(issue.user === undefined ? {} : { user: webhookUser(issue.user) }),
@@ -229,7 +231,7 @@ function webhookIssue(issue: NativeObject): NativeObject {
   return normalized
 }
 
-function webhookComment(comment: NativeObject): NativeObject {
+export function webhookComment(comment: NativeObject): NativeObject {
   const normalized: NativeObject = {
     ...comment,
     ...(comment.user === undefined ? {} : { user: webhookUser(comment.user) }),
@@ -335,7 +337,9 @@ export class GitHubPrEventPoller implements EventPollingCapability<GitHubPrPolli
     }
 
     let deliveryPresentation: GitHubDeliverySnapshot | undefined
-    const deliveryToBaseline = replayBaselineDelivery(cursor, connection.configuration.lastVerifiedWebhookDeliveryAt)
+    const catchUpSince = normalizeTimestamp(connection.configuration.catchUpSince ?? null)
+    const deliveryToBaseline =
+      catchUpSince ?? replayBaselineDelivery(cursor, connection.configuration.lastVerifiedWebhookDeliveryAt)
     let scan = cursor?.pendingScan
     if (scan && deliveryToBaseline && scan.baselineDeliveryAt !== deliveryToBaseline) {
       // A verified delivery newer than this pending scan invalidates its live
@@ -411,6 +415,7 @@ export class GitHubPrEventPoller implements EventPollingCapability<GitHubPrPolli
           scan.baseline,
           scan.baselineDeliveryAt,
           useCursorCollectionMetadata,
+          Boolean(catchUpSince),
           scan.collections[key],
           signal
         )
@@ -475,7 +480,32 @@ export class GitHubPrEventPoller implements EventPollingCapability<GitHubPrPolli
     const nextReviewComments = { ...previousReviewComments, ...scan.collections.reviewComments!.fingerprints }
     const events: VerifiedIngressEvent[] = []
 
-    if (cursor) {
+    if (catchUpSince) {
+      // The cursor may be old or missing here. Emit the current state when it changed since the gap
+      // began; what was received anyway is dropped against the recorded events (webhook-catch-up.ts).
+      const closed = currentPr.state === 'closed'
+      const transitionAt = closed
+        ? nextPr.merged === true
+          ? (nextPr.merged_at ?? nextPr.closed_at)
+          : nextPr.closed_at
+        : nextPr.updated_at
+      if (afterCutoff(transitionAt, catchUpSince))
+        events.push(
+          synthetic(
+            'pull_request',
+            { action: closed ? 'closed' : 'synchronize', number, pull_request: nextPr, repository },
+            closed
+              ? {
+                  id: nextPr.id,
+                  state: currentPr.state,
+                  merged: currentPr.merged,
+                  headSha: currentPr.headSha,
+                  transitionAt,
+                }
+              : { id: nextPr.id, headSha: currentPr.headSha, transitionAt }
+          )
+        )
+    } else if (cursor) {
       if (cursor.pr.state !== currentPr.state || cursor.pr.merged !== currentPr.merged) {
         const action = currentPr.state === 'closed' ? 'closed' : 'reopened'
         const transitionAt = nextPr.merged === true ? (nextPr.merged_at ?? nextPr.closed_at) : nextPr.closed_at
@@ -587,6 +617,7 @@ export class GitHubPrEventPoller implements EventPollingCapability<GitHubPrPolli
     baseline: boolean,
     baselineCutoff: string | undefined,
     useCursorCollectionMetadata: boolean,
+    catchUp: boolean,
     resume?: CollectionScanState,
     signal?: EventPollingSignal
   ): Promise<CollectionResult> {
@@ -668,7 +699,9 @@ export class GitHubPrEventPoller implements EventPollingCapability<GitHubPrPolli
           fingerprints[id] = fingerprint
           const changed = previous[id]?.fingerprint !== fingerprint.fingerprint
           const recoveryAction = baseline
-            ? collectionRecoveryAction(key, Boolean(previous[id]), item, baselineCutoff)
+            ? (collectionRecoveryAction(key, Boolean(previous[id]), item, baselineCutoff) ??
+              // GitHub does not say when a review was dismissed; only a catch-up can tell whether it is news.
+              (catchUp && key === 'reviews' && item.state === 'dismissed' ? 'dismissed' : undefined))
             : undefined
           if (changed && (!baseline || recoveryAction)) {
             objects[id] = item
