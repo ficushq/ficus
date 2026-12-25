@@ -159,8 +159,9 @@ export async function canWriteStreamInputs(
   stream: Pick<StreamRow, 'id' | 'squadId' | 'ownerAgentId' | 'agentIds'>,
   store: DbHandle = db
 ): Promise<boolean> {
-  if (await hasPermission(identity, 'workstreams:update', stream.squadId)) return true
-  if (identity.type !== 'agent' || !(await hasPermission(identity, 'workstreams:respond', stream.squadId))) return false
+  if (await hasPermission(identity, 'workstreams:update', stream.squadId, store)) return true
+  if (identity.type !== 'agent' || !(await hasPermission(identity, 'workstreams:respond', stream.squadId, store)))
+    return false
   return isBoundWorkStreamWorker(stream, identity.agentId, store)
 }
 

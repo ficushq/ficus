@@ -110,7 +110,8 @@ export async function forwardAssistantUpdates(limit = 10, deliver = deliverInbox
         row.agent.squadId
       )
         return
-      if (!(await hasPermission({ type: 'user', userId: row.conversation.ownerUserId }, 'chat:send'))) return
+      if (!(await hasPermission({ type: 'user', userId: row.conversation.ownerUserId }, 'chat:send', undefined, tx)))
+        return
       const content = row.message.content.slice(0, 12000)
       if ((contextBytes.get(row.agent.id) ?? 0) + content.length > 12000) return
       contextBytes.set(row.agent.id, (contextBytes.get(row.agent.id) ?? 0) + content.length)

@@ -143,7 +143,7 @@ async function assignFirstAdminIfNone(userId: string): Promise<boolean> {
     if (await hasAdminUsers(tx)) return false
 
     // Admin role must exist (created by config sync)
-    const adminRole = await Role.findBySlug('admin')
+    const adminRole = await Role.findBySlug('admin', tx)
     if (!adminRole) {
       throw new Error('Admin role not found. System is misconfigured — ensure config sync has run.')
     }

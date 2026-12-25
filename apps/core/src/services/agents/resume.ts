@@ -1,6 +1,6 @@
 import { randomUUID } from 'crypto'
 import { and, desc, eq, inArray, sql } from 'drizzle-orm'
-import { db } from '../../db'
+import { db, type DbTx } from '../../db'
 import { agents, executions } from '../../db/schema'
 import { Agent } from '../../entities/Agent'
 import { eventEmitter } from '../../lib/infra/event-emitter'
@@ -57,7 +57,10 @@ export function setResumeHaltedBeforeAuthoritativeLockHookForTests(
  */
 export async function resumeHaltedAgentAuthoritatively(
   agentId: string,
-  authorize: (target: { ownerUserId: string | null; squadId: string | null }) => Promise<boolean> = async () => true
+  authorize: (
+    target: { ownerUserId: string | null; squadId: string | null },
+    tx: DbTx
+  ) => Promise<boolean> = async () => true
 ): Promise<ResumeHaltedResult> {
   const result = await db.transaction(async (tx) => {
     const { state: maintenance, databaseNow } = await maintenanceStore.readLocked(tx)
@@ -72,7 +75,7 @@ export async function resumeHaltedAgentAuthoritatively(
     ) {
       return { outcome: 'stale' as const }
     }
-    if (!(await authorize({ ownerUserId: target.ownerUserId, squadId: target.squadId }))) {
+    if (!(await authorize({ ownerUserId: target.ownerUserId, squadId: target.squadId }, tx))) {
       return { outcome: 'forbidden' as const }
     }
 
