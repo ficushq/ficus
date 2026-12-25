@@ -8,9 +8,9 @@
     "types": ["bun"]
   },
   "files": [
-    "scripts/test-date-matching.ts",
+    "scripts/test-value-matching.ts",
     "scripts/upgrade-pi.ts",
     ".github/pi-upgrade.test.ts",
-    ".github/test-date-matching.test.ts"
+    ".github/test-value-matching.test.ts"
   ]
 }

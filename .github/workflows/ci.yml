@@ -607,8 +607,8 @@ jobs:
         run: bun test ./agent-session-test-env.test.ts
         working-directory: .github
 
-      - name: Validate date comparison in toMatchObject
-        run: bun test ./test-date-matching.test.ts
+      - name: Validate value comparison in toMatchObject
+        run: bun test ./test-value-matching.test.ts
         working-directory: .github
 
       - name: Validate typecheck diagnostics evidence gate

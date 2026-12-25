@@ -3,10 +3,10 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { runInNewContext } from 'node:vm'
 
-// scripts/test-date-matching.ts makes toMatchObject compare dates; .github/bunfig.toml preloads it here.
+// scripts/test-value-matching.ts makes toMatchObject compare dates, maps, errors and the like; .github/bunfig.toml preloads it here.
 
 const root = resolve(import.meta.dir, '..')
-const preload = join(root, 'scripts/test-date-matching.ts')
+const preload = join(root, 'scripts/test-value-matching.ts')
 const early = () => new Date('2026-01-01T00:00:00.000Z')
 const late = () => new Date('2026-01-01T00:00:00.001Z')
 
@@ -78,6 +78,58 @@ test('a matched object keeps its dates, and a failure shows both', () => {
   expect(() => expect(received).toMatchObject({ at: late() })).toThrow(early().toISOString())
 })
 
+class CodeError extends Error {
+  constructor(
+    message: string,
+    readonly code: string
+  ) {
+    super(message)
+  }
+}
+const bytes = (...values: number[]) => new Uint8Array(values).buffer
+const contents: Array<[name: string, value: () => object, different: () => object]> = [
+  ['a map', () => new Map([['at', early()]]), () => new Map([['at', late()]])],
+  ['a map with more entries', () => new Map([[1, 1]]), () => new Map()],
+  ['a set', () => new Set([1, 2]), () => new Set([1, 3])],
+  ['a regular expression', () => /a/, () => /b/],
+  ['the flags of a regular expression', () => /a/, () => /a/i],
+  ['an array buffer', () => bytes(1, 2), () => bytes(1, 3)],
+  ['a boxed number', () => new Number(1), () => new Number(2)],
+  ['a boxed string', () => new String('ab'), () => new String('ac')],
+  ['a boxed boolean', () => new Boolean(true), () => new Boolean(false)],
+  ['a boxed bigint', () => Object(1n), () => Object(2n)],
+  ['the message of an error', () => new Error('a'), () => new Error('b')],
+  ['the name of an error', () => new TypeError('a'), () => new RangeError('a')],
+  ['the property of an error', () => new CodeError('a', 'x'), () => new CodeError('a', 'y')],
+  ['the cause of an error', () => new Error('a', { cause: early() }), () => new Error('a', { cause: late() })],
+  ['a value of another type', () => new Map(), () => new Set()],
+]
+test.each(contents)('toMatchObject compares %s', (_name, value, different) => {
+  for (const wrap of [(entry: object) => entry, (entry: object) => ({ rows: [{ entry }] })]) {
+    const received = wrap(value())
+    expect(received).toMatchObject(wrap(value()))
+    expect(received).not.toMatchObject(wrap(different()))
+    expect(() => expect(received).toMatchObject(wrap(different()))).toThrow('expect(received)')
+    // Matching changes neither side.
+    expect(received).toEqual(wrap(value()))
+  }
+  expect({ entry: {} }).not.toMatchObject({ entry: value() })
+  expect({ entry: null }).not.toMatchObject({ entry: value() })
+})
+
+test('an expected error stays partial, and matchers inside a map still work', () => {
+  const received = { error: new CodeError('a', 'x') }
+  expect(received).toMatchObject({ error: new Error('a') })
+  expect({ error: new Error('a', { cause: 1 }) }).toMatchObject({ error: new Error('a') })
+  expect({ error: { name: 'Error', message: 'a' } }).not.toMatchObject({ error: new Error('a') })
+  expect({ error: new Error('a') }).toMatchObject({ error: { message: 'a' } })
+
+  const map = new Map([['id', 'abc']])
+  expect({ map }).toMatchObject({ map: new Map([['id', expect.any(String)]]) })
+  expect({ map }).not.toMatchObject({ map: new Map([['id', expect.any(Number)]]) })
+  expect(map.get('id')).toBe('abc')
+})
+
 test('the rest of the assertion is as partial and as strict as before', () => {
   expect.assertions(8)
   const expected = { at: early(), row: { id: 1 }, name: expect.stringContaining('a') }
@@ -96,7 +148,7 @@ test('the rest of the assertion is as partial and as strict as before', () => {
   expect({ at: early(), self: cycle }).toMatchObject(cycle)
 })
 
-test('every Bun test configuration preloads the date comparison', () => {
+test('every Bun test configuration preloads the value comparison', () => {
   const configs = files('*bunfig*.toml')
   expect(configs.length).toBeGreaterThan(10)
   const missing = configs.filter((file) => {
@@ -105,7 +157,7 @@ test('every Bun test configuration preloads the date comparison', () => {
     }
     return !settings?.preload?.some((entry) => resolve(root, dirname(file), entry) === preload)
   })
-  expect(missing, 'Add scripts/test-date-matching.ts to [test].preload in these files').toEqual([])
+  expect(missing, 'Add scripts/test-value-matching.ts to [test].preload in these files').toEqual([])
 })
 
 test('every workspace with tests has its own Bun test configuration', () => {

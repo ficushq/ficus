@@ -2,4 +2,4 @@
 # The standalone persistent-volume restart fixture does not import Core's DB
 # layer. Keep the runtime guard, but deliberately omit Core's normal DB preload
 # so this phase owns exactly its ficus-fifo-restart-* Compose project.
-preload = ["./scripts/check-bun-test-runtime.ts", "./scripts/test-date-matching.ts"]
+preload = ["./scripts/check-bun-test-runtime.ts", "./scripts/test-value-matching.ts"]

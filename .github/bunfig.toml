@@ -8,5 +8,5 @@
 # require the ParadeDB test container) never run, which is exactly what that
 # job needs, and `maxConcurrency` below is actually applied.
 [test]
-preload = ["../scripts/test-date-matching.ts", "./exe-lifecycle-preload.ts"]
+preload = ["../scripts/test-value-matching.ts", "./exe-lifecycle-preload.ts"]
 maxConcurrency = 1

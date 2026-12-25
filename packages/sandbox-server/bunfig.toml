@@ -1,2 +1,2 @@
 [test]
-preload = ["../../scripts/test-date-matching.ts"]
+preload = ["../../scripts/test-value-matching.ts"]
