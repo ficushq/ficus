@@ -24,7 +24,7 @@ export interface GitHubOutputPass {
   editHistory?: Map<string, Promise<GitHubEditorVerification | null>>
   dismissals?: Map<string, Promise<GitHubReviewDismissal | null>>
   resources: number
-  deliveries?: Map<string, Array<{ eventId: string; deliveryId: string }>>
+  deliveries?: Map<string, Array<{ eventId: string; deliveryId: string; together: boolean }>>
   native: Map<
     string,
     Promise<{ repositoryAuthorized: boolean; nativeAuthorized: boolean; unavailable?: true; checkedAt: Date }>

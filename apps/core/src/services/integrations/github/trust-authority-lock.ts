@@ -2,10 +2,11 @@ import { sql } from 'drizzle-orm'
 import { db, transactionInTurn, type DbTx } from '../../../db'
 
 /**
- * How long a holder may wait for one lock, a row or another advisory lock, until its transaction ends. The watchdog ends a silent holder after 25 s by closing
- * its connection, but Postgres does not notice that while the statement waits: the session keeps the
- * authority lock until the row is free, so everyone behind it is held up and ended in turn. Postgres
- * itself ends this wait earlier, which rolls back and frees the authority lock at once.
+ * How long a holder may wait for one lock, a row or another advisory lock, until its transaction ends.
+ * The watchdog ends a silent holder after 25 s by closing its connection, but Postgres does not notice
+ * that while the statement waits: the session keeps the authority lock until the row is free, so
+ * everyone behind it is held up and ended in turn. Postgres itself ends this wait earlier, which rolls
+ * back and frees the authority lock at once.
  */
 export const AUTHORITY_ROW_LOCK_TIMEOUT_MS = 20_000
 

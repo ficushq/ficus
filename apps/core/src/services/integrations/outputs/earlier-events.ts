@@ -1,15 +1,14 @@
-import { and, eq, sql } from 'drizzle-orm'
+import { workStreamRef, workStreamTitle } from '@ficus/shared'
+import { and, eq, inArray, or, sql } from 'drizzle-orm'
 import {
   db,
+  githubFeedbackSources,
   integrationOutputEarlierEvents,
   integrationOutputEvents,
   workStreamFlowRuns,
   workStreams,
   type DbTx,
 } from '../../../db'
-import { createLogger } from '../../../lib/infra/logger'
-
-const log = createLogger('integration-outputs')
 
 /**
  * The events of a pull request that a newly bound stream has not been given yet. One row per event, so
@@ -21,8 +20,8 @@ export type EarlierEvent = Pick<
   'workStreamId' | 'eventId' | 'attempts'
 >
 
-/** Give up after this many tries (about five hours), so that an event nobody may see is not kept for ever. */
-const MAX_ATTEMPTS = 12
+/** Tries (about five hours) after which an event that still cannot be decided is not simply tried again. */
+export const EARLIER_EVENT_PATIENCE = 12
 
 /** Record, in the binding's transaction, everything already stored about the event's resource since the flow began. */
 export async function recordEarlierEvents(
@@ -62,6 +61,41 @@ export async function listEarlierEvents(limit: number, workStreamId?: string): P
     .limit(limit)
 }
 
+/**
+ * Whether the event, or the raw one it is the reviewed copy of, is still owed to the stream. Another
+ * worker phase can route it first; it travels with the rest of the backlog all the same.
+ */
+export async function isOwedEarlierEvent(
+  tx: DbTx,
+  event: typeof integrationOutputEvents.$inferSelect,
+  workStreamId: string
+): Promise<boolean> {
+  const revisionId = event.fact.github?.revisionId
+  const { eventId } = integrationOutputEarlierEvents
+  const [row] = await tx
+    .select({ eventId })
+    .from(integrationOutputEarlierEvents)
+    .where(
+      and(
+        eq(integrationOutputEarlierEvents.workStreamId, workStreamId),
+        or(
+          eq(eventId, event.id),
+          revisionId
+            ? inArray(
+                eventId,
+                tx
+                  .select({ id: githubFeedbackSources.eventId })
+                  .from(githubFeedbackSources)
+                  .where(eq(githubFeedbackSources.revisionId, revisionId))
+              )
+            : undefined
+        )
+      )
+    )
+    .limit(1)
+  return !!row
+}
+
 const sameRow = (row: EarlierEvent) =>
   and(
     eq(integrationOutputEarlierEvents.workStreamId, row.workStreamId),
@@ -75,15 +109,38 @@ export async function settleEarlierEvent(row: EarlierEvent): Promise<void> {
 
 /** The event could not be decided: try again after a backoff that doubles from 30 s to an hour. */
 export async function deferEarlierEvent(row: EarlierEvent): Promise<void> {
-  if (row.attempts + 1 >= MAX_ATTEMPTS) {
-    log.warn(`Gave up routing earlier event ${row.eventId} to work stream ${row.workStreamId}`)
-    return settleEarlierEvent(row)
-  }
   await db
     .update(integrationOutputEarlierEvents)
     .set({
       attempts: row.attempts + 1,
-      nextAttemptAt: sql`clock_timestamp() + interval '30 seconds' * least(power(2, ${row.attempts}::int), 120)`,
+      nextAttemptAt: sql`clock_timestamp() + interval '30 seconds' * power(2, least(${row.attempts}::int, 7))`,
     })
     .where(sameRow(row))
+}
+
+/**
+ * Tell the stream's owner, once per stream, that something a person wrote could not be delivered yet.
+ * Only its address is named: the author filter has not let its text through.
+ */
+export async function reportWaitingEarlierEvent(row: EarlierEvent, url?: string): Promise<void> {
+  const { WorkStream } = await import('../../../entities/WorkStream')
+  const { InboxMessage } = await import('../../../entities/InboxMessage')
+  const { resolveWorkStreamRecipient } = await import('../../squad/work-stream-notifications')
+  const stream = await WorkStream.find(row.workStreamId)
+  const owner = stream && (await resolveWorkStreamRecipient(stream))
+  if (!stream || !owner) return
+  await InboxMessage.sendOnce(
+    {
+      recipientId: owner.id,
+      senderType: 'system',
+      subject: `Earlier pull request feedback is still waiting: ${workStreamTitle(stream)}`,
+      content: [
+        `Work ${workStreamRef(stream)} was linked to a pull request that already had comments or reviews. At least one of them could not be checked for about five hours, so the agents working on it have not seen it${url ? `: ${url}` : '.'}`,
+        "If the squad's GitHub author filter is on, it waits with the held GitHub feedback until a person reviews it. Otherwise Ficus keeps trying once an hour. This message is sent only once for this work.",
+      ].join('\n\n'),
+      metadata: { source: 'earlier-feedback-waiting', workStreamId: stream.id, integrationEventId: row.eventId },
+      wakeEligible: true,
+    },
+    `earlier-feedback-waiting:${stream.id}`
+  )
 }

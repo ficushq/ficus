@@ -59,6 +59,8 @@ import { createLogger } from '../../../lib/infra/logger'
 import {
   isGitHubOutputAdmitted,
   prepareGitHubOutputOutcome,
+  isEarlierGitHubEventDecided,
+  holdUnconfirmedGitHubFeedback,
   githubMatchingEvent,
   lockGitHubOutputAuthority,
   GITHUB_OUTPUT_SUPPRESSED,
@@ -88,13 +90,16 @@ import { isInferredCIObservation, isWorkflowRunEvidence, currentOutputRecipients
 import { routeDeliveryApproval } from './approval-routing'
 import {
   deferEarlierEvent,
+  isOwedEarlierEvent,
+  EARLIER_EVENT_PATIENCE,
   listEarlierEvents,
   recordEarlierEvents,
+  reportWaitingEarlierEvent,
   settleEarlierEvent,
   type EarlierEvent,
 } from './earlier-events'
-import { deliverLateOutputs, lateDeliveryHeld } from './late-delivery'
-import { isOvertakenGitHubEvent } from '../github/overtaken'
+import { deliveredTogether, deliverLateOutputs, lateDeliveryHeld } from './late-delivery'
+import { isOvertakenGitHubEvent, isStateNotice, observedChange } from '../github/overtaken'
 export { outputRecipients } from './routing-audience'
 
 const log = createLogger('integration-outputs')
@@ -436,27 +441,49 @@ export async function routeEarlierOutputs(workStreamId?: string) {
       const outcome = await withGitHubCandidate(() => routeEarlierOutput(row), 'no-room' as const)
       if (outcome === 'no-room') return
       if (outcome === 'done') await settleEarlierEvent(row)
-      else await deferEarlierEvent(row)
+      else await postponeEarlierOutput(row)
     }
   })
+}
+
+/**
+ * What a person wrote is never dropped: after hours without an answer it is held for a person where the
+ * author filter is on, and tried again every hour where it is off. A notice about state is given up.
+ */
+async function postponeEarlierOutput(row: EarlierEvent): Promise<void> {
+  const event = row.attempts + 1 >= EARLIER_EVENT_PATIENCE ? await readOutputEvent(db, row.eventId) : undefined
+  if (!event) return deferEarlierEvent(row)
+  if (isStateNotice(observedChange(event.fact))) {
+    log.warn(`Gave up routing earlier event ${row.eventId} to work stream ${row.workStreamId}`)
+    return settleEarlierEvent(row)
+  }
+  try {
+    // Told first: once it is held, a retry finds nothing left to do.
+    await reportWaitingEarlierEvent(row, event.fact.url)
+    if (await holdUnconfirmedGitHubFeedback(event)) return settleEarlierEvent(row)
+  } catch (error) {
+    log.warn(`Earlier event ${row.eventId} could not be held for review yet`, error)
+  }
+  await deferEarlierEvent(row)
 }
 
 async function routeEarlierOutput(row: EarlierEvent): Promise<'done' | 'later' | 'no-room'> {
   // Any refusal may only mean that the pass is used up. That says nothing about the event.
   const refused = () => (githubPassUsedUp() ? 'no-room' : 'later')
   try {
+    const [stream] = await db
+      .select({ status: workStreams.status })
+      .from(workStreams)
+      .where(eq(workStreams.id, row.workStreamId))
+    if (!stream || !['active', 'queued'].includes(stream.status)) return 'done'
     const event = await readOutputCandidate(db, row.eventId)
     if (!event) return refused()
-    const outcome = await prepareGitHubOutputOutcome(event)
+    // It was settled when nothing followed the pull request. Now something does, so it is checked again.
+    const outcome = await prepareGitHubOutputOutcome(event, { owed: true })
     if (outcome.kind === 'settle') return 'done'
     if (outcome.kind === 'defer') {
       if (githubPassUsedUp()) return 'no-room'
-      // With the author filter on, a raw event that was settled is never prepared again. Its reviewed copy
-      // has a record of its own.
-      const settledRaw = !!event.matchedAt && !event.sourceKey.startsWith('github-')
-      if (settledRaw && event.authority.kind === 'connection')
-        return (await isGitHubAuthorFilterEnabled(db, event.authority.squadId)) ? 'done' : 'later'
-      return 'later'
+      return (await isEarlierGitHubEventDecided(event)) ? 'done' : 'later'
     }
     if (!(await shouldNotifyEvent(db, outcome.event))) return 'done'
     return (await routeOutputEvent(outcome.event, [row.workStreamId])) ? 'done' : refused()
@@ -531,6 +558,7 @@ async function routeOutputEvent(event: Event, only?: string[]): Promise<boolean>
             workStreamId: id,
             subscriptionId: subscription.id,
             subscription,
+            backlog: !!only || (await isOwedEarlierEvent(tx, event, id)),
             ...(evidence ? { status: 'superseded' as const, reason: WORKFLOW_RUN_REASON } : {}),
           })
           .onConflictDoNothing()
@@ -573,13 +601,13 @@ async function routeOutputEvent(event: Event, only?: string[]): Promise<boolean>
     // A new original intent may join this pass only AFTER commit and within its global row cap.
     // Otherwise it remains pending for the next fair selection, never accepted with stale evidence.
     const cohort = githubOutputPass()?.deliveries
-    // A late one is held for the rest of its backlog instead.
-    if (event.integration === 'github' && cohort && !event.fact.late && reserveGitHubEvent(event.id)) {
+    // A late or an earlier one is held for the rest of its backlog instead.
+    if (event.integration === 'github' && cohort && !event.fact.late && !only && reserveGitHubEvent(event.id)) {
       let count = [...cohort.values()].reduce((total, rows) => total + rows.length, 0)
       for (const deliveryId of committedIntents) {
         if (count >= 25) break
         const rows = cohort.get(id) ?? []
-        rows.push({ eventId: event.id, deliveryId })
+        rows.push({ eventId: event.id, deliveryId, together: false })
         cohort.set(id, rows)
         count++
       }
@@ -792,6 +820,7 @@ async function reconcileOutputDeliveriesInPass(workStreamId: string, prepared?: 
           eventId: integrationOutputEvents.id,
           deliveryId: integrationOutputDeliveries.id,
           integration: integrationOutputEvents.integration,
+          together: deliveredTogether(),
         })
         .from(integrationOutputDeliveries)
         .innerJoin(integrationOutputEvents, eq(integrationOutputEvents.id, integrationOutputDeliveries.eventId))
@@ -812,15 +841,20 @@ async function reconcileOutputDeliveriesInPass(workStreamId: string, prepared?: 
   const selected = cohort?.get(workStreamId) ?? []
   cohort?.delete(workStreamId)
   const late: PreparedOutputDelivery[] = []
+  // Those delivered together keep their order: when there is no room for one, the ones after it wait too.
+  let noRoom = false
   for (const row of [...selected.map((row) => ({ ...row, integration: 'github' })), ...queried]) {
+    if (row.together && noRoom) continue
     const process = async () => {
       const event = await readOutputCandidate(db, row.eventId)
-      if (event)
-        await reconcileOutputDeliveryCandidates(
+      const considered =
+        !!event &&
+        (await reconcileOutputDeliveryCandidates(
           workStreamId,
           [{ event, deliveryId: row.deliveryId }],
-          prepared ?? (event.fact.late ? late : undefined)
-        )
+          prepared ?? (row.together ? late : undefined)
+        ))
+      if (!considered) noRoom = true
     }
     if (row.integration !== 'github') {
       await process()
@@ -845,7 +879,7 @@ async function reconcileOutputDeliveryCandidates(
   candidates: Array<{ event: Event; deliveryId: string }>,
   /** When given, collect the rows to accept here instead of accepting each on its own. */
   prepared?: PreparedOutputDelivery[]
-) {
+): Promise<boolean> {
   const renewal = await renewKnownGitHubOutputs(
     candidates.filter(({ event }) => event.integration === 'github').map(({ event }) => event.id)
   )
@@ -853,7 +887,7 @@ async function reconcileOutputDeliveryCandidates(
   // touching these rows would repeatedly bury the tail behind the same eight native reads.
   const deferred = new Set(renewal.deferred)
   candidates = candidates.filter(({ event }) => !deferred.has(event.id))
-  if (!candidates.length) return
+  if (!candidates.length) return false
   const afterCommit: Array<() => void> = []
   const wake = new Map<string, { deliveryId: string; target: Delivery['targets'][number] }>()
   let superseded = false
@@ -1110,6 +1144,7 @@ async function reconcileOutputDeliveryCandidates(
     if (prepared) prepared.push({ deliveryId, agentId: target.agentId, inboxId: target.inboxId })
     else await acceptOutputDelivery(deliveryId, target)
   }
+  return true
 }
 
 /**
@@ -1976,6 +2011,7 @@ export async function prepareOutputDeliveryPass() {
       eventId: integrationOutputEvents.id,
       deliveryId: integrationOutputDeliveries.id,
       workStreamId: integrationOutputDeliveries.workStreamId,
+      together: deliveredTogether(),
     })
     .from(integrationOutputDeliveries)
     .innerJoin(integrationOutputEvents, eq(integrationOutputEvents.id, integrationOutputDeliveries.eventId))
@@ -1988,10 +2024,10 @@ export async function prepareOutputDeliveryPass() {
     )
     .orderBy(integrationOutputDeliveries.updatedAt, integrationOutputDeliveries.id)
     .limit(limit)
-  for (const { workStreamId, eventId, deliveryId } of rows) {
+  for (const { workStreamId, eventId, deliveryId, together } of rows) {
     if (!reserveGitHubEvent(eventId)) continue
     const group = pass.deliveries.get(workStreamId) ?? []
-    group.push({ eventId, deliveryId })
+    group.push({ eventId, deliveryId, together })
     pass.deliveries.set(workStreamId, group)
   }
 }

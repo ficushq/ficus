@@ -1,5 +1,5 @@
 {
-  "id": "86d9d4eb-f1ca-4e5d-b276-620aa252fd5d",
+  "id": "e1ca06be-abf6-46f4-b215-ccbc79a61eae",
   "prevId": "3b6e06f5-834b-4c6e-b7dc-8c1e18fdaeee",
   "version": "7",
   "dialect": "postgresql",
@@ -10516,6 +10516,13 @@
           "type": "text",
           "primaryKey": false,
           "notNull": false
+        },
+        "backlog": {
+          "name": "backlog",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
         },
         "created_at": {
           "name": "created_at",

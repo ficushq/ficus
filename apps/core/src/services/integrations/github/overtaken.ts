@@ -61,6 +61,11 @@ export function observedChange(fact: IntegrationOutputFact): ObservedChange {
   }
 }
 
+/** A notice about state, as opposed to something a person wrote. */
+export function isStateNotice(change: Pick<ObservedChange, 'output' | 'action'>): boolean {
+  return STATE_NOTICES.includes(change.output) && !WRITTEN.includes(change.action)
+}
+
 function openOrClosed(change: ObservedChange): 'open' | 'closed' | null {
   if (['pull_request.closed', 'pull_request.merged'].includes(change.output)) return 'closed'
   if (!['pull_request.updated', 'issue.updated'].includes(change.output)) return null
@@ -73,8 +78,7 @@ function openOrClosed(change: ObservedChange): 'open' | 'closed' | null {
  * a new or edited title and description) is always delivered, however late. A merge is final.
  */
 export function isOvertaken(change: ObservedChange, others: readonly ObservedChange[]): boolean {
-  if (!Number.isFinite(change.at) || !STATE_NOTICES.includes(change.output) || WRITTEN.includes(change.action))
-    return false
+  if (!Number.isFinite(change.at) || !isStateNotice(change)) return false
   const later = others.filter((other) => other.at > change.at)
   const newerHead = () =>
     later.some(

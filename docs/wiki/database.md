@@ -96,12 +96,17 @@ When you add a step after one of these transactions commits, ask what a retry se
 because the commit just happened needs a record of what is still owed, written in that transaction.
 Routing a pull request's earlier events to a newly bound stream is the example: the binding writes one
 row per event to `integration_output_earlier_events`. The first eight are routed at once and the worker's
-tick does the rest, a few per pass and in turns between streams. A row goes away when its event was
-routed or never can be. An event that cannot be decided yet is tried again with a growing delay, and is
-given up, with a log line, after twelve tries (about five hours).
+tick does the rest, a few per pass and in turns between streams. Each is checked like a new event, so the
+author filter holds what it would hold otherwise, and the stream gets them in combined messages.
 
-Work whose own change has committed uses
-`reconcileOutputDeliveriesSafely`, so a failed delivery pass is not reported as a failed change.
+A row goes away when its event was routed, was refused for good, or waits for a person or for the release
+of its reviewed copy. An event that cannot be decided yet is tried again with a growing delay, up to an
+hour. After about five hours a notice about state is given up, with a log line. What a person wrote is
+not: with the author filter on it is held for review, with the filter off it is tried once an hour until
+the stream ends, and the stream's owner is told once.
+
+Work whose own change has committed uses `reconcileOutputDeliveriesSafely`, so a failed delivery pass is not
+reported as a failed change.
 `test-utils/end-stalled-turn.ts` ends a transaction the way the watchdog does.
 
 ### `createPostgresConnection(url, options)`

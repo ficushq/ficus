@@ -1901,6 +1901,8 @@ export const integrationOutputDeliveries = pgTable(
       .notNull()
       .default([]),
     reason: text('reason'),
+    /** Caught up after the stream was bound to the pull request: handed over together with the others. */
+    backlog: boolean('backlog').notNull().default(false),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
