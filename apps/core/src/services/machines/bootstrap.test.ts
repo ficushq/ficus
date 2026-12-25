@@ -1,7 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { createHash, randomUUID } from 'crypto'
 import { spawn } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
+import {
+  chmodSync,
+  existsSync,
+  lutimesSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import type { Machine } from './queries'
@@ -804,6 +817,47 @@ describe('bootstrap.sh --core-cidr validation + egress ruleset rendering', () =>
     } finally {
       rmSync(rulesetPath, { force: true })
     }
+  })
+})
+
+// GNU rm only (--one-file-system), which is what the target OS has.
+describe.skipIf(process.platform !== 'linux')('bootstrap.sh removes what older Cores left in the shared /tmp', () => {
+  it('removes the entries themselves, never what a link points to, and nothing else', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ficus-old-files-'))
+    try {
+      const tmp = join(root, 'tmp')
+      const kept = join(root, 'kept')
+      mkdirSync(join(tmp, 'ficus-bootstrap.sh/nested'), { recursive: true })
+      mkdirSync(kept)
+      writeFileSync(join(kept, 'file'), 'kept')
+      symlinkSync(kept, join(tmp, 'ficus-bootstrap.sh/nested/link'))
+      symlinkSync(kept, join(tmp, 'ficus-restore-link.tar.gz'))
+      for (const name of ['ficus-restore-old.tar.gz', 'ficus-restore-new.tar.gz', 'ficus-restore-old.txt', 'other'])
+        writeFileSync(join(tmp, name), name)
+      const old = new Date(Date.now() - 2 * 60 * 60 * 1000)
+      lutimesSync(join(tmp, 'ficus-restore-link.tar.gz'), old, old)
+      for (const name of ['ficus-restore-old.tar.gz', 'ficus-restore-old.txt', 'other'])
+        utimesSync(join(tmp, name), old, old)
+      const result = await runHostFixture(
+        [
+          'bash',
+          '-c',
+          `set -eo pipefail; source "${join(repoRoot, 'scripts/machine/bootstrap.sh')}"; SUDO=(env); remove_old_provisioning_files`,
+        ],
+        { FICUS_HOST_ROOT: root },
+        5_000
+      )
+      expect(result).toMatchObject({ exitCode: 0, stderr: '' })
+      expect(readdirSync(tmp).sort()).toEqual(['ficus-restore-new.tar.gz', 'ficus-restore-old.txt', 'other'])
+      expect(readFileSync(join(kept, 'file'), 'utf8')).toBe('kept')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('runs on every bootstrap, prebaked or not, and never fails it', () => {
+    const main = bootstrapSh.slice(bootstrapSh.indexOf('\nmain() {'))
+    expect(main).toMatch(/\n {2}fi\n {2}write_manifest\n[\s\S]*\n {2}remove_old_provisioning_files \|\|\n/)
   })
 })
 

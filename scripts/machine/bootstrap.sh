@@ -2424,6 +2424,18 @@ reset_failed_user_managers() {
     >/dev/null 2>&1 || true
 }
 
+# Older Cores left their bootstrap script, and sometimes a restore archive, at
+# these names. Remove whatever is there now. Neither find nor rm follows a link,
+# so only the entry itself goes, never what it points to. A recent archive is
+# left for a later run: an older Core may still be restoring it.
+remove_old_provisioning_files() {
+  local tmp="${FICUS_HOST_ROOT}/tmp"
+  [ -d "${tmp}" ] || return 0
+  "${SUDO[@]}" find "${tmp}" -mindepth 1 -maxdepth 1 \
+    \( -name ficus-bootstrap.sh -o -name 'ficus-restore-*.tar.gz' -mmin +60 \) \
+    -exec rm -rf --one-file-system -- {} +
+}
+
 # C-FIN normal paths refuse old/pending layouts before any host effects.
 # Kept byte-identical to Core's privileged automatic-bootstrap preflight.
 require_machine_layout_ready() {
@@ -2526,6 +2538,8 @@ main() {
   ensure_journal_retention ||
     echo 'bootstrap.sh: WARNING could not apply the journald retention limits; box and system journals may keep only minutes of history' >&2
   reset_failed_user_managers
+  remove_old_provisioning_files ||
+    echo 'bootstrap.sh: WARNING could not remove old provisioning files; the next bootstrap tries again' >&2
   # Per-boot too: keep the kernel from auto-assigning Ficus's loopback ports
   # (see ensure_box_port_reservation). Never fails bootstrap. box-provision.sh
   # re-checks it on every provision, and the capabilities report the result.

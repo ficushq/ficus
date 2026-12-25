@@ -657,6 +657,9 @@ randomly named 0700 directory in it, owned by the user that runs it.
   nightly backup stages in the same place.
 - **After a kill or power loss** a directory can stay behind. The next run
   removes anything older than a day.
+- **Old files.** Older Cores used fixed names in `/tmp`. Each `bootstrap.sh` run
+  removes what is at those names without following links, except restore
+  archives newer than an hour, which an older Core may still be using.
 
 `world-writable-paths.test.ts` fails when a privileged script or Core's machine
 code uses a world-writable directory again. Third-party installers (apt, Nix,

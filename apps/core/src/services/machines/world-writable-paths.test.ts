@@ -95,6 +95,11 @@ const ALLOWED: Array<{ why: string; file: string; lines: string[] }> = [
     lines: ['for dir in /tmp /var/tmp /dev/shm /run/lock; do'],
   },
   {
+    why: 'removes what older Cores left there, without following links; reads and runs nothing',
+    file: 'scripts/machine/bootstrap.sh',
+    lines: ['local tmp="${FICUS_HOST_ROOT}/tmp"'],
+  },
+  {
     why: 'an empty private tmpfs for the unit',
     file: `${BIGBRAIN_UNITS}/ficus-bigbrain-gateway.service.tmpl`,
     lines: [
