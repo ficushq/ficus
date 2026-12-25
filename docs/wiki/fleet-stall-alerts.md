@@ -2,6 +2,14 @@
 
 A squad stall is unserved **executable demand**, not a lack of new execution starts. The fleet reconciler checks active squads once per minute. Paused streams, human/input waits, external delivery gates, startup backoff, terminated owners and maintenance holds retain their existing eligibility rules. Provider failures and degraded or overloaded sandboxes have separate incidents; the stall explanation only attributes a provider or sandbox that can explain this squad's pending demand.
 
+## Cost and time limit of the check
+
+A squad keeps every agent it ever had, and finished streams, executions and messages stay too. The reads of the check (`demand.ts`, `scoped-progress.ts`, `overdue-tool-calls.ts`) therefore start from open work: active and paused streams, unfinished executions, undelivered agent mail, due schedules and running apps. From there they look up agents by ID, never the other way round. `OFFSET 0` in those lookups stops Postgres from replacing them with a join over the whole table. Three indexes exist for this: `idx_slot_waiters_owner_status_ended`, `idx_work_stream_waits_stream_closed` and `idx_inbox_agent_undelivered`. `demand-scan-cost.test.ts` counts the rows each table gives up and fails when they grow with history.
+
+Two parts still depend on more than open work: undelivered mail to terminated agents is kept and is looked at again each time, and an active stream without a workflow reads its agents' executions that have no workflow context.
+
+All reads of one check share a limit of 10 seconds (`snapshot-time-limit.ts`), including the wait for a pool connection. Postgres ends the statement itself, so the connection is free again. The round then skips the stall check and logs `Squad stall check skipped this round`. No incident is opened, updated or resolved from a missing snapshot, and stall alerts that are already due wait for the next complete check, because the stall may be over. Provider, sandbox and slot alerts continue as usual.
+
 ## Foreground progress and the demand clock
 
 Each runnable stream attempt has its own last-service/readmission clock, separate from the original backlog creation time. Its clock is the latest of:

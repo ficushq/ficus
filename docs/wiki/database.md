@@ -76,8 +76,8 @@ Postgres compiles a statement to machine code (JIT) when its estimated cost is o
 again on every run. A long statement with many subqueries passes that limit with hardly any data: the
 squad demand snapshot took 5.9 s on an almost empty database, of which 1 ms was reading. The pool
 connection is taken the whole time. Run such a statement with `executeWithoutJit` (`db/without-jit.ts`),
-which turns JIT off for that one transaction. To check a statement, look for a `JIT:` section at the end
-of `EXPLAIN (ANALYZE)`.
+which turns JIT off for that one transaction and can also give the statement a time limit. To check a
+statement, look for a `JIT:` section at the end of `EXPLAIN (ANALYZE)`.
 
 ### Work under the GitHub authority lock
 

@@ -12,9 +12,13 @@ import { db } from './index'
  * The setting ends with the transaction, so the connection goes back to the pool unchanged, also behind
  * a transaction pooler. Use it for a long statement that reads few rows; JIT can pay off for one that
  * computes over very many.
+ *
+ * `timeoutMs` ends the statement on the server (SQLSTATE 57014) once it has run that long, which frees the
+ * connection. It is asked for once the connection is there, so a deadline can count the wait for it.
  */
-export function executeWithoutJit<T extends Record<string, unknown>>(query: SQL) {
+export function executeWithoutJit<T extends Record<string, unknown>>(query: SQL, timeoutMs?: () => number) {
   return db.transaction(async (tx) => {
+    if (timeoutMs) await tx.execute(sql`SELECT set_config('statement_timeout', ${String(timeoutMs())}, true)`)
     await tx.execute(sql`SET LOCAL jit = off`)
     return tx.execute<T>(query)
   })

@@ -2241,6 +2241,11 @@ export const workStreamWaits = pgTable(
     index('idx_work_stream_waits_resolved_by_user')
       .on(table.closedAt)
       .where(sql`${table.resolvedByUserId} IS NOT NULL`),
+    // Demand snapshot: the last closed wait of a stream, every minute for each active one.
+    index('idx_work_stream_waits_stream_closed')
+      .on(table.workStreamId, table.closedAt)
+      .where(sql`${table.closedAt} IS NOT NULL`)
+      .concurrently(),
   ]
 )
 
@@ -2586,6 +2591,11 @@ export const inbox = pgTable(
     index('idx_inbox_work_stream_id')
       .on(sql`(${table.metadata}->>'workStreamId')`, table.id)
       .where(sql`(${table.metadata}->>'workStreamId') IS NOT NULL`)
+      .concurrently(),
+    // Demand snapshot: agent mail still to be delivered, without passing over every delivered row.
+    index('idx_inbox_agent_undelivered')
+      .on(table.recipientId)
+      .where(sql`${table.recipientType} = 'agent' AND ${table.readAt} IS NULL AND ${table.deliveredAt} IS NULL`)
       .concurrently(),
     index('idx_inbox_delivery_pending').on(table.recipientType, table.recipientId, table.readAt, table.deliveredAt),
     index('idx_inbox_recipient_pagination').on(table.recipientType, table.recipientId, table.createdAt, table.id),
@@ -5483,6 +5493,8 @@ export const slotWaiters = pgTable(
       .on(table.poolId, table.ownerAgentId)
       .where(sql`${table.status} = 'queued'`),
     index('idx_slot_waiters_fifo').on(table.poolId, table.enqueueSequence, table.id),
+    // Demand snapshot: an agent's open or last ended subscription. Ended ones are never deleted.
+    index('idx_slot_waiters_owner_status_ended').on(table.ownerAgentId, table.status, table.endedAt).concurrently(),
   ]
 )
 
