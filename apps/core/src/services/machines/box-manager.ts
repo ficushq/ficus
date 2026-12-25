@@ -2355,8 +2355,8 @@ export async function pullPrivateArchive(
  * `.../private.tar.gz` the pull wrote), pushes its bytes to a machine-side
  * scratch path (root-installed 0600, so no co-located box user can read the
  * private tree in transit), then runs `box-provision.sh --restore`, which
- * extracts it into the box HOME (the tar's top member is `.private`) and
- * re-owns/locks the tree (box user, 0700). Idempotent: re-restoring simply
+ * extracts it into the box HOME as the box user (the tar's top member is
+ * `.private`) and locks the tree (0700). Idempotent: re-restoring simply
  * overwrites.
  *
  * An ABSENT or empty archive file is a successful NO-OP (no push, no error) —
@@ -2572,9 +2572,9 @@ export function buildArchiveStreamCommand(home: string, dirs: string[], codec: A
 
 /**
  * DESTINATION-side command: extract the streamed tar from stdin into the box
- * HOME and re-own/lock the restored trees, via box-provision.sh's
+ * HOME as the box user and lock the restored trees, via box-provision.sh's
  * `--restore-stream` mode — the streaming sibling of `--restore`, sharing that
- * script's ownership logic (box user, ~/workspace 0755, private trees 0700) so
+ * script's mode logic (~/workspace 0755, private trees 0700) so
  * a streamed restore ends in exactly the state a file restore does.
  *
  * This restore-only caller intentionally omits `--port`: restore-stream neither
@@ -2906,7 +2906,7 @@ export interface StreamBoxStateArchiveOpts {
   source: { machine: Machine; home: string }
   dest: { machine: Machine; unixUser: string; stagingId?: string }
   /** Role-derived (see {@link durableStateDirsForRole}) — the SAME set is tar'd on
-   *  the source and re-owned on the destination. */
+   *  the source and locked on the destination. */
   stateDirs: string[]
   codec: ArchiveCodec
   timeoutMs?: number

@@ -59,17 +59,22 @@ const log = createLogger('box-migrate')
 
 /** Moves the verified staged roots ($2) into the home ($1). Runs as the box user: both are below its home. */
 export const PROMOTE_STAGED_ROOTS_PROGRAM = `set -eu
+# Unlike root, the box cannot empty its own read-only directories.
+clear_tree() {
+  [ ! -d "$1" ] || [ -L "$1" ] || find "$1" -type d ! -perm -700 -exec chmod u+rwx -- {} \\;
+  rm -rf -- "$1"
+}
 for root in workspace .private; do
-  rm -rf -- "$1/$root.next"
+  clear_tree "$1/$root.next"
   if [ -e "$2/$root" ]; then
     mv -T -- "$2/$root" "$1/$root.next"
     rmdir -- "$1/$root"
     mv -T -- "$1/$root.next" "$1/$root"
   else
-    rm -rf -- "$1/$root"
+    clear_tree "$1/$root"
   fi
 done
-rm -rf -- "$2"`
+clear_tree "$2"`
 
 /**
  * Manual-rebalance primitive: move ONE sandbox box (a per-sandbox unix user)
@@ -836,7 +841,7 @@ export async function migrateBox(
     // restore's chmod). The source's `tar c` is piped straight into the
     // destination's `box-provision.sh --restore-stream`, which extracts from
     // stdin into per-operation staging (~/.ficus-migrate/<operationId>) and
-    // re-owns/locks the members (workspace 0755, private 0700) with the SAME
+    // as the box user, and locks the members (workspace 0755, private 0700) with the SAME
     // helper the file-restore path uses. No archive is buffered on core or
     // written as a file on either machine; the staged tree lives on the
     // destination's home filesystem only until step 8.5 verifies it against the

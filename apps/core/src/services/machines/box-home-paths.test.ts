@@ -96,12 +96,17 @@ const ALLOWED: Array<{ why: string; file: string; lines: string[] }> = [
     lines: ['return new Error(tail ? `${base}\\nssh master log tail:\\n${tail}` : base)'],
   },
   {
+    why: 'enters the root-owned /home, not the home',
+    file: PROVISION,
+    lines: ['home="$(cd -P -- "${home%/*}" && /bin/pwd -P)/${home##*/}" || return 1'],
+  },
+  {
     why: 'the home itself, an entry of the root-owned /home (claim_box_home)',
     file: PROVISION,
     lines: [
       '"${SUDO[@]}" chmod 700 "${home}"',
       '"${SUDO[@]}" chown "${UNIX_USER}:${UNIX_USER}" "${home}" || return 1',
-      'if [ "$(stat -c %u -- "${home}")" != "$(box_uid)" ]; then',
+      'owner="$(stat -c %u -- "${home}")" || return 1',
     ],
   },
   {

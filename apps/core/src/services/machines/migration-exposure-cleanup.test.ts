@@ -68,7 +68,7 @@ function fixture(namespace: 'squad' | 'agent' = 'squad') {
     expect(run(`tar czf '${archive}' -C '${source}' workspace .private`).exitCode).toBe(0)
     expect(
       run(
-        `run_as_box() { "$@"; }; staging='${staging}'; tar_codec_flag() { printf '%s' '-z'; }; ${line} < '${archive}'`
+        `undisturbed() { shift; "$@"; }; run_as_box() { "$@"; }; staging='${staging}'; tar_codec_flag() { printf '%s' '-z'; }; ${line} < '${archive}'`
       ).exitCode
     ).toBe(0)
   }

@@ -61,12 +61,20 @@ it('round-trips manifested durable roots through production archive and staged r
     expect(stagedScan.exitCode).toBe(0)
     const staged = createMigrationManifest(identity, parseMigrationScanRecords(stagedScan.stdout))
     expect(compareMigrationManifests(source, staged)).toEqual({ ok: true })
+    // An interrupted promotion can leave a tree with a read-only directory.
+    await run(
+      boxUserShell(
+        targetUser,
+        'mkdir -p "$1/workspace.next/ro"; touch "$1/workspace.next/ro/x"; chmod 555 "$1/workspace.next/ro"',
+        [targetHome]
+      )
+    )
     const promote = await run(boxUserShell(targetUser, PROMOTE_STAGED_ROOTS_PROGRAM, [targetHome, stagingHome]))
     expect(promote).toEqual({ exitCode: 0, stdout: '', stderr: '' })
     const finalScan = await run(buildMigrationScanCommand(targetHome, targetUser))
     const final = createMigrationManifest(identity, parseMigrationScanRecords(finalScan.stdout))
     expect(compareMigrationManifests(source, final)).toEqual({ ok: true })
-    expect((await run(`test -e ${stagingHome}`)).exitCode).toBe(1)
+    expect((await run(`test -e ${stagingHome} || test -e ${targetHome}/workspace.next`)).exitCode).toBe(1)
   } finally {
     await run(`userdel -r ${sourceUser} 2>/dev/null || true; userdel -r ${targetUser} 2>/dev/null || true`)
   }

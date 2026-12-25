@@ -44,6 +44,7 @@ expect_eq() { # DESCRIPTION ACTUAL EXPECTED
 
 cleanup() {
   pkill -KILL -u "$BOX" 2>/dev/null || true
+  while umount -l "$H/.ficus" 2>/dev/null || umount -l "$H" 2>/dev/null; do :; done
   pkill -KILL -u "$OTHER" 2>/dev/null || true
   sleep 0.2
   userdel -r "$BOX" >/dev/null 2>&1 || true
@@ -61,6 +62,8 @@ OUT=$W/outside
 fresh() {
   rm -rf -- "$OUT" "$W/host" "$H"
   mkdir -p "$OUT/dir" "$W/host/run"
+  # The box's processes and mounts are real, unlike the rest of this host.
+  ln -s /proc "$W/host/proc"
   echo root-only >"$OUT/file"
   echo inside >"$OUT/dir/server.env"
   chmod 600 "$OUT/file" "$OUT/dir/server.env"
@@ -82,6 +85,7 @@ step() { # MODE COMMANDS...
   FICUS_HOST_ROOT="$W/host" bash -c 'steps=$1 mode=$2 commands=$3 box=$4
     set -- --unix-user "$box" --unit-mode "$mode" --port 50100
     source "$steps"
+    settle_box_pause
     eval "$commands"' step "$W/steps.sh" "$1" "$2" "$BOX" >"$W/out" 2>&1 || RC=$?
 }
 describe() { stat -c '%F %U %a %h' "$1" 2>/dev/null || echo missing; }
@@ -244,13 +248,15 @@ head -c 150 "$W/state.tar.gz" >"$W/cut.tar.gz"
 restore "$W/cut.tar.gz"
 expect_eq 'a damaged archive is refused and changes nothing' "$([ "$RC" != 0 ] && echo refused) $(ls -A "$H") $(cat "$H/workspace/file")" 'refused workspace current'
 
-for state in nothing linked-parent linked-staging root-parent; do
+for state in nothing linked-parent linked-staging root-parent twice; do
   fresh
   before=$(outside)
   case "$state" in
     linked-parent) as_box "ln -s '$OUT/open' ~/.ficus-migrate" ;;
     linked-staging) as_box "mkdir ~/.ficus-migrate; ln -s '$OUT/open' ~/.ficus-migrate/$ID" ;;
     root-parent) mkdir -p "$H/.ficus-migrate/$ID" ;;
+    # Unpacks a read-only directory, which the second run has to clear.
+    twice) restore_stream ;;
   esac
   restore_stream
   expect_eq "streamed restore over $state: succeeds" "$RC" 0
@@ -286,11 +292,148 @@ done
 pkill -KILL -u "$BOX" || true
 pkill -KILL -u "$OTHER" || true
 wait 2>/dev/null || true
-echo "note: ${completed} of 60 environment writes completed while the paths kept changing"
+expect_eq 'changing paths: every run completes all the same' "$completed" 60
 expect_eq 'changing paths: nothing outside the home changed' "$(outside)" "$before"
 expect_eq 'changing paths: another box saw no content' "$(cat "$W/seen")" ''
 write_env system
 expect_eq 'changing paths: the next run repairs the box' "$RC $(describe "$H/.ficus/server.env")" "0 regular file $BOX 600 1"
+
+# --- processes of the box that get in the way ------------------------------------
+state_of() { sed -n 's/^State:[[:space:]]*\(.\).*/\1/p' "/proc/$1/status" 2>/dev/null; }
+# A process of the box that pauses whatever else starts to run as the box.
+pause_others() {
+  runuser -u "$BOX" -- bash -c 'cd /; while :; do for d in /proc/[0-9]*; do
+    [ "$d" != "/proc/$$" ] && [ -O "$d" ] && [ "$(tr "\0" " " <"$d/cmdline")" != "sleep 7777 " ] && kill -STOP "${d#/proc/}"
+  done; done' >/dev/null 2>&1 &
+  sleep 0.5
+}
+fresh
+prepare_copies
+runuser -u "$BOX" -- sleep 7777 &
+sleep 0.2
+work=$(pgrep -u "$BOX" -x sleep)
+write_env system
+expect_eq 'a run without trouble pauses nothing' "$RC $(state_of "$work") $(grep -c 'paused' "$W/out" || true)" '0 S 0'
+# Not through runuser, which would stop with it.
+setpriv --reuid "$BOX" --regid "$BOX" --init-groups bash -c 'kill -STOP $$; sleep 1' &
+sleep 0.2
+own_pause=$(pgrep -u "$BOX" -x bash)
+pause_others
+started=$SECONDS
+for run in 1 2 3; do
+  write_env system "RUN=$run"
+  expect_eq "a process that pauses commands, run $run: succeeds" "$RC $(cat "$H/.ficus/server.env")" "0 RUN=$run"
+done
+expect_eq 'a process that pauses commands: the runs stay within the time Core allows' "$((SECONDS - started < 300))" 1
+step user "$STEPS"
+expect_eq 'a process that pauses commands: every home step succeeds' "$RC" 0
+sleep 0.2
+expect_eq 'what was running runs again, and so does its parent' "$(state_of "$work") $(state_of "$(ps -o ppid= -p "$work" | tr -d ' ')")" 'S S'
+expect_eq 'what the box had paused itself stays paused' "$(state_of "$own_pause")" T
+expect_eq 'no record of a pause stays' "$(find "$W/host/run/ficus-box-paused" -name '*.paused' | wc -l)" 0
+pkill -KILL -u "$BOX" || true
+wait 2>/dev/null || true
+
+# Only the box is paused, with its subordinate uids, and also on a failure.
+inner_uid=30005
+echo "$BOX:30000:100" >"$W/subuid"
+runuser -u "$OTHER" -- sleep 7777 &
+setpriv --reuid "$inner_uid" --regid 65534 --clear-groups sleep 7777 &
+sleep 0.3
+other=$(pgrep -u "$OTHER" -x sleep) inner=$(pgrep -U "$inner_uid" -x sleep)
+cat >"$W/look.sh" <<'LOOK'
+sed -n 's/^State:[[:space:]]*\(.\).*/\1/p' "/proc/$1/status" "/proc/$2/status"
+exit 3
+LOOK
+step user "SUBUID_FILE=$W/subuid; undisturbed files bash $W/look.sh $other $inner"
+expect_eq "another box runs on, the box's own subordinate uid is paused, and the status passes through" \
+  "$RC $(paste -sd' ' "$W/out")" '3 S T'
+expect_eq 'a failed command resumes the box too' "$(state_of "$inner")" S
+# A run that was killed outright: the next one resumes what it had paused.
+step user "kill -STOP $inner; echo $inner \$(proc_start_time $inner) >\$(box_pause_file paused)"
+expect_eq 'a run that was killed can leave a process paused' "$(state_of "$inner")" T
+write_env user
+expect_eq 'the next run resumes it' "$RC $(state_of "$inner")" '0 S'
+# A call to the box's manager that ran out of time is repeated with the box
+# paused, except for that manager. Another failure is not repeated.
+setpriv --reuid "$BOX" --regid "$BOX" --init-groups sleep 7778 &
+manager=$!
+sleep 0.2
+cat >"$W/manager.sh" <<'MANAGER'
+unit_main_pid() { echo "$MANAGER_PID"; }
+sysu_once() {
+  echo "$1 $(for p in "$MANAGER_PID" "$INNER_PID"; do sed -n 's/^State:[[:space:]]*\(.\).*/\1/p' "/proc/$p/status"; done | paste -sd' ' -)"
+  [ -e "$(box_pause_file disturbed)" ] || return "$FIRST"
+}
+sysu show && echo done
+MANAGER
+step user "SUBUID_FILE=$W/subuid MANAGER_PID=$manager INNER_PID=$inner FIRST=124; source $W/manager.sh"
+expect_eq "a call to the box's manager that ran out of time" "$RC $(paste -sd, "$W/out")" '0 show S S,show S T,done'
+step user "SUBUID_FILE=$W/subuid MANAGER_PID=$manager INNER_PID=$inner FIRST=5; source $W/manager.sh"
+expect_eq "a call to the box's manager that failed" "$RC $(paste -sd, "$W/out")" '5 show S S'
+kill -KILL "$other" "$inner" "$manager"
+wait 2>/dev/null || true
+
+# --- mounts of the box in its home -------------------------------------------------
+if ! command -v fuse-overlayfs >/dev/null || ! command -v fusermount3 >/dev/null || ! [ -w /dev/fuse ]; then
+  [ "${FICUS_TEST_REQUIRE_FUSE:-}" != 1 ] || expect_eq 'this host can run the mount cases' no yes
+  echo 'SKIP: mount cases (need /dev/fuse, fusermount3 and fuse-overlayfs)'
+else
+  mounts() { grep -c " $H" /proc/self/mountinfo || true; }
+  mount_at() { # PATH BELOW THE HOME, or .
+    as_box "mkdir -p ~/d/l ~/d/u ~/d/w ~/$1; fuse-overlayfs -o lowerdir=\$HOME/d/l,upperdir=\$HOME/d/u,workdir=\$HOME/d/w ~/$1" >/dev/null 2>&1
+  }
+  end_box() { pkill -KILL -u "$BOX" || true; sleep 0.5; }
+  for at in .ficus . workspace .config; do
+    for served in yes no; do
+      fresh
+      prepare_copies
+      mount_at "$at"
+      expect_eq "a mount on ~/$at: the case is real" "$(mounts)" 1
+      [ "$served" = yes ] || end_box
+      write_env system
+      expect_eq "a mount on ~/$at, served $served: the environment is written" "$RC" 0
+      step user "$STEPS"
+      expect_eq "a mount on ~/$at, served $served: provisioning succeeds" "$RC" 0
+      if [ "$served" = no ]; then
+        expect_eq "a mount on ~/$at whose process ended is gone" "$(mounts)" 0
+        expect_eq "a mount on ~/$at whose process ended: the files are in place" \
+          "$(describe "$H/.ficus/host.env") $(describe "$H/$units/ficus-sandbox-server.service")" \
+          "regular file $BOX 644 1 regular file $BOX 644 1"
+      fi
+      end_box
+      umount -l "$H/$at" 2>/dev/null || true
+    done
+  done
+  # Nothing is detached that is not in the way, or that the box did not mount.
+  fresh
+  mount_at data
+  mkdir "$H/disk"
+  mount --bind "$OUT/dir" "$H/disk"
+  write_env user
+  step user 'undisturbed files detach_box_mounts needed; detach_box_mounts all'
+  expect_eq "an administrator's mount stays, the box's goes when all have to" "$RC $(grep -o " $H/[^ ]*" /proc/self/mountinfo)" "0  $H/disk"
+  umount "$H/disk"
+  mount_at data
+  write_env user
+  expect_eq 'a working mount elsewhere in the home stays' "$RC $(mounts)" '0 1'
+  mount_at 'odd\ name'
+  step user 'detach_box_mounts all'
+  expect_eq 'unusual names are detached too' "$RC $(mounts)" '0 0'
+  end_box
+
+  # Removal, for real: the archive, the account and the home.
+  fresh
+  as_box 'echo keep >~/work'
+  mount_at .ficus
+  mount_at data
+  end_box
+  RC=0
+  FICUS_HOST_ROOT="$W/host" bash "$TARGET" --unix-user "$BOX" --remove >"$W/out" 2>&1 || RC=$?
+  expect_eq 'removal with mounts left behind: succeeds' "$RC" 0
+  expect_eq 'removal with mounts left behind: account and home are gone' "$(id -u "$BOX" 2>/dev/null; ls -d "$H" 2>/dev/null)" ''
+  expect_eq 'removal with mounts left behind: the archive holds the work' "$(tar xzOf "$W/host/opt/ficus/archive/$BOX"-*.tar.gz "$BOX/work")" keep
+fi
 
 echo "${PASS} passed, ${FAIL} failed"
 [ "$FAIL" = 0 ]
