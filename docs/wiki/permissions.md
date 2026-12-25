@@ -53,11 +53,11 @@ gated by this permission.
 permission, so a schedule cannot do what its author may not do directly. `POST`
 and `PATCH /api/schedules` refuse a new or changed action without it:
 
-| Action               | Needs, in the squad where it takes effect                                                                                                                                    |
-| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `create_work_stream` | `workstreams:create`, and access to a named workflow preset                                                                                                                  |
-| `spawn_agent`        | `agents:create`                                                                                                                                                              |
-| `inbox_message`      | `inbox:write` (`inbox:system` for a system token). An agent may only target an agent it could message directly, so another squad's only between managers of connected squads |
+| Action               | Needs, in the squad where it takes effect                                                                                                                                         |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `create_work_stream` | `workstreams:create`, and access to a named workflow preset                                                                                                                       |
+| `spawn_agent`        | `agents:create`                                                                                                                                                                   |
+| `inbox_message`      | `inbox:write` (`inbox:system` for a system token). A squad agent may only target an agent it could message directly, so another squad's only between managers of connected squads |
 
 An agent may always send itself a reminder. With the bundled roles, squad workers
 can schedule messages to themselves, teammates and their manager; managers,

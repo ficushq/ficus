@@ -224,14 +224,16 @@ schedulesRouter.patch('/:id', requireEntityPermission('schedules:update', loadSc
       }
     }
     const input = updateScheduleInputSchema.parse(body)
-    let refusal: string | null = null
-    if (changesAction(schedule, input.action)) refusal = await scheduleActionRefusal(identity, schedule, input.action)
-    else if (input.schedule || input.enabled) refusal = await scheduleRunRefusal(identity, schedule, schedule.action)
-    if (refusal) return c.json({ error: refusal }, 403)
     // An update never moves a schedule, so its action is authorized where it will run: the stored scope.
-    const action = input.action ?? schedule.action
-    if (action.type === 'create_work_stream' && action.workflow)
-      await authorizeWorkflowSource(identity, workflowSourceSchema.parse(action.workflow), schedule.scopeId)
+    if (changesAction(schedule, input.action)) {
+      const refusal = await scheduleActionRefusal(identity, schedule, input.action)
+      if (refusal) return c.json({ error: refusal }, 403)
+      if (input.action.type === 'create_work_stream' && input.action.workflow)
+        await authorizeWorkflowSource(identity, input.action.workflow, schedule.scopeId)
+    } else if (input.schedule || input.enabled) {
+      const refusal = await scheduleRunRefusal(identity, schedule, schedule.action)
+      if (refusal) return c.json({ error: refusal }, 403)
+    }
     await schedule.update(input)
     return c.json(schedule.toJson())
   } catch (error) {

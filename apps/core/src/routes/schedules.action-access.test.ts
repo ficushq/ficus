@@ -4,7 +4,7 @@ import { eq, inArray } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { join } from 'path'
 import { createBlankWorkflow, type ScheduleAction } from '@ficus/shared'
-import { agents, agentTypes, db, roles, schedules, squads, systemTokens } from '../db'
+import { agents, agentTypes, db, roles, schedules, squads, systemTokens, workflows } from '../db'
 import { AgentType } from '../entities/AgentType'
 import { InboxMessage } from '../entities/InboxMessage'
 import { Schedule } from '../entities/Schedule'
@@ -77,6 +77,7 @@ beforeAll(async () => {
       permissions: rolePermissions(join(import.meta.dir, '../../../..'), slug),
     })
   await AgentType.upsert({ id: agentTypeId, name: 'Scheduled', model: 'test:model', systemPrompt: 'test' })
+  await db.insert(workflows).values({ id: `${prefix}-preset`, definition })
   home = await createSquad('home')
   other = await createSquad('other')
   manager = await createMember(home, 'manager')
@@ -93,6 +94,7 @@ afterAll(async () => {
   await db.delete(schedules).where(inArray(schedules.scopeId, squadIds))
   await db.delete(squads).where(inArray(squads.id, squadIds))
   await db.delete(roles).where(inArray(roles.slug, ['default-worker', 'default-manager']))
+  await db.delete(workflows).where(eq(workflows.id, `${prefix}-preset`))
   await db.delete(agentTypes).where(eq(agentTypes.id, agentTypeId))
   await cleanupTestRbac(prefix)
 })
@@ -107,7 +109,7 @@ const createStream: ScheduleAction = {
 const presetStream: ScheduleAction = {
   type: 'create_work_stream',
   title: 'Scheduled work',
-  workflow: { kind: 'preset', id: 'solo', customizations: [] },
+  workflow: { kind: 'preset', id: `${prefix}-preset`, customizations: [] },
 }
 const spawnAgent = (): ScheduleAction => ({ type: 'spawn_agent', agentTypeId, prompt: 'Do it' })
 const message = (agentId: string): ScheduleAction => ({
@@ -217,6 +219,34 @@ describe('a worker with the shipped role', () => {
       }
       expect(count()).toBe(0)
     })
+  })
+})
+
+describe('a schedule whose workflow preset the caller cannot read', () => {
+  it('can be renamed and paused by a worker, but not retimed', async () => {
+    const { id } = await stored(presetStream)
+    expect((await send(worker, 'PATCH', `/${id}`, { name: 'Renamed' })).status).toBe(200)
+    expect((await send(worker, 'PATCH', `/${id}`, { enabled: false })).status).toBe(200)
+    await expectRefused(await send(worker, 'PATCH', `/${id}`, { schedule: { interval: '2h' } }), 'workstreams:create')
+    expect(await Schedule.mustFind(id)).toMatchObject({ name: 'Renamed', enabled: false, schedule: TIMING })
+  })
+
+  it('can be retimed by a person with only schedule permissions', async () => {
+    const scheduler = await createPerson(['schedules:*'])
+    const { id, action } = await stored(presetStream)
+    for (const body of [{ schedule: { interval: '2h' } }, { schedule: { interval: '3h' }, action }])
+      expect((await send(scheduler, 'PATCH', `/${id}`, body)).status).toBe(200)
+    expect((await Schedule.mustFind(id)).schedule).toEqual({ interval: '3h' })
+  })
+
+  it('cannot be given that preset, even by someone who may create work streams', async () => {
+    const creator = await createPerson(['schedules:*', 'workstreams:create'])
+    const { id } = await stored(createStream)
+    const response = await send(creator, 'PATCH', `/${id}`, { action: presetStream })
+    expect(response.status).toBe(404)
+    expect((await Schedule.mustFind(id)).action).toMatchObject({ workflow: { kind: 'inline' } })
+    expect((await create(creator, presetStream)).status).toBe(404)
+    expect((await send(creator, 'PATCH', `/${id}`, { action: { ...createStream, title: 'Mine' } })).status).toBe(200)
   })
 })
 
