@@ -836,6 +836,7 @@ test('real bash nonzero exits, confirmed timeouts and file validation never cons
     return Object.assign(emitter, {
       invocationId: 'feedback',
       cancel: () => {},
+      disconnect: () => {},
       cancelAndWait: async () => {},
     }) as ReturnType<typeof client.bash>
   }
@@ -1481,6 +1482,7 @@ test('executor error frames with exit 127 count; completed commands with exit 12
     return Object.assign(emitter, {
       invocationId: 'feedback',
       cancel: () => {},
+      disconnect: () => {},
       cancelAndWait: async () => {},
     }) as ReturnType<typeof client.bash>
   }

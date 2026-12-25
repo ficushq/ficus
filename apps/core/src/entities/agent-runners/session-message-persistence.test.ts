@@ -441,7 +441,7 @@ describe('SessionMessagePersistence persisted events', () => {
         const call = async () => {
           const rows = await db.select().from(messages).where(eq(messages.agentId, agent.id))
           return rows
-            .flatMap((row) => row.metadata?.content ?? [])
+            .flatMap((row) => (row.metadata as MessageMetadata | null)?.content ?? [])
             .flatMap((block) => (block.type === 'tool_use' ? [block.toolCall] : []))
             .find((toolCall) => toolCall.toolCallId === 'tc-1')
         }
