@@ -1,3 +1,4 @@
+import { ensureMessageQueryIndex } from '../../test-utils/message-query-indexes'
 import { ensureLegacyWorkStreamFixtureSchema, legacyWorkStreams } from '../../test-utils/legacy-work-stream-schema'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { createBlankWorkflow, createWorkflowRun, resolveWorkflow, type WorkflowStep } from '@ficus/shared'
@@ -1219,6 +1220,8 @@ describe('actionable squad demand', () => {
         SELECT ${liveTargetAgentId}::uuid, 'assistant', '', ${at(600).toISOString()}::timestamptz + n * interval '1 second',
           jsonb_build_object('executionId', gen_random_uuid()::text)
         FROM generate_series(1, 3000) AS n`)
+      // Migrations create it; the test schema push leaves it out.
+      await ensureMessageQueryIndex('idx_messages_agent_execution')
       await db.execute(sql`ANALYZE messages`)
       const [row] = await db.execute(sql`EXPLAIN (ANALYZE, FORMAT JSON) ${overdueCandidatesQuery(NOW)}`)
       const nodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(nodes)]

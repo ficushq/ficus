@@ -421,15 +421,19 @@ describe('SessionMessagePersistence persisted events', () => {
       const agent = await Agent.create({ agentTypeId: typeId })
       const clock = manualSchedule()
       const answer = Promise.withResolvers<void>()
-      const saved: string[] = []
+      const landed = Promise.withResolvers<void>()
+      let saves = 0
       try {
         const { p, collector } = makeBound({
           schedule: clock.schedule,
           agent: {
             id: agent.id,
             recordMessage: async (input: any) => {
-              if (saved.push('') === 1) await answer.promise
-              return agent.recordMessage(input)
+              if (++saves > 1) return agent.recordMessage(input)
+              await answer.promise
+              const row = await agent.recordMessage(input)
+              landed.resolve()
+              return row
             },
             confirmSessionDelivery: async () => [],
             update: async () => ({}),
@@ -448,7 +452,7 @@ describe('SessionMessagePersistence persisted events', () => {
         /** The late save runs outside the chain, then puts what is left to write on it. */
         const land = async () => {
           answer.resolve()
-          while (!(await call())) await new Promise<void>((resolve) => setImmediate(resolve))
+          await landed.promise
           await clock.settle()
           await p.waitForAll()
         }
