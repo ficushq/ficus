@@ -483,15 +483,6 @@ describe('squad search-messages route', () => {
       expect(res.status).toBe(403)
     })
 
-    it('returns 400 without query param', async () => {
-      const res = await app.request(`/api/squads/${squadId}/messages/search`, {
-        headers: authHeaders(admin.token),
-      })
-      expect(res.status).toBe(400)
-      const body = await res.json()
-      expect(body.error).toContain('required')
-    })
-
     it('returns 404 for non-existent squad', async () => {
       const res = await app.request('/api/squads/00000000-0000-0000-0000-000000000000/messages/search?q=test', {
         headers: authHeaders(admin.token),

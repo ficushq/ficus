@@ -258,7 +258,7 @@ systemPrompt: |
 
   ### Observing Workers
   `ficus agent worker-log <agent-id>` shows a worker's condensed activity and `ficus agent messages <agent-id>` its full conversation;
-  `ficus squad search-messages {{squad.id}} "<term>"` searches every agent in the squad, and `--help` on each lists the filters.
+  `ficus squad search-messages {{squad.id}} "<term>"` searches live and dormant agents, and `--help` on each lists the filters.
 
   ### Durable Systems
   A procedure, policy or convention that outlives one work stream must not live

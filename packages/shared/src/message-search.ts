@@ -1,12 +1,12 @@
 import { z } from 'zod'
 
-/** Longest query accepted by one-conversation message search. */
+/** Longest query accepted by message search. */
 export const MESSAGE_SEARCH_MAX_QUERY_LENGTH = 200
-/** Largest page of results one-conversation message search returns. */
+/** Largest page of results message search returns. */
 export const MESSAGE_SEARCH_MAX_LIMIT = 50
 
 /**
- * What one-conversation message search looks at:
+ * What message search looks at:
  * - `text`: the visible message text (what a person wrote, the agent's reply text). The default,
  *   and what the chat view uses, because it collapses tool calls.
  * - `tools`: tool calls (tool name and arguments) and tool results.
@@ -26,9 +26,9 @@ const timestampSchema = z
 const MESSAGE_SEARCH_CONTROL_CHARACTERS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/
 
 /**
- * Search text for one conversation: trimmed, 1 to 200 characters, and free of control characters
- * (Postgres text cannot hold NUL). Tab and line breaks are allowed. Both
- * `GET /api/agents/:id/messages/search?q=` and `GET /api/agents/:id/messages?search=` validate with it.
+ * Message search text: trimmed, 1 to 200 characters, and free of control characters
+ * (Postgres text cannot hold NUL). Tab and line breaks are allowed. `GET /api/agents/:id/messages/search?q=`,
+ * `GET /api/squads/:id/messages/search?q=` and `GET /api/agents/:id/messages?search=` validate with it.
  */
 export const messageSearchTextSchema = z
   .string()
@@ -38,13 +38,14 @@ export const messageSearchTextSchema = z
   .refine((value) => !MESSAGE_SEARCH_CONTROL_CHARACTERS.test(value), 'The query cannot contain control characters')
 
 /**
- * Query for `GET /api/agents/:id/messages/search`: a case-insensitive, literal substring
- * search over one conversation, newest first.
+ * Query for `GET /api/agents/:id/messages/search` (one conversation) and
+ * `GET /api/squads/:id/messages/search` (a squad's conversations): a case-insensitive,
+ * literal substring search, newest first.
  */
 export const messageSearchQuerySchema = z.object({
   q: messageSearchTextSchema,
   limit: z.coerce.number().int().min(1).max(MESSAGE_SEARCH_MAX_LIMIT).default(20),
-  /** Opaque cursor from the previous page's `nextCursor`; bound to the agent, query and filters. */
+  /** Opaque cursor from the previous page's `nextCursor`; bound to the agent or squad, query and filters. */
   cursor: z.string().max(1000).optional(),
   /** Where to look; defaults to the visible message text. */
   in: messageSearchScopeSchema.default('text'),
@@ -95,5 +96,26 @@ export interface MessageSearchResult {
 
 export interface MessageSearchResponse {
   results: MessageSearchResult[]
+  /** Pass as `cursor` for the next page; null when the whole history has been searched. */
   nextCursor: string | null
+  /**
+   * Set when the search used up its time before it filled the page or reached the start of the
+   * history: only messages from this time on have been searched, so an empty page does not mean
+   * there is no match. `nextCursor` continues from here.
+   */
+  searchedBackTo?: string
 }
+
+/** One match in a squad's history, with the agent whose conversation it is in. */
+export interface SquadMessageSearchResult extends MessageSearchResult {
+  agent: { id: string; name: string | null; agentTypeId: string }
+}
+
+export interface SquadMessageSearchResponse extends Omit<MessageSearchResponse, 'results'> {
+  results: SquadMessageSearchResult[]
+}
+
+/** Error code of the 429 answered when too many message searches are already running. */
+export const MESSAGE_SEARCH_BUSY_CODE = 'message_search_busy'
+/** Error code of the 503 answered when the database could not search even a small part of the history in time. */
+export const MESSAGE_SEARCH_TIMEOUT_CODE = 'message_search_timeout'

@@ -14,6 +14,7 @@ import { parseOptionalJsonObjectBody } from '../middleware/json-body-errors'
 import { zValidator } from '../lib/zod-validator'
 import { z } from 'zod'
 import {
+  messageSearchQuerySchema,
   createSquadSchema,
   updateSquadSchema,
   spawnSquadAgentSchema,
@@ -26,7 +27,10 @@ import {
 } from '@ficus/shared'
 import { requirePermission, requireSquadPermission } from '../middleware'
 import { resolvedSquadId } from '../middleware/require-permission'
-import { getAccessibleSquadIds, type Identity } from '../services/rbac'
+import { getAccessibleSquadIds, identityUserId, type Identity } from '../services/rbac'
+import { InvalidMessageCursorError } from '../services/agent/message-cursor'
+import { searchSquadMessages } from '../services/agent/message-search'
+import { withMessageSearchLimit } from '../services/agent/message-search-limit'
 import { resolveSquadActivityAccess } from '../services/squad-activity/access'
 import { projectSquadActivityPresence } from '../services/squad-activity/global-presence'
 import { filterToAccessibleSquads } from '../middleware/require-entity-permission'
@@ -1023,24 +1027,41 @@ export const squadsRouter = new Hono()
       recentlyTerminatedTotalCount,
     })
   })
-  // GET /api/squads/:id/messages/search?q=<term>&limit=N&role=human|assistant
-  .get('/:id/messages/search', requireSquadPermission('chat:read'), async (c) => {
-    const squad = await Squad.find(c.req.param('id'))
-    if (!squad) {
-      return c.json({ error: 'Squad not found' }, 404)
+  // GET /api/squads/:id/messages/search?q=<text>&in=text|tools|all&role=&before=&after=&limit=N&cursor=<opaque> — search
+  // the history of the squad's live and dormant agents, newest first. Needs agents:read in the squad, the rule for
+  // reading any one of those conversations (GET /api/agents/:id/messages/search).
+  .get(
+    '/:id/messages/search',
+    requireSquadPermission('agents:read'),
+    zValidator('query', messageSearchQuerySchema),
+    async (c) => {
+      const identity: Identity = c.get('identity')
+      try {
+        return await withMessageSearchLimit(c, async () => {
+          const { contents, ...found } = await searchSquadMessages(resolvedSquadId(c), c.req.valid('query'), {
+            userId: identityUserId(identity),
+          })
+          if (c.req.query('in') !== undefined) return c.json(found)
+          // CLIs from before `in` existed never send it and expect a plain array of messages.
+          return c.json(
+            found.results.map(({ id, role, createdAt, agent }) => ({
+              id,
+              role,
+              createdAt,
+              content: contents.get(id) ?? '',
+              agentId: agent.id,
+              agentTypeId: agent.agentTypeId,
+              agentName: agent.name ?? undefined,
+            }))
+          )
+        })
+      } catch (error) {
+        if (error instanceof InvalidMessageCursorError)
+          return c.json({ error: 'Invalid cursor', code: 'MESSAGES_CURSOR_INVALID' }, 400)
+        throw error
+      }
     }
-
-    const q = c.req.query('q')
-    if (!q) {
-      return c.json({ error: 'Search query "q" is required' }, 400)
-    }
-
-    const limit = c.req.query('limit') ? parseInt(c.req.query('limit')!) : undefined
-    const role = c.req.query('role') as 'human' | 'assistant' | undefined
-
-    const results = await squad.searchMessages(q, { limit, role })
-    return c.json(results)
-  })
+  )
   .post('/:id/spawn', requireSquadPermission('agents:create'), zValidator('json', spawnSquadAgentSchema), async (c) => {
     const squad = await Squad.find(c.req.param('id'))
     if (!squad) {

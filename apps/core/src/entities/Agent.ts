@@ -1183,7 +1183,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
     }
     if (options?.search)
       logMessageSearch({
-        agentId: this.id,
+        target: `agent ${this.id}`,
         via: 'list',
         scope: options.searchIn ?? 'text',
         durationMs: performance.now() - startedAt,

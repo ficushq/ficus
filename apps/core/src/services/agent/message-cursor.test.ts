@@ -4,6 +4,15 @@ import { decodeMessageCursor, encodeMessageCursor, InvalidMessageCursorError } f
 const context = { agentId: 'agent', role: 'human', search: 'needle' }
 
 describe('message cursor', () => {
+  it('keeps the microseconds a Date would drop', () => {
+    const keyset = {
+      createdAt: new Date('2026-08-10T12:00:00.123Z'),
+      createdAtMicros: '2026-08-10T12:00:00.123456Z',
+      enqueueOrder: 1n,
+    }
+    expect(decodeMessageCursor(encodeMessageCursor(keyset, context), context)).toEqual(keyset)
+  })
+
   it('round trips a frozen compound keyset', () => {
     const keyset = { createdAt: new Date('2026-08-10T12:00:00.000Z'), enqueueOrder: 123n }
     expect(decodeMessageCursor(encodeMessageCursor(keyset, context), context)).toEqual(keyset)

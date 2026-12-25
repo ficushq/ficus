@@ -724,6 +724,7 @@ POST   /api/agents/:id/stop            — Stop active execution
 POST   /api/agents/:id/abort-tool      — Abort current tool
 GET    /api/agents/:id/messages        — Page through the conversation history (newest first, opaque cursor)
 GET    /api/agents/:id/messages/search — Search this conversation's full history (see below)
+GET    /api/squads/:id/messages/search — Search the history of a squad's live and dormant agents (see below)
 ```
 
 ### Conversation history search
@@ -734,10 +735,18 @@ what a client has loaded. It uses exactly the authorization of reading that conv
 against other administrators), so it never reveals a message the caller could not page to anyway, and
 it never searches across conversations.
 
-It is the only search implementation for a conversation (`apps/core/src/services/agent/message-search.ts`).
-The web chat's history search and `ficus agent search` call this endpoint, and the `search` filter of
-`GET /api/agents/:id/messages` (`ficus agent messages --search`, `ficus agent worker-log --search`)
-uses the same matching rule, so they cannot drift apart.
+`GET /api/squads/:id/messages/search?q=<text>` searches the conversations of a squad's live and dormant
+agents together, with the same parameters, matching and paging. Each result also has
+`agent: { id, name, agentTypeId }`. It needs `agents:read` in that squad, the rule for reading any one of
+those conversations, so a worker can search its own squad and no other. Terminated agents and subagents
+are not included, nor are personal Assistant agents, which have no squad; an agent that has both a squad
+and an owner is included only for that owner. A request without `in` gets the plain array of messages that
+CLIs from before this contract expect.
+
+There is one implementation of message search (`apps/core/src/services/agent/message-search.ts`). The web
+chat's history search and `ficus agent search` call the first endpoint, `ficus squad search-messages` the
+second, and the `search` filter of `GET /api/agents/:id/messages` (`ficus agent messages --search`,
+`ficus agent worker-log --search`) uses the same matching rule, so they cannot drift apart.
 
 - A match is a case-insensitive, literal substring: `%`, `_` and `\` in the query match themselves.
   `q` is trimmed, limited to 200 characters and may not contain control characters other than tab and
@@ -750,7 +759,9 @@ uses the same matching rule, so they cannot drift apart.
   finds `git commit -m "fix"`, which is stored as `-m \"fix\"`.
 - `role` (`human` or `assistant`), `before` and `after` (ISO timestamps) filter the messages.
 - Results are newest first, 20 per page by default and at most 50, with a `nextCursor` bound to the
-  agent, query, scope and filters.
+  agent or squad, query, scope and filters. A page that ran out of time (see
+  [Search limits](#search-limits)) also has `searchedBackTo`: only messages from that time on have been
+  searched, so an empty page does not mean there is no match. `nextCursor` continues from there.
 - Each result carries the message `id`, `createdAt`, `role`, the recorded `sender` or delivery `source`,
   `match` (`{ field: 'text' }`, or `tool_name`, `tool_args` or `tool_result` with the `toolName` and
   `toolCallId`), a short single-line `snippet` of the matching field with highlight ranges, and
@@ -763,8 +774,8 @@ uses the same matching rule, so they cannot drift apart.
 - Every search logs its duration, scope and result count (never the query text) under
   `message-search`, so slow tool searches show up.
 
-There is no dedicated index, and no migration. Text matching scans the agent's rows through the
-`(agent_id, created_at)` index; tool matching is a jsonpath filter
+There is no dedicated index, and no migration. Text matching scans the agents' rows through the
+`(agent_id, created_at)` index, in slices of time (below); tool matching is a jsonpath filter
 (`metadata @? '$.content[*] ? (@.type == "tool_use").toolCall ? (@.args like_regex "…" flag "iq" …)'`)
 over the same rows. Measured on PostgreSQL 18 with 225,000 synthetic messages (513 MB), searching one
 25,000-message conversation whose tool text averages 2.2 KB per assistant message (about 2.7 times the
@@ -788,6 +799,43 @@ while search is an occasional, interactive read. If conversations grow to where 
 more than a couple of seconds (the `message-search` log lines show it), a trigram index over a
 flattened tool-text column is the next step.
 
+#### Search limits
+
+An unindexed search costs a database CPU and a server connection for as long as it runs, so both are
+bounded (`message-search.ts`, `message-search-limit.ts`):
+
+- **Each statement is short.** A search lists the timestamps in its range from the index, cuts them into
+  slices of about 5,000 messages and scans one slice per statement, newest first, until the page is full.
+  Each statement is its own transaction with a 2 second `statement_timeout` and no parallel workers, and
+  the connection goes back to the pool between statements. A slice that times out is retried in smaller
+  ones.
+- **Each search is short.** After 5 seconds it answers with what it found and `searchedBackTo`. If the
+  database could not finish even one slice in that time, the answer is a 503 with code
+  `message_search_timeout` and `Retry-After`.
+- **Few searches run at once**, counted over both endpoints and the list's `search` filter: one per agent
+  or system token, two for all of them together, and three per person. People are counted apart from
+  agents, so agents searching never make a person's search wait for a turn. Up to four more searches of an
+  identity wait in line for up to 10 seconds, holding no connection. Beyond that the answer is a 429 with
+  code `message_search_busy` and `Retry-After`. The counts are kept in the API process.
+
+Measured with 275,600 synthetic messages (532 MB) of 2,507 agents in one squad, PostgreSQL 18 behind
+PgBouncer with its default 4 + 2 server connections. A person's page made three ordinary reads every 250 ms
+while agents searched one 25,000-message conversation for a string that is not there:
+
+| Searches in parallel | Database CPUs | Page read p95 before | Page read p95 with the limits |
+| -------------------- | ------------- | -------------------- | ----------------------------- |
+| none                 | 4             | 63 ms                | 43 ms                         |
+| 12, from 4 agents    | 4             | 1,044 ms             | 91 ms                         |
+| 30, from 6 agents    | 4             | 3,565 ms             | 50 ms                         |
+| none                 | 1             | 48 ms                | 72 ms                         |
+| 12, from 4 agents    | 1             | 4,267 ms             | 132 ms                        |
+| 30, from 6 agents    | 1             | 9,089 ms             | 128 ms                        |
+
+What ran out was database CPU and the pooler's server connections; the API process stayed under 20% of a
+CPU with little event loop delay. On the same data a squad search that finds nothing took about 4.6 s for
+`tools`, 5.9 s for `all` (so two pages) and 3.1 s for `text`, in about 56 statements. A term found in the newest
+slice took about 0.25 s, most of it listing the timestamps.
+
 The web chat view opens the search from a button in the composer controls (in the options sheet on
 phones; in the chat header when the chat has no composer) or with Cmd/Ctrl+Shift+F (Cmd/Ctrl+F stays
 the browser's, or Ficus Desktop's, find in page). Choosing a result loads older history in larger pages
@@ -808,6 +856,9 @@ From the CLI (and so from agents, which use the CLI rather than a dedicated tool
   context is unavailable rather than showing a shortened window. Put `--` before a query that starts
   with a dash (`ficus agent search <id> -- --force`). `--json` prints the full
   results (with `context.before` and `context.after` when asked).
+- `ficus squad search-messages <squad-id> <query>` (alias `grep`) takes the same `--in`, `--role`,
+  `--before`, `--after`, `--limit` and `--cursor`, and adds the agent's name and short id to each line. Use
+  it instead of looping over agents. `--raw` or `--json` prints the full response.
 - `ficus agent messages <id> --search <text>` keeps its output (full messages; with `--raw`, the
   metadata including `metadata.sender`) and its `--role`, `--before` and `--after` filters, so
   `--role human --search <text>` still finds who sent a message. It searches the message text unless

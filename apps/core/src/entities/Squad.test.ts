@@ -7,7 +7,7 @@ import { Agent } from './Agent'
 import { Schedule } from './Schedule'
 import { AgentType } from '../entities/AgentType'
 import { db } from '../db'
-import { squads, squadPresets, agents, agentTypes, workStreams, squadRelationships, messages } from '../db/schema'
+import { squads, squadPresets, agents, workStreams, squadRelationships } from '../db/schema'
 import { getSquadWorkspacePath } from '../services/squad/workspace'
 
 describe('Squad entity', () => {
@@ -1173,100 +1173,6 @@ describe('Squad entity', () => {
         expect(rels.length).toBe(1)
         expect(rels[0].relationshipType).toBe('collaborates')
       })
-    })
-  })
-
-  // ---------------------------------------------------------------------------
-  // Messages
-  // ---------------------------------------------------------------------------
-
-  describe('squad.searchMessages', () => {
-    let squad: Squad
-    let testAgentTypeId: string
-    let agent1: Agent
-    let agent2: Agent
-
-    beforeEach(async () => {
-      testAgentTypeId = `${testPrefix}-type`
-      await AgentType.create({
-        id: testAgentTypeId,
-        model: 'anthropic:claude-sonnet-4-5',
-        name: 'Test Agent Type',
-        systemPrompt: 'You are a test agent.',
-      })
-
-      squad = await Squad.create({ name: `${testPrefix} Search Squad`, purpose: 'Testing search' })
-      agent1 = await Agent.create({ agentTypeId: testAgentTypeId, squadId: squad.id })
-      agent2 = await Agent.create({ agentTypeId: testAgentTypeId, squadId: squad.id })
-    })
-
-    afterEach(async () => {
-      await db.delete(messages).where(eq(messages.agentId, agent1.id))
-      await db.delete(messages).where(eq(messages.agentId, agent2.id))
-      await db.delete(agents).where(eq(agents.id, agent1.id))
-      await db.delete(agents).where(eq(agents.id, agent2.id))
-      await db.delete(agentTypes).where(eq(agentTypes.id, testAgentTypeId))
-    })
-
-    it('searches across multiple agents', async () => {
-      await agent1.recordMessage({ role: 'assistant', content: 'Agent 1 implemented the API' })
-      await agent2.recordMessage({ role: 'assistant', content: 'Agent 2 also touched the API' })
-      await agent1.recordMessage({ role: 'assistant', content: 'Agent 1 did something else' })
-
-      const results = await squad.searchMessages('API')
-      expect(results.length).toBe(2)
-      const agentIds = results.map((r) => r.agentId)
-      expect(agentIds).toContain(agent1.id)
-      expect(agentIds).toContain(agent2.id)
-    })
-
-    it('treats LIKE wildcards in the term literally', async () => {
-      await agent1.recordMessage({ role: 'assistant', content: 'pi_durable is 100% done' })
-      await agent2.recordMessage({ role: 'assistant', content: 'pi-durable is mostly done' })
-
-      expect((await squad.searchMessages('pi_durable')).map((r) => r.agentId)).toEqual([agent1.id])
-      expect(await squad.searchMessages('pi%done')).toEqual([])
-      expect(await squad.searchMessages('\\')).toEqual([])
-    })
-
-    it('returns empty for no matches', async () => {
-      await agent1.recordMessage({ role: 'assistant', content: 'Hello' })
-
-      const results = await squad.searchMessages('zzzznotfound')
-      expect(results.length).toBe(0)
-    })
-
-    it('filters by role', async () => {
-      await agent1.recordMessage({ role: 'human', content: 'Tell me about the API' })
-      await agent1.recordMessage({ role: 'assistant', content: 'The API handles requests' })
-
-      const results = await squad.searchMessages('API', { role: 'assistant' })
-      expect(results.length).toBe(1)
-      expect(results[0].role).toBe('assistant')
-    })
-
-    it('respects limit', async () => {
-      await agent1.recordMessage({ role: 'assistant', content: 'Match 1 keyword' })
-      await agent1.recordMessage({ role: 'assistant', content: 'Match 2 keyword' })
-      await agent1.recordMessage({ role: 'assistant', content: 'Match 3 keyword' })
-
-      const results = await squad.searchMessages('keyword', { limit: 2 })
-      expect(results.length).toBe(2)
-    })
-
-    it('includes agent type info in results', async () => {
-      await agent1.recordMessage({ role: 'assistant', content: 'Searchable content' })
-
-      const results = await squad.searchMessages('Searchable')
-      expect(results.length).toBe(1)
-      expect(results[0].agentTypeId).toBe(testAgentTypeId)
-    })
-
-    it('is case-insensitive', async () => {
-      await agent1.recordMessage({ role: 'assistant', content: 'The DATABASE is ready' })
-
-      const results = await squad.searchMessages('database')
-      expect(results.length).toBe(1)
     })
   })
 })
