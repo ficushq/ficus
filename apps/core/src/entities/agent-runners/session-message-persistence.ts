@@ -278,10 +278,11 @@ export class SessionMessagePersistence {
     message: PersistedMessageEvent['message'],
     blocks: ContentBlock[]
   ): Promise<void> {
-    const sequence = ++this.assistantSequence
     const toolCallIds = this.getPersistedToolCalls(message).map((call) => call.id)
     const flushed = collectedContent(blocks) ?? this.persistedAssistantFromMessage(message)
     if (!flushed) return
+    // Only a message that gets a row counts: after an empty one, the row before it is still the last.
+    const sequence = ++this.assistantSequence
 
     const aborted = 'stopReason' in message && message.stopReason === 'aborted'
     const flushedMetadata = aborted

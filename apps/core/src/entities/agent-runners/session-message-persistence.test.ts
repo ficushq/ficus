@@ -489,6 +489,17 @@ describe('SessionMessagePersistence persisted events', () => {
       })
     })
 
+    it('stays the last message when an empty one follows it, so its abort marks are reported', async () => {
+      await lateSave(async ({ p, land }) => {
+        await land()
+        p.enqueuePersistedEvent(persistedEvent({ role: 'assistant', stopReason: 'aborted', content: [] }))
+        await p.markActiveToolAborted()
+        expect(p.lastAssistant()?.metadata?.content).toMatchObject([
+          { type: 'tool_use', toolCall: { toolCallId: 'tc-1', result: 'Command aborted', isError: true } },
+        ])
+      })
+    })
+
     it('is marked aborted when the run was stopped meanwhile', async () => {
       await lateSave(async ({ p, call, land }) => {
         await p.markActiveToolAborted()
