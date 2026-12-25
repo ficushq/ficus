@@ -31,8 +31,8 @@ function makeDeps(overrides: Partial<SessionMessagePersistenceDeps> = {}): Sessi
 
 /** Test seam: expose the protected enqueue for chain-mechanics tests. */
 class TestPersistence extends SessionMessagePersistence {
-  push(task: () => Promise<void>): void {
-    this.enqueue(task)
+  push(task: () => Promise<void>, retry?: () => Promise<void>): void {
+    this.enqueue(task, retry)
   }
 }
 
@@ -126,6 +126,24 @@ describe('SessionMessagePersistence chain', () => {
     await settled
     expect(order).toEqual([2])
     expect(clock.pending).toBe(0)
+  })
+
+  it('repeats a save that is safe to repeat once, in its place', async () => {
+    const clock = manualSchedule()
+    const p = new TestPersistence(makeDeps({ schedule: clock.schedule }))
+    const order: string[] = []
+    p.push(
+      () => new Promise<never>(() => {}),
+      async () => {
+        order.push('retried')
+      }
+    )
+    p.push(async () => {
+      order.push('next')
+    })
+    await clock.advance(PERSISTENCE_TASK_DEADLINE_MS)
+    await p.waitForAll()
+    expect(order).toEqual(['retried', 'next'])
   })
 
   it('waitForAll covers tasks enqueued while earlier tasks were still running', async () => {
@@ -376,6 +394,104 @@ describe('SessionMessagePersistence persisted events', () => {
       if (ownerId) await db.delete(agents).where(eq(agents.id, ownerId))
       await db.delete(agentTypes).where(eq(agentTypes.id, typeId))
     }
+  })
+
+  describe('a message row that is saved after its deadline', () => {
+    const toolStart = (id: string) =>
+      ({
+        type: 'message_update',
+        assistantMessageEvent: {
+          type: 'toolcall_start',
+          contentIndex: 0,
+          partial: { content: [{ type: 'toolCall', id, name: 'squad_bash' }] },
+        },
+      }) as any
+    const toolEnd = (toolCallId: string, result: string) =>
+      ({ type: 'tool_execution_end', toolCallId, result, isError: false }) as any
+
+    /** The first save answers only when the test lets it; the tool call it announces is `tc-1`. */
+    async function lateSave(run: (fixture: any) => Promise<void>) {
+      const typeId = `late-save-${crypto.randomUUID()}`
+      await AgentType.create({
+        id: typeId,
+        model: 'anthropic:claude-sonnet-4-5',
+        name: 'Late save fixture',
+        systemPrompt: 'Test.',
+      })
+      const agent = await Agent.create({ agentTypeId: typeId })
+      const clock = manualSchedule()
+      const answer = Promise.withResolvers<void>()
+      const saved: string[] = []
+      try {
+        const { p, collector } = makeBound({
+          schedule: clock.schedule,
+          agent: {
+            id: agent.id,
+            recordMessage: async (input: any) => {
+              if (saved.push('') === 1) await answer.promise
+              return agent.recordMessage(input)
+            },
+            confirmSessionDelivery: async () => [],
+            update: async () => ({}),
+          } as any,
+        })
+        collector.handleEvent(toolStart('tc-1'))
+        p.enqueuePersistedEvent(persistedEvent({ role: 'assistant', content: [{ type: 'toolCall', id: 'tc-1' }] }))
+        await clock.advance(PERSISTENCE_TASK_DEADLINE_MS)
+        const call = async () => {
+          const rows = await db.select().from(messages).where(eq(messages.agentId, agent.id))
+          return rows
+            .flatMap((row) => row.metadata?.content ?? [])
+            .flatMap((block) => (block.type === 'tool_use' ? [block.toolCall] : []))
+            .find((toolCall) => toolCall.toolCallId === 'tc-1')
+        }
+        /** The late save runs outside the chain, then puts what is left to write on it. */
+        const land = async () => {
+          answer.resolve()
+          while (!(await call())) await new Promise<void>((resolve) => setImmediate(resolve))
+          await clock.settle()
+          await p.waitForAll()
+        }
+        await run({ p, collector, call, land })
+      } finally {
+        await db.delete(messages).where(eq(messages.agentId, agent.id))
+        await db.delete(agents).where(eq(agents.id, agent.id))
+        await db.delete(agentTypes).where(eq(agentTypes.id, typeId))
+      }
+    }
+
+    it('gets a result that arrived before it, and does not pass for the last message', async () => {
+      await lateSave(async ({ p, collector, call, land }) => {
+        collector.handleEvent(toolEnd('tc-1', 'pushed'))
+        p.enqueuePersistedEvent(persistedEvent({ role: 'toolResult', toolCallId: 'tc-1', content: 'pushed' }))
+        p.enqueuePersistedEvent(persistedEvent({ role: 'assistant', content: 'all done' }))
+        await p.waitForAll()
+        expect(p.lastAssistant()?.response).toBe('all done')
+
+        await land()
+        expect(await call()).toMatchObject({ result: 'pushed', isError: false })
+        expect(p.lastAssistant()?.response).toBe('all done')
+      })
+    })
+
+    it('gets a result that arrives after it', async () => {
+      await lateSave(async ({ p, collector, call, land }) => {
+        await land()
+        expect(await call()).toMatchObject({ result: '' })
+        collector.handleEvent(toolEnd('tc-1', 'pushed'))
+        p.enqueuePersistedEvent(persistedEvent({ role: 'toolResult', toolCallId: 'tc-1', content: 'pushed' }))
+        await p.waitForAll()
+        expect(await call()).toMatchObject({ result: 'pushed' })
+      })
+    })
+
+    it('is marked aborted when the run was stopped meanwhile', async () => {
+      await lateSave(async ({ p, call, land }) => {
+        await p.markActiveToolAborted()
+        await land()
+        expect(await call()).toMatchObject({ result: 'Command aborted', isError: true })
+      })
+    })
   })
 
   it('patches only the active tool row before emitting its scoped message.updated event', async () => {

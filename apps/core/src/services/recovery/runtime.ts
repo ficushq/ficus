@@ -8,7 +8,7 @@ import {
 } from '../../tools/metadata'
 import { recoveryInvocationKey, recoveryOperationKey } from './operation'
 import { ToolFeedbackError } from '../../tools/tool-feedback'
-import { ToolDeadlineError } from '../../tools/tool-deadline'
+import { ToolDeadlineError, toolStarted } from '../../tools/tool-deadline'
 import { scheduleTimeout, withDeadline, type Schedule } from '../../lib/infra/deadline'
 import { createHash } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -266,6 +266,7 @@ export function wrapToolWithRecovery<T extends ToolDefinition>(
         await context.beforeAttempt()
         // Core may have ended this call while a check above was still waiting: do not start it now.
         if (signal?.reason instanceof ToolDeadlineError) throw signal.reason
+        toolStarted()
         return toolRecoveryContext.run(context, async () => {
           let result: Awaited<ReturnType<ToolDefinition['execute']>>
           try {

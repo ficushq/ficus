@@ -1,7 +1,7 @@
 import { ensureLegacyWorkStreamFixtureSchema, legacyWorkStreams } from '../../test-utils/legacy-work-stream-schema'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { createBlankWorkflow, createWorkflowRun, resolveWorkflow, type WorkflowStep } from '@ficus/shared'
-import { eq, inArray } from 'drizzle-orm'
+import { eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db'
 import {
   agents,
@@ -22,6 +22,7 @@ import {
   workStreams,
 } from '../../db/schema'
 import { MONITOR_LIVENESS_WINDOW_MS } from '../monitors/liveness'
+import { overdueCandidatesQuery } from './overdue-tool-calls'
 import { getSquadDemandSnapshots, FOREGROUND_PROGRESS_WINDOW_MS, SUPERVISED_ACTIVITY_WINDOW_MS } from './demand'
 
 const NOW = new Date('2026-08-18T12:00:00.000Z')
@@ -1209,6 +1210,21 @@ describe('actionable squad demand', () => {
         unservedSince: at(550),
         stalled: [{ agentId: liveTargetAgentId, since: at(550), toolName: 'squad_bash' }],
       })
+    })
+
+    test('is found through the execution index, one message per run, however long the transcript', async () => {
+      await addRunningCall({})
+      await db.execute(sql`
+        INSERT INTO messages (agent_id, role, content, created_at, metadata)
+        SELECT ${liveTargetAgentId}::uuid, 'assistant', '', ${at(600).toISOString()}::timestamptz + n * interval '1 second',
+          jsonb_build_object('executionId', gen_random_uuid()::text)
+        FROM generate_series(1, 3000) AS n`)
+      await db.execute(sql`ANALYZE messages`)
+      const [row] = await db.execute(sql`EXPLAIN (ANALYZE, FORMAT JSON) ${overdueCandidatesQuery(NOW)}`)
+      const nodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(nodes)]
+      const reads = nodes((row!['QUERY PLAN'] as any)[0].Plan).filter((node) => node['Relation Name'] === 'messages')
+      expect(reads.map((node) => node['Index Name'])).toEqual(['idx_messages_agent_execution'])
+      expect(reads[0]['Actual Rows']).toBeLessThanOrEqual(1)
     })
 
     test('is listed once, on its work stream', async () => {

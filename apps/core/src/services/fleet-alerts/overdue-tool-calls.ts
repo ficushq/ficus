@@ -61,9 +61,13 @@ export function overdueCall(content: ContentBlock[] | null, ageMs: number) {
 
 let reported = new Set<string>()
 
-export async function findOverdueToolCalls(now: Date): Promise<OverdueToolCall[]> {
+/**
+ * One statement per sweep. It reads at most one message per long-running execution, whose number the
+ * worker's concurrency limit bounds, through `idx_messages_agent_execution`.
+ */
+export function overdueCandidatesQuery(now: Date) {
   const cutoff = new Date(now.getTime() - OVERDUE_TOOL_CALL_GRACE_MS - TOOL_DEADLINE_MARGIN_MS).toISOString()
-  const rows = await db.execute<CandidateRow>(sql`
+  return sql`
     SELECT execution.id AS "executionId", execution.agent_id AS "agentId", agent.squad_id AS "squadId",
       latest.created_at AS since, latest.content
     FROM executions AS execution
@@ -81,7 +85,11 @@ export async function findOverdueToolCalls(now: Date): Promise<OverdueToolCall[]
     WHERE execution.status IN ('running', 'stopping')
       AND execution.run_started_at <= ${cutoff}::timestamptz
       AND latest.created_at <= ${cutoff}::timestamptz
-  `)
+  `
+}
+
+export async function findOverdueToolCalls(now: Date): Promise<OverdueToolCall[]> {
+  const rows = await db.execute<CandidateRow>(overdueCandidatesQuery(now))
   const overdue = rows.flatMap((row) => {
     const since = new Date(row.since)
     const call = overdueCall(row.content, now.getTime() - since.getTime())

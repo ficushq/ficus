@@ -5,10 +5,12 @@
  * (`createHttpBashOperations`). Around that sit steps that wait for the database or for a recovering
  * connection: recovery accounting, outage mapping, redaction audit, the firewall. Any of them could
  * lose its answer and leave the agent waiting for good. This wrapper is the outermost one, so the
- * agent always gets a result: the tool's own limit plus {@link TOOL_DEADLINE_MARGIN_MS}.
+ * agent always gets a result: the tool's own limit plus {@link TOOL_DEADLINE_MARGIN_MS}, counted from
+ * the moment the tool itself starts, so waiting for the checks before it costs the command nothing.
  *
  * It never runs the call again. The result says that the outcome is unknown and what to check.
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { normalizeBashTimeoutSeconds } from '../lib/bash-contract'
 import { scheduleTimeout, type Schedule } from '../lib/infra/deadline'
@@ -59,6 +61,13 @@ function deadlineResultText(toolName: string): string {
   return `${lead} The file may or may not have been changed. Read it before repeating the call.`
 }
 
+const runningCall = new AsyncLocalStorage<{ started(): void }>()
+
+/** The checks before a tool are done and it starts now: its full limit counts from here. */
+export function toolStarted(): void {
+  runningCall.getStore()?.started()
+}
+
 export function wrapToolsWithDeadline<T extends ToolDefinition>(
   tools: readonly T[],
   context: { agentId?: string } = {},
@@ -74,19 +83,31 @@ export function wrapToolsWithDeadline<T extends ToolDefinition>(
         const limitMs = toolTimeLimitMs(tool.name, params)! + TOOL_DEADLINE_MARGIN_MS
         const controller = new AbortController()
         const expired = Promise.withResolvers<never>()
-        const cancel = schedule(() => {
+        let ended = false
+        const expire = () => {
+          ended = true
           const error = new ToolDeadlineError(tool.name)
           log.error(
-            `Tool call had no result ${Math.round(limitMs / 1000)}s after it started; ending it as unknown ` +
+            `Tool call had no result within ${Math.round(limitMs / 1000)}s; ending it as unknown ` +
               JSON.stringify({ tool: tool.name, agentId: context.agentId ?? null, toolCallId })
           )
           expired.reject(error)
           controller.abort(error)
-        }, limitMs)
+        }
+        // Also armed before the start, for a tool whose checks never let it start.
+        let cancel = schedule(expire, limitMs)
+        let restarted = false
+        const started = () => {
+          if (ended || restarted) return
+          restarted = true
+          cancel()
+          cancel = schedule(expire, limitMs)
+        }
         args[2] = caller instanceof AbortSignal ? AbortSignal.any([caller, controller.signal]) : controller.signal
         try {
-          return await Promise.race([execute(...args), expired.promise])
+          return await Promise.race([runningCall.run({ started }, () => execute(...args)), expired.promise])
         } finally {
+          ended = true
           cancel()
         }
       },

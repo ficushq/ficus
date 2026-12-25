@@ -697,9 +697,11 @@ export function createHttpBashOperations(
 
         // Core's own deadline: a box that never answers, or whose exit never arrives, must not hold the agent.
         let cancelDeadline = () => {}
+        let stopListening = () => {}
         const claim = () => {
           settled = true
           cancelDeadline()
+          stopListening()
         }
 
         const settle = (fn: () => void) => {
@@ -751,10 +753,10 @@ export function createHttpBashOperations(
             finalExitCode = response.exitCode
             if (!settled) {
               cancelDeadline()
-              cancelDeadline = schedule(
-                () => settle(() => resolve({ exitCode: finalExitCode })),
-                BASH_STREAM_END_GRACE_MS
-              )
+              cancelDeadline = schedule(() => {
+                settle(() => resolve({ exitCode: finalExitCode }))
+                stream.disconnect()
+              }, BASH_STREAM_END_GRACE_MS)
             }
           }
         })
@@ -853,14 +855,7 @@ export function createHttpBashOperations(
           }
 
           options.signal.addEventListener('abort', abortHandler, { once: true })
-
-          // Clean up listener when stream ends
-          stream.on('end', () => {
-            options.signal?.removeEventListener('abort', abortHandler)
-          })
-          stream.on('error', () => {
-            options.signal?.removeEventListener('abort', abortHandler)
-          })
+          stopListening = () => options.signal?.removeEventListener('abort', abortHandler)
         }
       })
       trackCommand({ sandboxId, settled: running, cancelForRestart: (restart) => cancelForRestart(restart) })

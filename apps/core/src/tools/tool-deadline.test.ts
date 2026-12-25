@@ -1,7 +1,13 @@
 import { describe, expect, test } from 'bun:test'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { manualSchedule } from '../test-utils/manual-schedule'
-import { FILE_TOOL_LIMIT_MS, TOOL_DEADLINE_MARGIN_MS, toolTimeLimitMs, wrapToolsWithDeadline } from './tool-deadline'
+import {
+  FILE_TOOL_LIMIT_MS,
+  TOOL_DEADLINE_MARGIN_MS,
+  toolStarted,
+  toolTimeLimitMs,
+  wrapToolsWithDeadline,
+} from './tool-deadline'
 
 type Execute = (...args: any[]) => Promise<any>
 const definition = (name: string, execute: Execute) => ({ name, execute }) as unknown as ToolDefinition
@@ -57,6 +63,29 @@ describe('tool deadline', () => {
     await clock.advance(3_600_000)
     done.resolve('finished')
     expect(await result).toBe('finished')
+    expect(clock.pending).toBe(0)
+  })
+
+  test('time spent before the command starts does not shorten it, and only the first start counts', async () => {
+    const clock = manualSchedule()
+    const before = 2 * 60_000
+    let settled = false
+    const result = caught(
+      wrap(
+        'squad_bash',
+        async () => {
+          await new Promise<void>((resolve) => clock.schedule(resolve, before))
+          toolStarted()
+          clock.schedule(toolStarted, 60_000)
+          return never()
+        },
+        clock
+      )('call-1', { timeout: 3600 }, undefined)
+    ).finally(() => (settled = true))
+    await clock.advance(before + 3_600_000 + TOOL_DEADLINE_MARGIN_MS - 1)
+    expect(settled).toBe(false)
+    await clock.advance(1)
+    expect((await result)?.message).toContain('Its outcome is unknown')
     expect(clock.pending).toBe(0)
   })
 

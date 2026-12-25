@@ -16,6 +16,7 @@ import {
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { Agent } from '../../entities/Agent'
 import { makeDormant } from '../agent/lifecycle'
+import { createTestRole } from '../../test-utils/rbac'
 import { FleetIncidentNotifier } from './notifier'
 import { bindFleetIncidentManagerTarget, observeSandboxOverload, retryFleetIncidentNotification } from './store'
 
@@ -193,6 +194,13 @@ describe('fleet incident notifier', () => {
   })
 
   test('names stuck agents and streams to the manager, and to people only when every reader may see the squad', async () => {
+    // The manager's permissions come from this role; nothing else in this file creates it.
+    await createTestRole({
+      slug: 'default-manager',
+      name: 'Squad Manager',
+      permissions: ['agents:read', 'workstreams:read'],
+      isSystem: true,
+    })
     const { squadId } = await addManagedSquad()
     const [agent] = await db
       .insert(agents)

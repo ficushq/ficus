@@ -20,10 +20,12 @@ function box(options: {
   status?: () => Promise<any>
 }) {
   const requests: string[] = []
-  const fetch: SandboxFetch = async (input) => {
+  const connections: AbortSignal[] = []
+  const fetch: SandboxFetch = async (input, init) => {
     const path = new URL(String(input)).pathname
     requests.push(path)
     if (path === '/bash/cancel') return (options.cancel ?? (async () => Response.json({ remainingPids: [] })))()
+    connections.push(init!.signal!)
     return options.bash()
   }
   const client = new SandboxClient('box:1', undefined, { fetch })
@@ -33,18 +35,18 @@ function box(options: {
     resolveToolApiUrl: () => 'http://core',
   }
   const clock = manualSchedule()
-  const run = (timeout?: number) => {
+  const run = (timeout?: number, signal?: AbortSignal) => {
     const output: string[] = []
     const state: { outcome?: { exitCode: number | null } | Error } = {}
     void createHttpBashOperations(manager, 'squad_test', undefined, { invocationId: 'inv-1', schedule: clock.schedule })
-      .exec('git push', '/workspace', { onData: (data) => output.push(data.toString()), timeout })
+      .exec('git push', '/workspace', { onData: (data) => output.push(data.toString()), timeout, signal })
       .then(
         (result) => (state.outcome = result),
         (error: Error) => (state.outcome = error)
       )
     return { state, output }
   }
-  return { client, clock, requests, run }
+  return { client, clock, connections, requests, run }
 }
 
 /** An SSE response the test writes to; it stays open until closed. */
@@ -104,15 +106,23 @@ describe('a command whose box says nothing', () => {
 
   test('an exit code counts even when the stream never ends', async () => {
     const stream = openStream()
-    const { clock, requests, run } = box({ bash: async () => stream.response })
-    const { state, output } = run()
+    const { clock, connections, requests, run } = box({ bash: async () => stream.response })
+    const caller = new AbortController()
+    const removed = spyOn(caller.signal, 'removeEventListener')
+    const { state, output } = run(undefined, caller.signal)
     await clock.settle()
     stream.send({ stdout: Buffer.from('pushed').toString('base64') })
     stream.send({ exitCode: 0 })
     await clock.advance(BASH_STREAM_END_GRACE_MS)
     expect(state.outcome).toEqual({ exitCode: 0 })
     expect(output).toEqual(['pushed'])
+    // The connection is closed and nothing keeps listening, without asking the box to stop anything.
+    expect(connections[0]!.aborted).toBe(true)
+    expect(removed).toHaveBeenCalledWith('abort', expect.any(Function))
+    caller.abort()
+    await clock.settle()
     expect(requests).toEqual(['/bash'])
+    expect(clock.pending).toBe(0)
   })
 
   test('a command that prints nothing for its whole hour still returns its exit code', async () => {

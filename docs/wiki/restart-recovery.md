@@ -690,9 +690,11 @@ The current repository has these distinct lifetime controls:
   - `wrapToolsWithDeadline` is the outermost wrapper of `bash`, `squad_bash`, `read`, `write`
     and `edit`, on every runtime. Three minutes after the tool's limit (the command's timeout,
     or two minutes for a file tool) it returns an unknown-outcome result whatever is still
-    waiting inside, and frees the command for a deliberate retry.
+    waiting inside, and frees the command for a deliberate retry. The limit counts from the
+    moment the tool starts, so the hold check and a retry delay before it cost it nothing.
 - Saving a session message has a two-minute deadline (`PERSISTENCE_TASK_DEADLINE_MS`), so one
-  lost save cannot keep a finished run active. A run whose saved tool call still has no result
+  lost save cannot keep a finished run active. A tool result whose save fails is written once
+  more, and a message row that is saved late still gets the results that came in meanwhile. A run whose saved tool call still has no result
   far past all of these limits is reported by the
   [squad stall alert](fleet-stall-alerts.md#stuck-tool-calls).
 - `SandboxClient.bash` uses an explicit cancellation signal, not its unary RPC

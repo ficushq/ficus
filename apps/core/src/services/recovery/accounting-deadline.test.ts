@@ -47,6 +47,21 @@ test('a finished command returns its result when the database never answers', as
   }
 })
 
+test('a slow check before the command leaves it its whole hour', async () => {
+  const spies = quiet()
+  try {
+    const done = Promise.withResolvers<typeof ok>()
+    const { clock, execute } = wrapped(() => done.promise, { observeProgress: never, retryDelay: never })
+    const result = execute('call-1', { command: 'make', timeout: 3600 })
+    const checks = 2 * RECOVERY_ACCOUNTING_DEADLINE_MS
+    await clock.advance(checks + 3_600_000 + TOOL_DEADLINE_MARGIN_MS - 1)
+    done.resolve(ok)
+    expect(await result).toMatchObject({ content: [{ text: 'pushed' }] })
+  } finally {
+    spies.forEach((spy) => spy.mockRestore())
+  }
+})
+
 test('a command under a hold is refused when the rest of the check never answers', async () => {
   let runs = 0
   const { clock, execute } = wrapped(
