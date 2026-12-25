@@ -372,7 +372,7 @@ describe('decision steps', () => {
   })
 })
 
-test('decision routing retires superseded structured waits without resolving their recovery ledger', async () => {
+test('decision routing clears the recovery hold of an ended step and keeps its counts', async () => {
   const { recoveryEpisodes, workStreamWaits } = await import('../../db')
   const { initialRecoveryState } = await import('../recovery/policy')
   const { recoveryWaitSnapshot } = await import('../recovery/store')
@@ -408,7 +408,7 @@ test('decision routing retires superseded structured waits without resolving the
   expect((await listOpenWaits(db, id)).some((entry) => entry.id === wait!.id)).toBe(false)
   const [retained] = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.id, record!.id))
   expect(retained!.waitId).toBeNull()
-  expect(retained!.state).toMatchObject({ failures: 3, managerCycles: 0, state: 'waiting-manager' })
+  expect(retained!.state).toMatchObject({ failures: 3, managerCycles: 0, state: 'resolved', retired: true })
 })
 
 test('restarting a person-waiting decision retains source history but does not carry its prior brief into fallback', async () => {

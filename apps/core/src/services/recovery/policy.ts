@@ -24,8 +24,14 @@ export interface RecoveryState {
   /** The target ledger for an exact legacy continuation episode; the original operation key is unchanged. */
   importedContinuationTargetKey?: string
   /**
-   * An authorized Stop retired this stream hold because no current flow attempt owned it. The
-   * record keeps its counts for successor episodes; it no longer holds the agent's later runs.
+   * The budget of an agent that failed in a stream without a current flow attempt. It is counted per
+   * agent, stream and operation, across runs, so that repeated failures end in a hold like any other.
+   * `flowAttemptId` is then the attempt the agent had when the budget ran out, or null without one.
+   */
+  withoutAttempt?: boolean
+  /**
+   * This stream hold was cleared because nothing current owned it. The record keeps its counts for
+   * successor episodes; it no longer holds the agent's later runs.
    */
   retired?: boolean
 }
@@ -104,18 +110,17 @@ export function continueRecovery(previous: RecoveryState, actor: 'manager' | 'ow
   }
 }
 
-/** `unbound`: no current attempt owns the hold, so the text must not present Continue as a choice. */
-export function recoverySummary(state: RecoveryState, { unbound = false } = {}): RecoverySummary {
+export function recoverySummary(state: RecoveryState): RecoverySummary {
   return {
     attempted: state.attempted,
     attemptCount: state.failures,
     lastError: state.lastError,
     text: state.legacyImportUnbound
-      ? 'The previous recovery has no proven current execution binding. Its history and retry budget were kept. Inspect it and use Stop; Continue cannot move it to another attempt.'
+      ? 'The previous recovery has no proven current execution binding. Its history and retry budget were kept. Ficus clears this hold by itself.'
       : state.requeueLimit
-        ? `I stopped resuming this run. ${state.lastError}${unbound ? '' : ' Continue starts it again in a new run, which may stop Core again; Stop keeps it held.'}`
+        ? `I stopped resuming this run. ${state.lastError} Continue starts it again in a new run, which may stop Core again; Stop keeps it held.`
         : state.requestValidation
-          ? `The provider rejected the tool-search function name in the model request. Recovery is held after ${state.failures} actual failure${state.failures === 1 ? '' : 's'}. ${unbound ? '' : 'Correct the request or safely re-plan before Continue; do not replay the unchanged invalid request. '}The last error was: ${state.lastError}`
+          ? `The provider rejected the tool-search function name in the model request. Recovery is held after ${state.failures} actual failure${state.failures === 1 ? '' : 's'}. Correct the request or safely re-plan before Continue; do not replay the unchanged invalid request. The last error was: ${state.lastError}`
           : `I tried to ${state.attempted.charAt(0).toLowerCase()}${state.attempted.slice(1)} ${state.failures} time${state.failures === 1 ? '' : 's'}. The last error was: ${state.lastError ?? 'No unexplained failure was recorded.'}`,
   }
 }

@@ -1,6 +1,7 @@
 import { currentWorkStreamRouting, runnableWorkStreamTargets } from '../workflows/current-routing'
 import { isHumanFlowWait } from '../workflows/wait-policy'
-import { recoveryRecipients, recoveryRecipientsById } from '../recovery/recipients'
+import { recoveryAttemptIsCurrent } from '../recovery/ownership'
+import { recoveryRecipients } from '../recovery/recipients'
 import {
   workflowReviewBlockingWaits,
   activeWorkflowAttempts,
@@ -386,8 +387,14 @@ export async function listPendingActions(options: PendingActionListOptions = {})
     // waits still block the stream, but are not "Needs you".
     if (wait.structured?.stopped) continue
     if (wait.structured?.request.kind === 'continue') {
-      const audience = await recoveryRecipientsById(wait.structured.request.recoveryId)
-      if (audience?.target !== 'owner' || !audience.ownerUserIds.length) continue
+      const [record] = await db
+        .select()
+        .from(recoveryEpisodes)
+        .where(eq(recoveryEpisodes.id, wait.structured.request.recoveryId))
+      // Its step has ended: Ficus clears it, so it is never offered as a decision.
+      if (!record || !(await recoveryAttemptIsCurrent(db, record))) continue
+      const audience = await recoveryRecipients(record)
+      if (audience.target !== 'owner' || !audience.ownerUserIds.length) continue
       wait.actor = 'human' // Current routing may fall back after manager availability changes.
     } else if (wait.type === 'manual' && workStreamWaitActor(wait) !== 'human') continue
     const isReview = wait.type === 'review'
@@ -399,8 +406,7 @@ export async function listPendingActions(options: PendingActionListOptions = {})
         ? {
             type: 'select',
             message: structured.summary.text,
-            // An unbound hold refuses Continue, so Stop is its only answer.
-            options: structured.unbound ? ['Stop'] : ['Continue', 'Stop'],
+            options: ['Continue', 'Stop'],
           }
         : structured.request.kind === 'decide'
           ? {

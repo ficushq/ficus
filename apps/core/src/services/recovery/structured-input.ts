@@ -11,6 +11,7 @@ import {
 } from '@ficus/shared'
 import { db, squads, workStreams, workStreamWaits } from '../../db'
 import { WorkStream } from '../../entities/WorkStream'
+import { closedRecoveryWaitError } from './cleared-holds'
 import { decideRecovery, openRecoveryWait, type RecoveryActor } from './store'
 import { notifyFlowWaitResolution } from '../work-streams/wait-scope'
 import { validateConfigDeclaration } from './task-declarations'
@@ -73,7 +74,10 @@ export async function resolveStructuredInput(
     }
     throw new Error('Structured input wait not found')
   }
-  if (candidate.closedAt) throw new Error('Input wait is already closed')
+  if (candidate.closedAt)
+    throw candidate.structured.request.kind === 'continue'
+      ? closedRecoveryWaitError(candidate)
+      : new Error('Input wait is already closed')
   if (candidate.structured.request.kind === 'continue') {
     await decideRecovery(candidate.structured.request.recoveryId, decision, actor, { id: waitId, workStreamId })
     const [wait] = await db.select().from(workStreamWaits).where(eq(workStreamWaits.id, waitId))
