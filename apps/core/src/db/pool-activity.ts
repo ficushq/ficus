@@ -63,7 +63,7 @@ export type NestedPoolUse = { wanted: string; transaction: string }
 export interface PoolActivityOptions {
   /** Monotonic clock in milliseconds. */
   now?: () => number
-  /** Called when work inside an open transaction asks the pool for a connection. May throw to refuse it. */
+  /** Called when work inside an open transaction asks the pool for a connection. Throw {@link NestedPoolUseError} to refuse it. */
   onNestedUse?: (use: NestedPoolUse) => void
 }
 
@@ -109,10 +109,15 @@ export class PoolActivity {
   checkNestedUse(wanted: () => string): PoolOperation | undefined {
     const context = this.#open.getStore()
     if (!context?.open) return undefined
-    this.#onNestedUse?.({
-      wanted: wanted(),
-      transaction: openedBy(context.operation.opened),
-    })
+    try {
+      this.#onNestedUse?.({
+        wanted: wanted(),
+        transaction: openedBy(context.operation.opened),
+      })
+    } catch (error) {
+      // Only a deliberate refusal may stop the caller; a report that fails must not.
+      if (error instanceof NestedPoolUseError) throw error
+    }
     return context.operation
   }
 

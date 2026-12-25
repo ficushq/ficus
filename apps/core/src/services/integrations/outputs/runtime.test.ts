@@ -2292,9 +2292,9 @@ test('an issue-created stream that tracks its issue automatically receives later
     const { resumeWorkStream } = await import('../../work-streams/pause')
     await resumeWorkStream(id)
     // Admission is separate from resume; activate this fixture deliberately.
+    const run = (await getFlow(id))!
     await db.transaction(async (tx) => {
       const [stream] = await tx.update(workStreams).set({ status: 'active' }).where(eq(workStreams.id, id)).returning()
-      const run = (await getFlow(id))!
       await dispatchFlow(tx, stream!, run, [])
     })
     await reconcileOutputDeliveries(id)

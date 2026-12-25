@@ -713,6 +713,17 @@ describe('pool liveness watchdog (createResilientClient)', () => {
     h.stop()
   })
 
+  test('a report that fails does not stop the recovery', async () => {
+    const activity = fakeActivity()
+    activity.describe = () => {
+      throw new Error('report failed')
+    }
+    const h = setup({ activity })
+    for (const start of [0, 100, 200]) await failProbeAt(h, activity, start)
+    expect(h.currentId()).toBe(2)
+    h.stop()
+  })
+
   test('a pool that was full for a long time and then dies is recreated within three probes', async () => {
     const activity = fakeActivity()
     const h = setup({ activity })

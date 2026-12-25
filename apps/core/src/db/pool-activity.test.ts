@@ -89,6 +89,41 @@ describe('a second connection inside a transaction', () => {
     })
   })
 
+  test('still runs outside tests, even when logging it fails', async () => {
+    const lines: string[] = []
+    const client = createPostgresConnection(getConnectionString(), { max: 2, onnotice: () => {} })
+    try {
+      for (const warn of [
+        (line: string) => void lines.push(line),
+        () => {
+          throw new Error('log failed')
+        },
+      ]) {
+        const pool = drizzle(withPoolActivity(client, new PoolActivity({ onNestedUse: logNestedPoolUse(warn) })))
+        const rows = await pool.transaction(async () => pool.execute<{ one: number }>(sql`select 1 as one`))
+        expect(rows[0]!.one).toBe(1)
+      }
+      expect(lines).toHaveLength(1)
+    } finally {
+      await client.end({ timeout: 0 })
+    }
+  })
+
+  test('observing a query does not start it', async () => {
+    await withRecordedPool(async ({ activity }) => {
+      let ran = false
+      class LazyQuery extends Promise<unknown> {
+        override then(...args: Parameters<Promise<unknown>['then']>) {
+          ran = true
+          return super.then(...args) as never
+        }
+      }
+      const client = { unsafe: () => new LazyQuery(() => {}) } as never
+      ;(withPoolActivity(client, activity) as unknown as { unsafe(text: string): unknown }).unsafe('select 1')
+      expect(ran).toBe(false)
+    })
+  })
+
   test('is logged once per place outside tests', () => {
     const lines: string[] = []
     const report = logNestedPoolUse((line) => lines.push(line))

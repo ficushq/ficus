@@ -342,24 +342,32 @@ export function createResilientClient(opts: ResilientClientOptions): postgres.Sq
     return activity !== undefined && activity.silentForMs() < (failuresBeforeSwap - 1) * intervalMs
   }
 
+  /** What the pool is doing, for the log. A failing report must never stand in the way of recovery. */
+  function report(): string {
+    try {
+      return activity ? `: ${activity.describe()}` : ''
+    } catch {
+      return ' (its connections could not be listed)'
+    }
+  }
+
   function handleUnresponsivePool(): void {
     const t = now()
     const answering = isAnswering()
     if (answering && !activity!.hasSilentConnection(failuresBeforeSwap * intervalMs)) {
       if (fullReportedAt !== undefined && t - fullReportedAt < FULL_POOL_REPORT_MS) return
       fullReportedAt = t
-      log.warn(`pool full but still answering — keeping it: ${activity!.describe()}`)
+      log.warn(`pool full but still answering — keeping it${report()}`)
       return
     }
     // Backoff window still open: skip the swap. The pool keeps failing fast,
     // which is the correct behaviour for a database that is genuinely gone.
     if (t < nextSwapAllowedAt) return
     const approxDownSeconds = Math.round((failuresBeforeSwap * intervalMs) / 1000)
-    const detail = activity ? `: ${activity.describe()}` : ''
     // `createLogger('db')` already prefixes `[db]`, so this reads
     // `[db] pool unresponsive for ~Ns — recreating` on the wire.
-    if (answering) log.error(`pool full, with a connection that does not answer — replacing it gradually${detail}`)
-    else log.error(`pool unresponsive for ~${approxDownSeconds}s — recreating${detail}`)
+    if (answering) log.error(`pool full, with a connection that does not answer — replacing it gradually${report()}`)
+    else log.error(`pool unresponsive for ~${approxDownSeconds}s — recreating${report()}`)
     swap(answering ? REPLACED_POOL_GRACE_SECONDS : 0)
     const backoff = Math.min(baseBackoffMs * 2 ** (swapCount - 1), maxBackoffMs)
     nextSwapAllowedAt = t + backoff
