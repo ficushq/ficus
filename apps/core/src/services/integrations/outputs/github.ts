@@ -10,6 +10,9 @@ import {
 } from '@ficus/shared'
 import type { IntegrationOutputAdapter } from './types'
 import { isFicusGitHubAppClientId } from '../github/ficus-app'
+import { normalizeGitHubChecks } from '../github/checks-output'
+import { CHECKS_OUTPUT } from '../github/feedback-status'
+import { PULL_REQUEST_CHECKS_EVENT } from '../github/pr-checks'
 
 const outputTitles = Object.fromEntries(githubOutputCatalog.map((event) => [event.output, event.title]))
 
@@ -18,12 +21,20 @@ function record(value: unknown): Record<string, any> | undefined {
 }
 
 /**
- * Ficus-authored caveat appended to every CI completion notification. CI events reach running
- * attempts as well as the delivery participant, so the reading rule travels with the event rather
- * than in the always-loaded rules or the completion-ready delivery instructions alone.
+ * Ficus-authored caveat appended to a single workflow run's notification. Flows are told about CI once
+ * per commit (`pull_request.checks_reported`); one run is sent only to a flow that explicitly
+ * subscribes to `pull_request.ci_completed`, and says that it is not the overall result.
  */
 export const CI_RUN_NOTICE =
   'This is one workflow run, not the pull request’s overall check result: check the current head and every required check before calling CI green. A successful run needs no acknowledgment.'
+
+/**
+ * Appended when nothing failed on a draft. The notice reaches the agent that acts next, and only the
+ * delivery participant of a completion-ready flow marks its pull request ready, so the sentence names
+ * that condition: the text is a pure function of the fact and cannot know the flow's state.
+ */
+export const CI_DRAFT_NOTICE =
+  'The pull request is still a draft. If this flow is at completion-ready, you deliver it: mark the pull request ready for review when your delivery instructions allow it.'
 
 /**
  * Ficus-authored guidance appended to a changes-requested review notification. That notification is
@@ -108,6 +119,8 @@ export const githubOutputAdapter: IntegrationOutputAdapter = {
     const reReview = changesRequestedReReviewGuidance(fact)
     if (reReview) return `${fact.body}\n\n${reReview}`
     if (fact.output === 'pull_request.ci_completed') return `${fact.body}\n\n${CI_RUN_NOTICE}`
+    if (fact.output === CHECKS_OUTPUT && fact.data.state === 'success' && fact.data.draft === true)
+      return `${fact.body}\n\n${CI_DRAFT_NOTICE}`
     // Feedback and CI already describe the event itself, not the parent resource.
     // Keep their text intact (including edited comments and review-thread links).
     if (
@@ -161,6 +174,7 @@ export const githubOutputAdapter: IntegrationOutputAdapter = {
           ...(event.githubObservation ? { observation: event.githubObservation } : {}),
         },
       }))
+    if (event.type === PULL_REQUEST_CHECKS_EVENT) return normalizeGitHubChecks(event)
     const payload = record(event.payload)
     const repository = payload?.repository?.full_name
     if (typeof repository !== 'string' || !/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository)) return []

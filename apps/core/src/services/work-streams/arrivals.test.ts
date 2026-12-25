@@ -146,6 +146,12 @@ test('classifies inbox rows by what they are, and never treats an agent as a per
 test('a successful CI run is recorded without asking for capacity; every other event asks', () => {
   expect(codeHostEventWantsCapacity({ output: 'pull_request.ci_completed', data: { state: 'success' } })).toBe(false)
   expect(codeHostEventWantsCapacity({ output: 'pull_request.ci_completed', data: { state: 'failure' } })).toBe(true)
+  const checks = (data: Record<string, unknown>) =>
+    codeHostEventWantsCapacity({ output: 'pull_request.checks_reported', data })
+  expect(checks({ state: 'success', draft: false })).toBe(false)
+  // Only the delivery participant can mark a draft ready, so a parked one is brought back for it.
+  expect(checks({ state: 'success', draft: true })).toBe(true)
+  for (const state of ['failure', 'cancelled', 'incomplete', 'unknown']) expect(checks({ state })).toBe(true)
   expect(codeHostEventWantsCapacity({ output: 'pull_request.reviewed', data: { state: 'approved' } })).toBe(true)
 })
 

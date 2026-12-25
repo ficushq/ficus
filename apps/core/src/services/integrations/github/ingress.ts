@@ -1,4 +1,5 @@
 import { githubNativeId } from './feedback-envelope'
+import { nudgeGitHubChecks } from './checks-nudge'
 import { normalizeDependabot } from './dependabot-output'
 import { dependabotRepositoryInterest } from './dependabot-authority'
 import { listGitHubPrWorkStreamCandidates, listGitHubTriggerSquads } from './database-watch-source'
@@ -13,6 +14,7 @@ import type { VerifiedIngressEvent } from '../types'
 export async function publishGitHubWebhookOutputs(event: VerifiedIngressEvent): Promise<string[]> {
   const repository = (event.payload as { repository?: { full_name?: unknown } } | null)?.repository?.full_name
   if (typeof repository !== 'string' || !/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository)) return []
+  await nudgeGitHubChecks(event)
   const assignments = await db
     .select({ squadId: integrationConnectionAssignments.squadId, connectionId: integrationConnections.id })
     .from(integrationConnectionAssignments)

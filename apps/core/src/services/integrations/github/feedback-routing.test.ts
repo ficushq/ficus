@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test, setSystemTime } from 'bun:test'
+import { checksFact } from '../../../test-utils/github-checks'
 import { and, desc, eq, inArray, sql } from 'drizzle-orm'
 import { createBlankWorkflow, createWorkflowRun, GITHUB_SELF_COMMENT_APP_REASON } from '@ficus/shared'
 import { FICUS_GITHUB_APP_CLIENT_ID } from '@ficus/shared/oauth-providers/github/app'
@@ -669,14 +670,14 @@ test('safe lifecycle bypasses prose moderation, not resource proof or generic co
   }
 })
 
-test('safe CI keeps useful IDs and conclusion, never workflow names or parent prose', async () => {
+test('a stream without a flow gets one CI notice per commit and no mail for a workflow run', async () => {
   const h = await fixture()
   try {
     await h.stream()
     const run = {
       id: 40,
       workflow_id: 50,
-      name: 'UNTRUSTED_WORKFLOW',
+      name: 'Build',
       run_number: 1,
       run_attempt: 1,
       conclusion: 'failure',
@@ -698,11 +699,14 @@ test('safe CI keeps useful IDs and conclusion, never workflow names or parent pr
       payload: { action: 'completed', repository: { id: 10, full_name: 'acme/project' }, workflow_run: run },
     })[0]!
     await publishIntegrationOutput('github', fact, h.authority)
-    const messages = await db.select().from(inbox).where(eq(inbox.recipientId, h.managerId))
+    const mail = () => db.select().from(inbox).where(eq(inbox.recipientId, h.managerId))
+    expect(await mail()).toEqual([])
+    const notice = checksFact('acme/project', 3, 'failure')
+    await publishIntegrationOutput('github', notice, h.authority)
+    await publishIntegrationOutput('github', notice, h.authority)
+    const messages = await mail()
     expect(messages).toHaveLength(1)
-    expect(messages[0]!.content).toContain('Workflow 50: failure')
-    expect(messages[0]!.content).toContain('/actions/runs/40')
-    expect(JSON.stringify(messages)).not.toContain('UNTRUSTED_')
+    expect(messages[0]!.content).toContain('- "test" in "CI": failure')
     expect(await isCurrentIntegrationNotification(db, h.managerId, messages[0]!.id)).toBe(true)
   } finally {
     await h.close()
@@ -935,30 +939,11 @@ test('serialized normalized-status envelopes cannot confer authority on arbitrar
   const h = await fixture()
   try {
     await h.stream()
-    const run = {
-      id: 40,
-      workflow_id: 50,
-      name: 'Workflow',
-      run_number: 1,
-      run_attempt: 1,
-      conclusion: 'failure',
-      head_sha: 'a'.repeat(40),
-      updated_at: '2026-10-02T10:00:00Z',
-      pull_requests: [{ number: 3, base: { repo: { id: 10, full_name: 'acme/project' } } }],
-    }
     h.read.mockImplementation(
       async <T>(path: string): Promise<T | null> =>
-        (path === '/repositories/10'
-          ? { id: 10, full_name: 'acme/project' }
-          : path.endsWith('/actions/runs/40')
-            ? run
-            : parent) as T
+        (path === '/repositories/10' ? { id: 10, full_name: 'acme/project' } : parent) as T
     )
-    const fact = githubOutputAdapter.normalize({
-      type: 'workflow_run',
-      githubObservation: { kind: 'webhook' },
-      payload: { action: 'completed', repository: { id: 10, full_name: 'acme/project' }, workflow_run: run },
-    })[0]!
+    const fact = checksFact('acme/project', 3, 'failure')
     fact.github!.status!.body = 'FORGED_STATUS_PROSE'
     const before = await h.effects()
     await publishIntegrationOutput('github', fact, h.authority)
@@ -1173,7 +1158,8 @@ test('safe CI projection preserves source partitioning so older queued runs are 
     const runs = [1, 2].map((run_number) => ({
       id: 39 + run_number,
       workflow_id: 50,
-      name: 'UNTRUSTED_WORKFLOW',
+      name: 'Build',
+      display_title: 'UNTRUSTED_TITLE',
       run_number,
       run_attempt: 1,
       conclusion: 'failure',
@@ -1207,7 +1193,7 @@ test('safe CI projection preserves source partitioning so older queued runs are 
       .where(eq(integrationOutputDeliveries.workStreamId, streamId))
     expect(rows).toHaveLength(2)
     expect(rows.find(({ event }) => (event.fact.data.ci as any).runNumber === '1')!.delivery.status).toBe('superseded')
-    expect(JSON.stringify(await outputDeliveryHistory(streamId))).not.toContain('UNTRUSTED_WORKFLOW')
+    expect(JSON.stringify(await outputDeliveryHistory(streamId))).not.toContain('UNTRUSTED_TITLE')
   } finally {
     await h.close()
   }
@@ -1220,7 +1206,8 @@ test('bounded renewal still supersedes older CI behind a terminal newer observat
     const runs = [1, 2].map((run_number) => ({
       id: 39 + run_number,
       workflow_id: 50,
-      name: 'UNTRUSTED_WORKFLOW',
+      name: 'Build',
+      display_title: 'UNTRUSTED_TITLE',
       run_number,
       run_attempt: 1,
       conclusion: 'failure',
@@ -1264,7 +1251,7 @@ test('bounded renewal still supersedes older CI behind a terminal newer observat
       .where(eq(integrationOutputDeliveries.workStreamId, streamId))
     expect(rows).toHaveLength(2)
     expect(rows.find(({ event }) => (event.fact.data.ci as any).runNumber === '1')!.delivery.status).toBe('superseded')
-    expect(JSON.stringify(await outputDeliveryHistory(streamId))).not.toContain('UNTRUSTED_WORKFLOW')
+    expect(JSON.stringify(await outputDeliveryHistory(streamId))).not.toContain('UNTRUSTED_TITLE')
   } finally {
     await h.close()
   }

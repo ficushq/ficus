@@ -51,7 +51,8 @@ const outputs = {
   'pull_request.reviewed': 'Review submitted',
   'pull_request.comment': 'Pull request comment',
   'pull_request.review_comment': 'Review line comment',
-  'pull_request.ci_completed': 'CI completed',
+  'pull_request.ci_completed': 'Workflow run completed',
+  'pull_request.checks_reported': 'CI result for a commit',
   'dependabot_alert.updated': 'Dependabot alert',
 }
 
@@ -70,10 +71,11 @@ function githubPredicateFields(output: string): Record<string, EventPredicateFie
   const paths = ['repository', 'action', 'actor', 'actorType']
   if (output.startsWith('issue.')) paths.push('issue.number', 'issue.title')
   else paths.push('pullRequest.number', 'pullRequest.headSha', 'pullRequest.author', 'pullRequest.authorType')
-  if (output !== 'pull_request.ci_completed') paths.push('labels', 'assignees')
+  const ci = ['pull_request.ci_completed', 'pull_request.checks_reported'].includes(output)
+  if (!ci) paths.push('labels', 'assignees')
   if (['issue.assigned', 'issue.unassigned'].includes(output)) paths.push('assignee')
   if (output === 'pull_request.review_requested') paths.push('requestedReviewer', 'requestedTeam')
-  if (output === 'pull_request.reviewed' || output === 'pull_request.ci_completed') paths.push('state')
+  if (output === 'pull_request.reviewed' || ci) paths.push('state')
   if (output === 'pull_request.ci_completed') paths.push('workflow')
   if (output === 'pull_request.updated') paths.push('mergeConflict')
   if (output === 'pull_request.review_comment') paths.push('path', 'line')

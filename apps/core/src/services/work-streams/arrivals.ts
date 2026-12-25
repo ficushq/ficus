@@ -119,11 +119,15 @@ export function classifyInboxArrival(
 }
 
 /**
- * A code-host event wants capacity unless it is a successful CI run: the delivery instructions
- * already say that needs no action, so it travels with the next batch instead.
+ * A code-host event wants capacity unless it is CI that passed (one workflow run, or every check on a
+ * commit): that asks nobody for a change, so it travels with the next batch instead. Passing CI on a
+ * draft does ask: the delivery participant can mark the pull request ready, and nothing else says so.
  */
 export function codeHostEventWantsCapacity(fact: Pick<IntegrationOutputFact, 'output' | 'data'>): boolean {
-  return !(fact.output === 'pull_request.ci_completed' && String(fact.data?.state ?? '') === 'success')
+  const state = String(fact.data?.state ?? '')
+  if (fact.output === 'pull_request.checks_reported')
+    return !['success', 'skipped'].includes(state) || fact.data?.draft === true
+  return !(fact.output === 'pull_request.ci_completed' && state === 'success')
 }
 
 /**
@@ -613,14 +617,13 @@ async function routedArrivalSubscription(
   run: RunRow,
   subscription: IntegrationSubscription
 ): Promise<IntegrationSubscription> {
-  if (run.state.status !== 'completion-ready' || subscription.source.output !== 'pull_request.reviewed')
-    return subscription
+  const { routeRecordedDeliveryApproval, routesByEvent } = await import('../integrations/outputs/approval-routing')
+  if (!routesByEvent(run, subscription)) return subscription
   const [row] = await store
     .select({ eventId: integrationOutputDeliveries.eventId })
     .from(integrationOutputDeliveries)
     .where(eq(integrationOutputDeliveries.id, deliveryId))
   if (!row) return subscription
-  const { routeRecordedDeliveryApproval } = await import('../integrations/outputs/approval-routing')
   return routeRecordedDeliveryApproval(store, run, stream, subscription, row.eventId)
 }
 

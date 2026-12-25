@@ -38,7 +38,7 @@ export const COMPLETION_READY_REWORK_GUIDANCE =
 
 /** How to read CI notifications for a delivery pull request. */
 export const CI_NOTIFICATION_GUIDANCE =
-  'Each CI notification reports one workflow run, not the overall check result of the pull request: check the current head and every remaining required check before concluding CI is green. Successful individual runs need no acknowledgment or rework; investigate failures promptly. Waiting for CI and PR events needs no extra manual wait, which would only block event-driven feedback.'
+  'Ficus sends one CI notice per commit on the pull request when every check on it has finished, naming each failed or cancelled check; a commit with no checks gets none. A failure is reported as soon as it is seen, while other checks may still be running, so investigate it promptly. A notice covers only the commit it names, says so when Ficus cannot confirm that CI is complete, and is not an approval; one that reports no failure needs no acknowledgment. Waiting for CI and PR events needs no extra manual wait, which would only block event-driven feedback.'
 
 /**
  * How the delivery participant merges a stream locally. Ficus merges nothing itself; a reviewed-merge

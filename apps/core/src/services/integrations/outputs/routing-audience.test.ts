@@ -51,7 +51,9 @@ function approved(definition: WorkflowDefinition) {
   }
 }
 
+const CI_EVENTS = ['pull_request.ci_completed', 'pull_request.checks_reported']
 const CHANGE_EVENTS = [
+  'pull_request.checks_reported',
   'pull_request.ci_completed',
   'pull_request.updated',
   'pull_request.review_requested',
@@ -106,7 +108,7 @@ test('inferred CI informs running review after the configured implementation com
 test('explicit subscriptions and non-CI change events retain their configured inactive target', async () => {
   const { subscription, recipients } = await reviewing()
   expect(recipients({ ...subscription, id: 'custom-ci' })).toEqual([])
-  for (const output of CHANGE_EVENTS.filter((output) => output !== 'pull_request.ci_completed'))
+  for (const output of CHANGE_EVENTS.filter((output) => !CI_EVENTS.includes(output)))
     expect(recipients({ ...subscription, source: { ...subscription.source, output } })).toEqual([])
 })
 

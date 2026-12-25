@@ -102,6 +102,19 @@ test('only positive current-head provider facts identify a human gate', () => {
     explanation: { pullRequests: [{ number: 42, state: 'open' }] },
   })
 })
+test('a CI notice about a commit neither names the current head nor reads as merge readiness', () => {
+  const passed = event(
+    'pull_request.checks_reported',
+    { state: 'success', draft: true },
+    'b'.repeat(40),
+    '2026-09-21T12:00:00Z'
+  )
+  const clean = event('pull_request.updated', { mergeState: 'clean' }, 'a'.repeat(40), '2026-09-21T11:00:00Z')
+  expect(classifyDeliveryPresentation(run(), metadata, [passed, clean])).toEqual(
+    classifyDeliveryPresentation(run(), metadata, [clean])
+  )
+  expect(classifyDeliveryPresentation(run(), metadata, [passed])?.kind).toBe('external')
+})
 test('negative current-head facts never look ready for review or merge', () => {
   for (const [fact, codeHostReason] of [
     [event('pull_request.ci_completed', { state: 'failure' }), undefined],

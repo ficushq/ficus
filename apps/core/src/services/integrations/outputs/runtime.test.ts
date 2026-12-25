@@ -39,9 +39,15 @@ import {
 } from '../../workflows/execution'
 import * as githubApi from '../../github/api-client'
 import { listTrackedResources } from '../../work-streams/tracked-resources'
-import { outputDeliveryHistory, publishIntegrationOutput, reconcileOutputDeliveries } from './runtime'
+import {
+  outputDeliveryHistory,
+  publishIntegrationOutput,
+  reconcileOutputDeliveries,
+  WORKFLOW_RUN_REASON,
+} from './runtime'
 import { lockFlowInboxDelivery } from '../../work-streams/wait-scope'
-import { githubOutputAdapter } from './github'
+import { CI_DRAFT_NOTICE, githubOutputAdapter } from './github'
+import { checksFact } from '../../../test-utils/github-checks'
 
 const prefix = `outputs-${randomUUID()}`
 const eventIds: string[] = []
@@ -153,6 +159,8 @@ const fact = (number: number, changes: Partial<IntegrationOutputFact> = {}): Int
   result.github = normalized?.github
   return result
 }
+const checks = (number: number, state: 'success' | 'failure', options: Parameters<typeof checksFact>[3] = {}) =>
+  checksFact(`${prefix}/repo`, number, state, options)
 let fixtureConnectionId: string
 const fixtureAuthority = () => ({ kind: 'connection' as const, connectionId: fixtureConnectionId, squadId })
 async function publish(event: IntegrationOutputFact) {
@@ -342,9 +350,15 @@ test('webhook/polling retries and concurrent duplicates create one notification 
   expect((await getFlow(id))!.state.status).toBe('running')
 })
 
-test('distinct CI workflows on one PR each deliver immediately with identifiable, compact results', async () => {
+test('workflow runs on one PR are kept as evidence; its agent gets one notice for the commit', async () => {
   const number = 903
   const id = await create(number, { codeHost: true })
+  const workerId = (await getFlow(id))!.attemptAgents['1']!
+  const mail = () =>
+    db
+      .select()
+      .from(inbox)
+      .where(sql`${inbox.metadata}->>'source' = 'integration-output' AND ${inbox.recipientId} = ${workerId}`)
   for (const [workflowId, name, conclusion] of [
     [1, 'Build', 'success'],
     [2, 'Lint', 'failure'],
@@ -368,23 +382,71 @@ test('distinct CI workflows on one PR each deliver immediately with identifiable
       },
     })
     await publish(event!)
-    const rows = await deliveries(id)
-    expect(rows).toHaveLength(workflowId)
-    expect(rows.every((row) => row.targets.length === 1)).toBe(true)
-    const messages = await db
-      .select()
-      .from(inbox)
-      .where(
-        inArray(
-          inbox.id,
-          rows.map((row) => row.targets[0]!.inboxId)
-        )
-      )
-    const message = messages.find((entry) => entry.subject === event!.subject)!
-    expect(message.content).toContain(`${name}: ${conclusion}\nHead: ${'a'.repeat(40)} · Run 1 · Attempt 1`)
-    expect(message.content).not.toContain('deliveryInstructions')
-    expect(message.content).not.toContain('rework')
   }
+  const recorded = await deliveries(id)
+  expect(recorded).toHaveLength(2)
+  for (const row of recorded) {
+    expect(row).toMatchObject({ status: 'superseded', reason: WORKFLOW_RUN_REASON, targets: [] })
+    expect(await arrivalFor(row.id)).toBeUndefined()
+  }
+  expect(await mail()).toEqual([])
+
+  // The same observation published again (a crash before the cursor was saved) sends nothing more.
+  const notice = checks(number, 'failure')
+  await publish(notice)
+  await publish(notice)
+  const [message, ...others] = await mail()
+  expect(others).toEqual([])
+  expect(message!.subject).toBe(notice.subject)
+  expect(message!.content).toContain('- "test" in "CI": failure https://github.com/acme/widgets/runs/1')
+  expect((await getFlow(id))!.state.status).toBe('running')
+})
+
+test('a passing notice reaches the next actor and a failing one the configured step', async () => {
+  const number = 905
+  const { id, run } = await beginCIReview(number)
+  await advanceFlow(
+    id,
+    { action: 'complete', expectedVersion: run.version, attemptId: 2, outcome: 'approved', evidence: 'Reviewed' },
+    randomUUID(),
+    { type: 'legacy' }
+  )
+  const ready = (await getFlow(id))!
+  expect(ready.state.status).toBe('completion-ready')
+  const target = async (eventId: string) => (await deliveries(id)).find((row) => row.eventId === eventId)!.targets[0]!
+  const failed = await target(await publish(checks(number, 'failure')))
+  expect(failed.agentId).toBe(ready.attemptAgents['1'])
+  // The delivery participant learns that its draft can be marked ready.
+  const passed = await target(await publish(checks(number, 'success', { draft: true })))
+  expect(passed.agentId).toBe(ready.attemptAgents['2'])
+  const [message] = await db.select().from(inbox).where(eq(inbox.id, passed.inboxId))
+  expect(message!.content).toContain(CI_DRAFT_NOTICE)
+  expect(await isCurrentFlowMessage(message!)).toBe(true)
+  // Neither approves, advances or finishes anything.
+  expect((await getFlow(id))!.state).toEqual(ready.state)
+  expect((await WorkStream.mustFind(id)).status).toBe('active')
+})
+
+test('an undelivered notice is dropped once a newer commit is pushed', async () => {
+  const { openWait, closeOpenWaits, listOpenWaits } = await import('../../work-streams/waits')
+  const number = 906
+  const id = await create(number, { codeHost: true })
+  const { wait } = await openWait(db, { workStreamId: id, type: 'manual', scope: 'stream', message: 'Hold' })
+  const eventId = await publish(checks(number, 'failure'))
+  expect((await deliveries(id))[0]).toMatchObject({ status: 'pending', targets: [] })
+  expect((await listOpenWaits(db, id)).map((row) => row.id)).toEqual([wait.id])
+  await publish(
+    fact(number, {
+      output: 'pull_request.updated',
+      data: { repository: `${prefix}/repo`, pullRequest: { number, headSha: 'b'.repeat(40) } },
+    })
+  )
+  await closeOpenWaits(db, { waitId: wait.id }, 'cleared')
+  await reconcileOutputDeliveries(id)
+  expect((await deliveries(id)).find((row) => row.eventId === eventId)).toMatchObject({
+    status: 'superseded',
+    reason: 'Pull request has a newer commit',
+  })
 })
 
 test('an event does not create an inactive consumer; activation delivers to the new attempt', async () => {
@@ -1620,33 +1682,14 @@ test('review feedback on a stream parked on its merge review asks for capacity a
   }
 })
 
-test('a failed CI run admits a stream parked on its merge review; a successful one waits for the next batch', async () => {
-  const ciRun = (number: number, workflowId: number, conclusion: 'success' | 'failure') =>
-    githubOutputAdapter.normalize({
-      type: 'workflow_run',
-      payload: {
-        action: 'completed',
-        repository: { id: 10, full_name: `${prefix}/repo` },
-        workflow_run: {
-          id: workflowId,
-          workflow_id: workflowId,
-          name: conclusion === 'success' ? 'Lint' : 'Tests',
-          conclusion,
-          run_number: 1,
-          run_attempt: 1,
-          head_sha: 'b'.repeat(40),
-          updated_at: new Date().toISOString(),
-          pull_requests: [{ number }],
-        },
-      },
-    })[0]!
+test('a failed CI notice admits a stream parked on its merge review; a passing one waits for the next batch', async () => {
   const id = await parkedCodeWork(1304, null, 'review')
   const workerId = (await getFlow(id))!.attemptAgents['1']!
   await db.update(inbox).set({ deliveredAt: new Date() }).where(eq(inbox.recipientId, workerId))
   // With the squad full the admission pass runs but cannot admit, so the outcome is the arrival alone.
   await db.update(squads).set({ maxConcurrentWorkStreams: 0 }).where(eq(squads.id, squadId))
   try {
-    await publish(ciRun(1304, 41, 'success'))
+    await publish(checks(1304, 'success'))
     await reconcileOutputDeliveries(id)
     const [green] = await deliveries(id)
     expect(await arrivalFor(green!.id)).toMatchObject({ state: 'pending', wantsCapacity: false })
@@ -1655,7 +1698,7 @@ test('a failed CI run admits a stream parked on its merge review; a successful o
     await promoteEligibleQueuedStreams(squadId)
     expect((await WorkStream.mustFind(id)).status).toBe('queued')
 
-    await publish(ciRun(1304, 42, 'failure'))
+    await publish(checks(1304, 'failure', { headSha: 'b'.repeat(40) }))
     await reconcileOutputDeliveries(id)
     const red = (await deliveries(id)).find((row) => row.id !== green!.id)!
     expect(await arrivalFor(red.id)).toMatchObject({ state: 'pending', wantsCapacity: true })
@@ -1712,25 +1755,8 @@ test.each(['manual', 'review'] as const)(
 
 test('the same failed CI run behind an unrelated manual wait does not admit the stream', async () => {
   const id = await parkedCodeWork(1305, null, 'manual')
-  const [failed] = githubOutputAdapter.normalize({
-    type: 'workflow_run',
-    payload: {
-      action: 'completed',
-      repository: { id: 10, full_name: `${prefix}/repo` },
-      workflow_run: {
-        id: 43,
-        workflow_id: 43,
-        name: 'Tests',
-        conclusion: 'failure',
-        run_number: 1,
-        run_attempt: 1,
-        head_sha: 'c'.repeat(40),
-        updated_at: new Date().toISOString(),
-        pull_requests: [{ number: 1305 }],
-      },
-    },
-  })
-  await publish(failed!)
+  const failed = checks(1305, 'failure')
+  await publish(failed)
   await reconcileOutputDeliveries(id)
   const { promoteEligibleQueuedStreams } = await import('../../work-streams/admission')
   await promoteEligibleQueuedStreams(squadId)
@@ -1742,27 +1768,10 @@ test('the same failed CI run behind an unrelated manual wait does not admit the 
 test('a failed CI run whose only audience agent is terminated does not admit the parked stream', async () => {
   const id = await parkedCodeWork(1308, null, 'review')
   const workerId = (await getFlow(id))!.attemptAgents['1']!
-  const [failed] = githubOutputAdapter.normalize({
-    type: 'workflow_run',
-    payload: {
-      action: 'completed',
-      repository: { id: 10, full_name: `${prefix}/repo` },
-      workflow_run: {
-        id: 44,
-        workflow_id: 44,
-        name: 'Tests',
-        conclusion: 'failure',
-        run_number: 1,
-        run_attempt: 1,
-        head_sha: 'd'.repeat(40),
-        updated_at: new Date().toISOString(),
-        pull_requests: [{ number: 1308 }],
-      },
-    },
-  })
+  const failed = checks(1308, 'failure')
   await db.update(squads).set({ maxConcurrentWorkStreams: 0 }).where(eq(squads.id, squadId))
   try {
-    await publish(failed!)
+    await publish(failed)
     await reconcileOutputDeliveries(id)
     const [delivery] = await deliveries(id)
     expect(await arrivalFor(delivery!.id)).toMatchObject({ state: 'pending', wantsCapacity: true })
@@ -2717,7 +2726,7 @@ test('code-host CI reaches completion-ready delivery review but is retained behi
     scope: 'stream',
     message: 'Unrelated maintenance',
   })
-  const event = fact(901, { output: 'pull_request.ci_completed' })
+  const event = checks(901, 'failure')
   await publish(event)
   expect((await deliveries(id))[0]!.targets).toHaveLength(0)
   await closeOpenWaits(db, { waitId: wait.id }, 'cleared')
@@ -2770,7 +2779,7 @@ test('code-host delivery returns to the active engineer after its question clear
     flowAttemptId: 1,
     message: 'Which target?',
   })
-  await publish(fact(902, { output: 'pull_request.ci_completed' }))
+  await publish(checks(902, 'success'))
   expect((await deliveries(id))[0]!.targets).toHaveLength(0)
   await closeOpenWaits(db, { waitId: wait.id }, 'answered')
   await ensureFlowDispatch(id)
@@ -3880,10 +3889,7 @@ for (const conclusion of ['success', 'failure']) {
       { type: 'legacy' }
     )
     const review = (await getFlow(id))!
-    const event = fact(number, {
-      output: 'pull_request.ci_completed',
-      data: { repository: `${prefix}/repo`, pullRequest: { number, headSha: 'a'.repeat(40) }, conclusion },
-    })
+    const event = checks(number, conclusion as 'success' | 'failure')
     await publish(event)
     const [delivery] = await deliveries(id)
     expect(delivery!.targets).toMatchObject([{ agentId: review.attemptAgents['2'], attemptId: 2 }])
@@ -3898,7 +3904,7 @@ for (const conclusion of ['success', 'failure']) {
 
 test('unaccepted CI follows a transition to review, fences stale inbox, and retries without duplicate mail', async () => {
   const id = await create(3203, { reviewed: true, codeHost: true, codeHostTarget: 'implement' })
-  const event = fact(3203, { output: 'pull_request.ci_completed' })
+  const event = checks(3203, 'failure')
   await publish(event)
   const before = (await deliveries(id))[0]!
   const [stale] = await db.select().from(inbox).where(eq(inbox.id, before.targets[0]!.inboxId))
@@ -3982,7 +3988,7 @@ for (const [index, type] of ['manual', 'question', 'dependency', 'review'].entri
         : { scope: 'stream' as const }),
       message: 'Do not wake the reviewer yet',
     })
-    await publish(fact(number, { output: 'pull_request.ci_completed' }))
+    await publish(checks(number, 'failure'))
     expect((await deliveries(id))[0]!.targets).toEqual([])
     expect((await listOpenWaits(db, id)).map((row) => row.id)).toContain(wait.id)
     expect((await getFlow(id))!.state).toEqual(run.state)
@@ -4000,7 +4006,7 @@ for (const parked of [false, true]) {
     const { id, run } = await beginCIReview(number)
     if (parked) await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, id))
     else await pauseWorkStream(id, { reason: 'Explicit pause' })
-    await publish(fact(number, { output: 'pull_request.ci_completed' }))
+    await publish(checks(number, 'failure'))
     expect((await deliveries(id))[0]!.targets).toEqual([])
     expect((await getFlow(id))!.state.attempts).toEqual(run.state.attempts)
     if (parked) await db.update(workStreams).set({ status: 'active' }).where(eq(workStreams.id, id))
@@ -4013,7 +4019,7 @@ for (const parked of [false, true]) {
 for (const status of ['done', 'canceled'] as const) {
   test(`CI observations cannot wake ${status} review consumers`, async () => {
     const { id } = await beginCIReview(status === 'done' ? 3222 : 3223)
-    await publish(fact(status === 'done' ? 3222 : 3223, { output: 'pull_request.ci_completed' }))
+    await publish(checks(status === 'done' ? 3222 : 3223, 'failure'))
     const [before] = await deliveries(id)
     const target = before!.targets[0]!
     const [message] = await db.select().from(inbox).where(eq(inbox.id, target.inboxId))
@@ -4026,7 +4032,7 @@ for (const status of ['done', 'canceled'] as const) {
 
 test('CI observation authorizes only the current reviewer; fixes still use the declared return to implementation', async () => {
   const { id, run } = await beginCIReview(3224)
-  await publish(fact(3224, { output: 'pull_request.ci_completed' }))
+  await publish(checks(3224, 'failure'))
   const target = (await deliveries(id))[0]!.targets[0]!
   const [message] = await db.select().from(inbox).where(eq(inbox.id, target.inboxId))
   await expect(
@@ -4067,7 +4073,7 @@ test('CI observation authorizes only the current reviewer; fixes still use the d
 test('accepted CI survives a review transition and crash recovery without replaying the observation', async () => {
   const { chatSendReceipts } = await import('../../../db')
   const id = await create(3225, { reviewed: true, codeHost: true, codeHostTarget: 'implement' })
-  const event = fact(3225, { output: 'pull_request.ci_completed' })
+  const event = checks(3225, 'failure')
   const implementation = (await getFlow(id))!
   const agent = await Agent.mustFind(implementation.attemptAgents['1']!)
   send.mockImplementation(function (this: Agent, ...args: Parameters<Agent['sendMessage']>) {
@@ -4107,12 +4113,7 @@ for (const conclusion of ['success', 'failure']) {
     const number = conclusion === 'success' ? 3230 : 3231
     const id = await create(number, { reviewed: true, codeHost: true, codeHostTarget: 'review' })
     const run = (await getFlow(id))!
-    await publish(
-      fact(number, {
-        output: 'pull_request.ci_completed',
-        data: { repository: `${prefix}/repo`, pullRequest: { number }, conclusion },
-      })
-    )
+    await publish(checks(number, conclusion as 'success' | 'failure'))
     expect((await deliveries(id))[0]!.targets).toMatchObject([{ agentId: run.attemptAgents['1'], attemptId: 1 }])
     expect((await getFlow(id))!.state).toEqual(run.state)
     expect(Object.keys((await getFlow(id))!.attemptAgents)).toHaveLength(1)
@@ -4140,23 +4141,22 @@ function workflowCI(number: number, workflowId: number, runNumber: number, concl
   })[0]!
 }
 
-test('review CI preserves exact workflow/head evidence without inferring all checks passed', async () => {
+test('workflow runs during review stay evidence and never read as all checks passed', async () => {
   const { id, run } = await beginCIReview(3232)
   const head = 'b'.repeat(40)
   const success = await publish(workflowCI(3232, 1, 11, 'success', head))
   const failure = await publish(workflowCI(3232, 2, 1, 'failure', head))
   const rows = await deliveries(id)
-  for (const eventId of [success, failure]) {
-    const row = rows.find((row) => row.eventId === eventId)!
-    expect(row.targets).toMatchObject([{ agentId: run.attemptAgents['2'], attemptId: 2 }])
-    const [message] = await db.select().from(inbox).where(eq(inbox.id, row.targets[0]!.inboxId))
-    expect(message!.content).toContain(`Head: ${head}`)
-    expect(message!.content).toContain(eventId === success ? 'Workflow 1: success' : 'Workflow 2: failure')
-  }
+  for (const eventId of [success, failure])
+    expect(rows.find((row) => row.eventId === eventId)).toMatchObject({
+      status: 'superseded',
+      reason: WORKFLOW_RUN_REASON,
+      targets: [],
+    })
   expect((await getFlow(id))!.state).toEqual(run.state)
 })
 
-test('review CI suppresses an out-of-order older head while a question blocks the observer', async () => {
+test('a newer observation of the checks replaces an undelivered older one, whatever order they arrive in', async () => {
   const { openWait, listOpenWaits } = await import('../../work-streams/waits')
   const { id, run } = await beginCIReview(3233)
   const { wait } = await openWait(db, {
@@ -4165,8 +4165,10 @@ test('review CI suppresses an out-of-order older head while a question blocks th
     flowAttemptId: 2,
     message: 'Wait for context',
   })
-  const current = await publish(workflowCI(3233, 1, 11, 'success', 'b'.repeat(40)))
-  const old = await publish(workflowCI(3233, 1, 10, 'failure', 'a'.repeat(40)))
+  const now = Date.now()
+  const at = (seconds: number) => new Date(now - seconds * 1000).toISOString()
+  const current = await publish(checks(3233, 'failure', { observedAt: at(10) }))
+  const old = await publish(checks(3233, 'failure', { observedAt: at(90), action: 'failing', notice: { running: 4 } }))
   const rows = await deliveries(id)
   expect(rows.find((row) => row.eventId === old)!.status).toBe('superseded')
   expect(rows.find((row) => row.eventId === current)).toMatchObject({ status: 'pending', targets: [] })
@@ -4177,7 +4179,7 @@ test('review CI suppresses an out-of-order older head while a question blocks th
 test('a new reviewer wait fences already queued observational CI before acceptance', async () => {
   const { openWait, closeOpenWaits } = await import('../../work-streams/waits')
   const { id } = await beginCIReview(3234)
-  await publish(fact(3234, { output: 'pull_request.ci_completed' }))
+  await publish(checks(3234, 'failure'))
   const target = (await deliveries(id))[0]!.targets[0]!
   const [message] = await db.select().from(inbox).where(eq(inbox.id, target.inboxId))
   expect(await isCurrentFlowMessage(message!)).toBe(true)

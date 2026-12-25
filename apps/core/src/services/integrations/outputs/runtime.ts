@@ -74,6 +74,7 @@ import {
   GITHUB_PASS_READ_LIMIT,
   reserveGitHubLookahead,
 } from '../github/feedback-pass'
+import { CHECKS_OUTPUT } from '../github/feedback-status'
 import { reconcileGitHubFeedbackRelease } from '../github/feedback-release-runtime'
 import { readOutputEvent, readOutputCandidate, readOutputInbox } from '../github/feedback-pass-read'
 import { isGitHubOutputRevoked, renewKnownGitHubOutputs } from '../github/feedback-renewal'
@@ -81,7 +82,7 @@ import { setConfiguredGitHubAppClientId } from '../github/ficus-app'
 import { resolveGitHubAppCredentials } from '../authorization/github-app'
 import { getSecretStore } from '../../secrets/store'
 
-import { isInferredCIObservation, currentOutputRecipients } from './routing-audience'
+import { isInferredCIObservation, isWorkflowRunEvidence, currentOutputRecipients } from './routing-audience'
 import { routeDeliveryApproval } from './approval-routing'
 export { outputRecipients } from './routing-audience'
 
@@ -106,8 +107,11 @@ export async function isOutputEventAuthorizedForSquad(event: Event, squadId: str
 }
 /** Delivery reason when an integration's notification policy suppresses an event for another reason. */
 const SUPPRESSED_DELIVERY_REASON = 'Event suppressed by integration notification policy'
+/** Delivery reason of a workflow run kept as delivery evidence; see {@link isWorkflowRunEvidence}. */
+export const WORKFLOW_RUN_REASON = 'Reported in the CI notice for the commit'
 /** Reasons of deliveries recorded only to show that a tracked event was received and skipped. */
 const SKIPPED_DELIVERY_REASONS = [
+  WORKFLOW_RUN_REASON,
   GITHUB_SELF_COMMENT_APP_REASON,
   GITHUB_SELF_COMMENT_OTHER_APP_REASON,
   GITHUB_SELF_COMMENT_ACCOUNT_REASON,
@@ -466,15 +470,22 @@ async function routeOutputEvent(event: Event, only?: string[]) {
           !integrationSubscriptionMatches(subscription, matching.fact, stream.metadata, descriptor)
         )
           continue
+        const evidence = isWorkflowRunEvidence(subscription)
         const inserted = await tx
           .insert(integrationOutputDeliveries)
-          .values({ eventId: event.id, workStreamId: id, subscriptionId: subscription.id, subscription })
+          .values({
+            eventId: event.id,
+            workStreamId: id,
+            subscriptionId: subscription.id,
+            subscription,
+            ...(evidence ? { status: 'superseded' as const, reason: WORKFLOW_RUN_REASON } : {}),
+          })
           .onConflictDoNothing()
           .returning({ id: integrationOutputDeliveries.id })
-        committedIntents.push(...inserted.map((row) => row.id))
+        if (!evidence) committedIntents.push(...inserted.map((row) => row.id))
         // The arrivals ledger records the event for the stream in this same transaction, whether
         // the stream is active or parked; its audience is resolved again at delivery.
-        for (const row of inserted) {
+        for (const row of evidence ? [] : inserted) {
           const { recordDeliveryArrival } = await import('../../work-streams/arrivals')
           const routed = run ? await routeDeliveryApproval(tx, run, stream, subscription, matching.fact) : subscription
           arrivals.push(
@@ -652,6 +663,29 @@ async function hasLaterOutputObservation(store: Store, delivery: Delivery, event
   return !!newer
 }
 
+/** Whether a push was recorded after the commit a CI notice describes, so the notice is out of date. */
+async function hasLaterChecksHead(store: Store, event: Event) {
+  if (event.fact.output !== CHECKS_OUTPUT) return false
+  const headSha = sql`${integrationOutputEvents.fact}->'data'->'pullRequest'->>'headSha'`
+  // The newest lifecycle event decides: a branch can be reset to the commit the notice is about.
+  const [latest] = await store
+    .select({ headSha: sql<string>`${headSha}` })
+    .from(integrationOutputEvents)
+    .where(
+      and(
+        eq(integrationOutputEvents.integration, event.integration),
+        sql`${integrationOutputEvents.fact}->>'resourceKey' = ${event.fact.resourceKey}`,
+        sql`${integrationOutputEvents.fact}->>'output' = 'pull_request.updated'`,
+        sql`${integrationOutputEvents.authority}->>'squadId' = ${event.authority.kind === 'connection' ? event.authority.squadId : ''}`,
+        sql`${headSha} IS NOT NULL`,
+        gt(integrationOutputEvents.createdAt, event.createdAt)
+      )
+    )
+    .orderBy(desc(integrationOutputEvents.createdAt))
+    .limit(1)
+  return !!latest && latest.headSha !== (event.fact.data.pullRequest as { headSha?: string }).headSha
+}
+
 export async function reconcileOutputDeliveries(workStreamId: string) {
   return withGitHubOutputPass(() => reconcileOutputDeliveriesInPass(workStreamId))
 }
@@ -799,7 +833,10 @@ async function reconcileOutputDeliveryCandidates(
               : !(await shouldNotifyEvent(tx, event))
                 ? SUPPRESSED_DELIVERY_REASON
                 : undefined
+      // Deliveries recorded before CI was reported once per commit are settled here.
+      if (!reason && isWorkflowRunEvidence(delivery.subscription)) reason = WORKFLOW_RUN_REASON
       if (!reason && (await hasLaterOutputObservation(tx, delivery, event))) reason = 'Newer event already received'
+      if (!reason && (await hasLaterChecksHead(tx, event))) reason = 'Pull request has a newer commit'
       if (reason) {
         await tx
           .update(integrationOutputDeliveries)
@@ -1083,6 +1120,7 @@ export async function isCurrentIntegrationDelivery(store: Store, deliveryId: str
     !integrationSubscriptionMatches(delivery.subscription, matching.fact, stream.metadata, descriptor)
   )
     return false
+  if (await hasLaterChecksHead(store, event)) return false
   const message = await readOutputInbox(store, inboxId)
   if (event.integration === 'github') {
     if (

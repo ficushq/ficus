@@ -10,6 +10,7 @@ import type {
 } from '@ficus/shared'
 import { githubPullRequestAuthor, githubWorkflowPullRequestAuthor } from './pull-request-author'
 import { buildGitHubStatus } from './feedback-status'
+import { safeCheckText } from './checks-report'
 import type { VerifiedIngressEvent } from '../types'
 
 const record = (value: unknown): Record<string, any> =>
@@ -456,6 +457,7 @@ export function normalizeGitHubFeedback(
         },
         ...(isCI
           ? {
+              workflow: safeCheckText(run.name) || 'Unnamed workflow',
               ci: {
                 workflowId: workflowId!,
                 runId: runId!,

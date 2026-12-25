@@ -19,7 +19,7 @@ import { planOutputRouting } from '../outputs/routing-plan'
 import { captureRelevantGitHubFeedback, isGitHubFeedbackAdmitted } from './feedback-admission'
 import { captureGitHubFeedback, recordCanonicalGitHubFeedback } from './feedback-store'
 import { githubContentHash } from './feedback-envelope'
-import { buildGitHubStatus } from './feedback-status'
+import { buildGitHubStatus, CHECKS_OUTPUT } from './feedback-status'
 import {
   readGitHubResource,
   readGitHubCurrent,
@@ -59,12 +59,13 @@ const statusFact = (source: Event) => {
   if (
     safe.data.action !== raw.action ||
     safe.data.state !==
-      (safe.output === 'pull_request.ci_completed' || safe.output === 'dependabot_alert.updated'
+      (['pull_request.ci_completed', CHECKS_OUTPUT, 'dependabot_alert.updated'].includes(safe.output)
         ? raw.state
         : raw.pullRequestState)
   )
     return null
   if (safe.output === 'pull_request.ci_completed' && hash(safe.data.ci) !== hash(raw.ci)) return null
+  if (safe.output === CHECKS_OUTPUT && hash(safe.data) !== hash(raw)) return null
   if (safe.output === 'dependabot_alert.updated' && safe.data.severity !== raw.severity) return null
   return { ...safe, eventKey: source.id, github: { content: null, status: null } }
 }

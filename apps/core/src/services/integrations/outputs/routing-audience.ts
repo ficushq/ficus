@@ -2,8 +2,11 @@ import type { DbHandle } from '../../work-streams/waits'
 import { activeWorkflowAttempts, type IntegrationSubscription } from '@ficus/shared'
 import type { integrationOutputDeliveries, workStreamFlowRuns, workStreams } from '../../../db'
 import { completionDeliveryOwner } from '../../workflows/delivery-owner'
+import { CHECKS_OUTPUT } from '../github/feedback-status'
 
 export { completionDeliveryOwner, type DeliveryOwner } from '../../workflows/delivery-owner'
+
+const WORKFLOW_RUN_OUTPUT = 'pull_request.ci_completed'
 
 type Run = typeof workStreamFlowRuns.$inferSelect
 type Stream = typeof workStreams.$inferSelect
@@ -15,8 +18,17 @@ type Target = Omit<(typeof integrationOutputDeliveries.$inferSelect)['targets'][
 export function isInferredCIObservation(subscription: IntegrationSubscription): boolean {
   return (
     (subscription.id.startsWith('code-host-') || subscription.id.startsWith('tracked-')) &&
-    subscription.source.output === 'pull_request.ci_completed'
+    [WORKFLOW_RUN_OUTPUT, CHECKS_OUTPUT].includes(subscription.source.output)
   )
+}
+
+/**
+ * A single workflow run on a pull request the flow follows. It is recorded for the stream as delivery
+ * evidence and never sent: its agents get one notice per commit instead. A flow that explicitly
+ * subscribes to workflow runs still receives each one.
+ */
+export function isWorkflowRunEvidence(subscription: IntegrationSubscription): boolean {
+  return isInferredCIObservation(subscription) && subscription.source.output === WORKFLOW_RUN_OUTPUT
 }
 
 export function outputRecipients(
