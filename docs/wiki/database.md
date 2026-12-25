@@ -75,7 +75,8 @@ opens a transaction, and as a query on a connection otherwise.
 Closing a connection does not end a statement that Postgres is still waiting on: the session keeps its
 locks until the row it waits for is free. So whoever takes the authority lock also gets a `lock_timeout`
 of 20 s (`AUTHORITY_ROW_LOCK_TIMEOUT_MS`), shorter than the watchdog's 25 s. A holder stuck behind a
-busy row fails by itself, rolls back and frees the lock at once.
+busy row fails by itself, rolls back and frees the lock at once. The limit holds for each later lock wait
+of that transaction, on a row or on another advisory lock.
 
 Any of these transactions can therefore be ended, and nothing may be lost when it is:
 
@@ -92,8 +93,14 @@ Repeating is safe because every effect has its own key: one delivery per event, 
 one trigger run per rule and resource, one inbox row per idempotency key, one chat receipt per message.
 
 When you add a step after one of these transactions commits, ask what a retry sees. A step that only runs
-because the commit just happened (such as routing earlier comments to a newly bound stream) needs a
-record of what is still owed, written in that transaction. Work whose own change has committed uses
+because the commit just happened needs a record of what is still owed, written in that transaction.
+Routing a pull request's earlier events to a newly bound stream is the example: the binding writes one
+row per event to `integration_output_earlier_events`. The first eight are routed at once and the worker's
+tick does the rest, a few per pass and in turns between streams. A row goes away when its event was
+routed or never can be. An event that cannot be decided yet is tried again with a growing delay, and is
+given up, with a log line, after twelve tries (about six hours).
+
+Work whose own change has committed uses
 `reconcileOutputDeliveriesSafely`, so a failed delivery pass is not reported as a failed change.
 `test-utils/end-stalled-turn.ts` ends a transaction the way the watchdog does.
 

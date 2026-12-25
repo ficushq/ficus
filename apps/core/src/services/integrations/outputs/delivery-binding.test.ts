@@ -1,6 +1,6 @@
 import { useEnabledIntegrationFixtures } from '../../../test-utils/enabled-integrations'
 useEnabledIntegrationFixtures('github')
-import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
+import { afterAll, beforeAll, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { eq, inArray, sql } from 'drizzle-orm'
 import { createBlankWorkflow, resolveCodeHostReference, type WorkflowDefinition } from '@ficus/shared'
@@ -14,6 +14,7 @@ import {
   inbox,
   integrationOutputEvents,
   integrationOutputDeliveries,
+  integrationOutputEarlierEvents,
   integrationConnections,
   integrationConnectionAssignments,
 } from '../../../db'
@@ -25,7 +26,14 @@ import * as githubApi from '../../github/api-client'
 import * as githubConnection from '../github/resolve-connection'
 import type { VerifiedIngressEvent } from '../types'
 import type { IntegrationOutputAuthority } from './types'
-import { publishIntegrationOutputs } from './runtime'
+import {
+  publishIntegrationOutputs,
+  reconcileSelectedOutputDeliveries,
+  reconcileUnmatchedOutputs,
+  recordIntegrationOutput,
+  routeEarlierOutputs,
+} from './runtime'
+import { withGitHubOutputPass } from '../github/feedback-pass'
 import { endTurnWaitingForRow, retryUnmatchedOutputs } from '../../../test-utils/end-stalled-turn'
 import { githubOutputAdapter } from './github'
 import { changeRequestHeadFromFact, matchStreamBranch } from './delivery-binding'
@@ -669,6 +677,196 @@ describe('binding a delivery pull request when it is observed', () => {
         .delete(integrationOutputEvents)
         .where(sql`${integrationOutputEvents.authority}->>'connectionId' = ${connection!.id}`)
       await db.delete(integrationConnections).where(eq(integrationConnections.id, connection!.id))
+    }
+  })
+})
+
+describe('earlier events of a pull request that is bound later', () => {
+  const comment = (number: number, index: number) => {
+    const event = commented(number)
+    const { comment, ...payload } = event.payload as { comment: { id: number; html_url: string } }
+    const id = number * 1000 + 100 + index
+    return { ...event, payload: { ...payload, comment: { ...comment, id, html_url: `${comment.html_url}-${id}` } } }
+  }
+  const authority = () => ({ kind: 'connection' as const, connectionId: fixtureConnectionId, squadId })
+  /** Comments that arrived, and were routed nowhere, before the pull request was bound. */
+  async function commentBefore(number: number, count: number) {
+    const ids: string[] = []
+    for (let index = 0; index < count; index++) {
+      const [fact] = githubOutputAdapter.normalize(comment(number, index))
+      ids.push((await recordIntegrationOutput('github', fact!, authority())).id)
+    }
+    await db
+      .update(integrationOutputEvents)
+      .set({ matchedAt: new Date() })
+      .where(inArray(integrationOutputEvents.id, ids))
+    return ids
+  }
+  /** The routed comments, in the order they were given to the stream. */
+  const given = async (id: string) =>
+    (
+      await db
+        .select({ eventId: integrationOutputDeliveries.eventId })
+        .from(integrationOutputDeliveries)
+        .where(
+          sql`${integrationOutputDeliveries.workStreamId} = ${id} and ${integrationOutputDeliveries.subscriptionId} = 'code-host-comment'`
+        )
+        .orderBy(integrationOutputDeliveries.createdAt)
+    ).map((row) => row.eventId)
+  const owed = async (id: string) =>
+    (await db.select().from(integrationOutputEarlierEvents).where(eq(integrationOutputEarlierEvents.workStreamId, id)))
+      .length
+  const unsettled = async (number: number) =>
+    (
+      await db
+        .select({ id: integrationOutputEvents.id })
+        .from(integrationOutputEvents)
+        .where(
+          sql`${integrationOutputEvents.fact}->>'resourceKey' = ${`${repository}#${number}`} and ${integrationOutputEvents.matchedAt} is null`
+        )
+    ).length
+  /** One worker tick: its phases share a pass and take turns at going first. */
+  let turn = 0
+  const tick = () =>
+    withGitHubOutputPass(async () => {
+      const phases = [reconcileSelectedOutputDeliveries, reconcileUnmatchedOutputs, () => routeEarlierOutputs()]
+      const start = turn++ % phases.length
+      for (let offset = 0; offset < phases.length; offset++) await phases[(start + offset) % phases.length]!()
+    })
+  beforeEach(async () => {
+    // Every pass visits each live stream and unsettled event, so those of other tests would count here.
+    await db.update(workStreams).set({ status: 'done' }).where(inArray(workStreams.squadId, squadIds))
+    await db
+      .update(integrationOutputEvents)
+      .set({ matchedAt: new Date() })
+      .where(sql`${integrationOutputEvents.authority}->>'connectionId' = ${fixtureConnectionId}`)
+  })
+
+  for (const [index, count] of [10, 11, 24, 25, 120].entries())
+    for (const ended of [false, true])
+      test(`${count} of them all reach the stream in order ${ended ? 'when the pass that bound it was ended' : 'without a failure'}`, async () => {
+        const number = 200 + index * 2 + Number(ended)
+        // The binding looks only at events since the flow began, so the stream exists first.
+        const id = await create(`work/earlier-${number}`)
+        const other = await create(`work/earlier-other-${number}`)
+        const events = await commentBefore(number, count)
+        const bind = () => publish(opened(pull(number, { head: `work/earlier-${number}` })))
+        if (ended) {
+          const result = await endTurnWaitingForRow(
+            sql`select 1 from work_streams where id = ${other} for update`,
+            bind
+          )
+          expect(result.status).toBe('rejected')
+        } else {
+          await bind()
+          expect(await unsettled(number)).toBe(0)
+        }
+        expect(await given(id)).toEqual(ended ? [] : events.slice(0, 8))
+        await db.update(workStreams).set({ status: 'done' }).where(eq(workStreams.id, other))
+        // Eight fit in a tick, and in two of three another phase goes first and may use up the pass.
+        for (let left = Math.ceil(count / 8) * 3 + 3; left > 0 && (await owed(id)); left--) await tick()
+        expect(await given(id)).toEqual(events)
+        expect(await owed(id)).toBe(0)
+        expect(await unsettled(number)).toBe(0)
+      }, 60_000)
+
+  test('a busy pull request leaves every other one its turn', async () => {
+    const busy = await create('work/earlier-220')
+    await commentBefore(220, 60)
+    const others: Array<{ id: string; events: string[] }> = []
+    for (let number = 221; number <= 226; number++)
+      others.push({ id: await create(`work/earlier-${number}`), events: await commentBefore(number, 2) })
+    // Bound, but nothing routed yet: the oldest events are all those of the busy one.
+    for (let number = 220; number <= 226; number++) {
+      const [fact] = githubOutputAdapter.normalize(opened(pull(number, { head: `work/earlier-${number}` })))
+      await recordIntegrationOutput('github', fact!, authority())
+    }
+    for (let pass = 0; pass < 9; pass++) await tick()
+    for (const { id, events } of others) expect(await given(id)).toEqual(events)
+    expect((await given(busy)).length).toBeGreaterThan(2)
+  }, 60_000)
+
+  test('they are routed although a newer push overtook the event that bound the stream', async () => {
+    const at = (sha: string, seconds: number) => {
+      const pr = pull(230, { head: 'work/earlier-230' })
+      const updated = new Date(Date.now() + seconds * 1_000).toISOString()
+      return opened({ ...pr, updated_at: updated, head: { ...pr.head, sha: sha.repeat(40) } }, 'synchronize')
+    }
+    const id = await create('work/earlier-230')
+    const other = await create('work/earlier-other-230')
+    const events = await commentBefore(230, 1)
+    const ended = await endTurnWaitingForRow(sql`select 1 from work_streams where id = ${other} for update`, () =>
+      publish(at('b', 0))
+    )
+    expect(ended.status).toBe('rejected')
+    await publish(at('c', 5))
+    await retryUnmatchedOutputs()
+    expect(await given(id)).toEqual(events)
+    expect(await unsettled(230)).toBe(0)
+  })
+
+  test('one that cannot be decided yet keeps its place in the queue and does not hold up the others', async () => {
+    const routing = await import('../github/feedback-routing')
+    const id = await create('work/earlier-231')
+    const events = await commentBefore(231, 5)
+    const original = routing.prepareGitHubOutputOutcome
+    const prepare = spyOn(routing, 'prepareGitHubOutputOutcome').mockImplementation(async (event, options) =>
+      event.id === events[2] ? { kind: 'defer' } : original(event, options)
+    )
+    try {
+      await publish(opened(pull(231, { head: 'work/earlier-231' })))
+      expect(await given(id)).toEqual(events.filter((_, index) => index !== 2))
+      expect(await owed(id)).toBe(1)
+      // Not before its backoff is over.
+      prepare.mockRestore()
+      await tick()
+      expect(await owed(id)).toBe(1)
+      await db.update(integrationOutputEarlierEvents).set({ nextAttemptAt: new Date(0) })
+      await routeEarlierOutputs()
+      expect((await given(id)).at(-1)).toBe(events[2])
+      expect(await owed(id)).toBe(0)
+    } finally {
+      prepare.mockRestore()
+    }
+  })
+
+  test('one that can never be decided is given up in the end', async () => {
+    const routing = await import('../github/feedback-routing')
+    const id = await create('work/earlier-232')
+    await commentBefore(232, 1)
+    const prepare = spyOn(routing, 'prepareGitHubOutputOutcome')
+    try {
+      await publish(opened(pull(232, { head: 'work/earlier-232' })))
+      expect(await owed(id)).toBe(0)
+      const [event] = await commentBefore(232, 1)
+      await db.delete(integrationOutputDeliveries).where(eq(integrationOutputDeliveries.workStreamId, id))
+      await db.insert(integrationOutputEarlierEvents).values({ workStreamId: id, eventId: event! })
+      prepare.mockResolvedValue({ kind: 'defer' })
+      for (let attempt = 1; attempt <= 12; attempt++) {
+        expect(await owed(id)).toBe(1)
+        await db.update(integrationOutputEarlierEvents).set({ nextAttemptAt: null })
+        await routeEarlierOutputs()
+      }
+      expect(await owed(id)).toBe(0)
+      expect(await given(id)).toEqual([])
+    } finally {
+      prepare.mockRestore()
+    }
+  })
+
+  test('a failure to record a new head keeps the event for a retry', async () => {
+    const stacking = await import('../../work-streams/dependency-stacking')
+    const record = spyOn(stacking, 'recordDependencyHeadFromEvent').mockRejectedValueOnce(new Error('head not stored'))
+    try {
+      await expect(publish(opened(pull(233, { head: 'work/earlier-233' }), 'synchronize'))).rejects.toThrow(
+        'head not stored'
+      )
+      expect(await unsettled(233)).toBe(1)
+      await retryUnmatchedOutputs()
+      expect(record).toHaveBeenCalledTimes(2)
+      expect(await unsettled(233)).toBe(0)
+    } finally {
+      record.mockRestore()
     }
   })
 })

@@ -1910,6 +1910,28 @@ export const integrationOutputDeliveries = pgTable(
   ]
 )
 
+/**
+ * Events recorded before their pull request was bound to a stream, which still have to be routed to it.
+ * Written in the binding's transaction and removed one by one (services/integrations/outputs/earlier-events.ts).
+ */
+export const integrationOutputEarlierEvents = pgTable(
+  'integration_output_earlier_events',
+  {
+    workStreamId: uuid('work_stream_id')
+      .notNull()
+      .references(() => workStreamFlowRuns.workStreamId, { onDelete: 'cascade' }),
+    eventId: uuid('event_id')
+      .notNull()
+      .references(() => integrationOutputEvents.id, { onDelete: 'cascade' }),
+    attempts: integer('attempts').notNull().default(0),
+    nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true }),
+  },
+  (table) => [
+    primaryKey({ columns: [table.workStreamId, table.eventId] }),
+    index('integration_output_earlier_event').on(table.eventId),
+  ]
+)
+
 export const integrationOutputTriggerRuns = pgTable(
   'integration_output_trigger_runs',
   {

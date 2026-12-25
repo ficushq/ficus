@@ -2022,12 +2022,14 @@ async function reconcileFlowsInPass() {
     reconcileParkedOutputDeliveries,
     reconcileApprovedGitHubFeedback,
     reconcileSelectedOutputDeliveries,
+    routeEarlierOutputs,
   } = await import('../integrations/outputs/runtime')
   const { reconcileGitHubInboxNotifications } = await import('../integrations/github/feedback-inbox')
   const phases = [
     reconcileApprovedGitHubFeedback,
     reconcileSelectedOutputDeliveries,
     reconcileUnmatchedOutputs,
+    () => routeEarlierOutputs(),
     reconcileGitHubInboxNotifications,
   ]
   // Rotate priority as well as candidates: perpetually held releases cannot monopolize every pass.

@@ -49,10 +49,13 @@ export async function endTurnWaitingForRow<T>(
 }
 
 /**
- * Let the worker's sweep retry every event it still owes. It walks through them with a cursor, so an
+ * Let the worker's tick retry every event it still owes. Its sweep walks through them with a cursor, so an
  * event can be behind it: one pass to wrap around, one to retry, and one to leave the cursor at the start.
  */
 export async function retryUnmatchedOutputs(): Promise<void> {
-  const { reconcileUnmatchedOutputs } = await import('../services/integrations/outputs/runtime')
-  for (let pass = 0; pass < 3; pass++) await reconcileUnmatchedOutputs()
+  const { reconcileUnmatchedOutputs, routeEarlierOutputs } = await import('../services/integrations/outputs/runtime')
+  for (let pass = 0; pass < 3; pass++) {
+    await reconcileUnmatchedOutputs()
+    await routeEarlierOutputs()
+  }
 }
