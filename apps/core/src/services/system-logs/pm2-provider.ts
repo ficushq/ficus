@@ -20,9 +20,9 @@ export function buildPm2LogsArgs(processName: string, opts: SystemLogStreamOptio
   ]
 }
 
-/** The headings PM2 prints around the newest lines. They name log files on the server. */
-const PM2_HEADING =
-  /^(?:\x1b\[[\d;]*m)*(?:\[TAILING\] Tailing last \d+ lines |\/.* last \d+ lines:(?:\x1b\[[\d;]*m)*\s*$)/ // eslint-disable-line no-control-regex -- \x1b starts a color code
+/** PM2's own messages, and the headings it prints around the newest lines, which name log files on the server. */
+const PM2_TEXT =
+  /^(?:\x1b\[[\d;]*m)*(?:\[PM2\]|\[TAILING\] Tailing last \d+ lines |\/.* last \d+ lines:(?:\x1b\[[\d;]*m)*\s*$)/ // eslint-disable-line no-control-regex -- \x1b starts a color code
 /** PM2 prints the newest lines in one go; a pause this long means the live lines come next. */
 const TAIL_PAUSE_MS = 250
 /** A busy process may never pause. */
@@ -66,9 +66,10 @@ function readPm2Logs(tailLines: number): ReadCommand {
         let timestamp = ''
         const live = selectLines(stream, (line) => {
           if (stream === proc.stderr) stderrTail = (stderrTail + line.toString('utf8')).slice(-1000)
-          if (!holding) return line
           const text = line.toString('latin1', 0, 1024)
-          if (!text.trim() || PM2_HEADING.test(text)) return null
+          if (PM2_TEXT.test(text)) return null
+          if (!holding) return line
+          if (!text.trim()) return null
           timestamp = lineTimestamp(line) ?? timestamp
           held.push({ timestamp, line: Buffer.from(line) })
           clearTimeout(pause)

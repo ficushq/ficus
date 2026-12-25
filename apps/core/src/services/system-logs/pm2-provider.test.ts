@@ -109,6 +109,15 @@ describe('stdout and stderr', () => {
     expect(run.chunks.slice(1)).toEqual([`${at(6)} warn live\n`, `${at(6)} live\n`])
   })
 
+  test("never shows PM2's own messages as log lines, also when it exits late", async () => {
+    const run = start(9, true)
+    run.stderr.write(`\x1b[31m[PM2][ERROR] \x1b[39mconnect EACCES\n${at(2)} warn two\n`)
+    while (run.chunks.length === 0) await Bun.sleep(5)
+    expect((await run.finish(1))!.message).toContain('Unable to read configured PM2 logs')
+    expect(run.chunks).toEqual([`${at(2)} warn two\n`])
+    expect(String(run.diagnostics[0])).toContain('connect EACCES')
+  })
+
   test('reports what a failed command wrote as an error, not as log lines', async () => {
     const run = start(9, false)
     run.stderr.write('[PM2][ERROR] connect EACCES\n')

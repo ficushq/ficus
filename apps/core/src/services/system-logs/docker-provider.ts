@@ -39,18 +39,31 @@ export function buildDockerLogsArgs(container: string, opts: SystemLogStreamOpti
   ]
 }
 
+/** Longer than any timestamp Docker writes. */
+const TIMESTAMP_BYTES = 48
+
 /** Takes Docker's timestamps off again. Unstamped lines are Docker's own and are left out, for `onMessage`. */
-function containerLines(onMessage: (line: Buffer) => void): (line: Buffer) => Buffer | null {
+function containerLines(onMessage: (line: Buffer) => void) {
   let fromContainer = false
   let newLine = true
   let partLeft = 0
+  let held = Buffer.alloc(0)
+
   // selectLines passes a very long line in pieces, so the position within a line is kept between calls.
-  return (piece) => {
+  const take = (next: Buffer, last = false): Buffer | null => {
+    const piece = held.length ? Buffer.concat([held, next]) : next
+    held = Buffer.alloc(0)
+    const lineEnds = piece.at(-1) === 10
     const kept: Buffer[] = []
     let at = 0
     while (at < piece.length) {
       if (partLeft === 0) {
-        const timestamp = DOCKER_TIMESTAMP.exec(piece.toString('latin1', at, at + 48))
+        if (!last && !lineEnds && piece.length - at < TIMESTAMP_BYTES) {
+          // The piece may end inside a timestamp; decide when the rest is here.
+          held = Buffer.from(piece.subarray(at))
+          break
+        }
+        const timestamp = DOCKER_TIMESTAMP.exec(piece.toString('latin1', at, at + TIMESTAMP_BYTES))
         if (newLine) fromContainer = timestamp !== null
         if (timestamp) at += timestamp[0].length
         partLeft = DOCKER_PART_BYTES
@@ -61,23 +74,27 @@ function containerLines(onMessage: (line: Buffer) => void): (line: Buffer) => Bu
       at = end
       newLine = false
     }
-    if (piece.at(-1) === 10) {
+    if (lineEnds) {
       newLine = true
       partLeft = 0
     }
-    if (fromContainer) return Buffer.concat(kept)
-    onMessage(piece)
+    const content = Buffer.concat(kept)
+    if (fromContainer) return content
+    if (content.length) onMessage(content)
     return null
   }
+  return { take: (piece: Buffer) => take(piece), finish: () => take(Buffer.alloc(0), true) }
 }
 
 const readContainerLog: ReadCommand = async (proc, emit) => {
   let messages = ''
   if (!proc.stdout) return messages
-  const select = containerLines((line) => {
+  const lines = containerLines((line) => {
     messages = (messages + line.toString('utf8')).slice(-1000)
   })
-  for await (const chunk of selectLines(proc.stdout, select)) emit(chunk)
+  for await (const chunk of selectLines(proc.stdout, lines.take)) emit(chunk)
+  const rest = lines.finish()
+  if (rest?.length) emit(rest)
   return messages
 }
 

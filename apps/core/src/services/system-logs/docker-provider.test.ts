@@ -109,6 +109,16 @@ test('joins the parts in which Docker stores a long line', async () => {
   const log = `${STAMP}${part}`.repeat(6) + `${STAMP}end ${STAMP}\n${STAMP}next\n`
   const { output } = await tail([log.slice(0, 40_000), log.slice(40_000)])
   expect(output).toBe(`${part.repeat(6)}end ${STAMP}\nnext\n`)
+
+  // Cut inside a later timestamp, and right before one.
+  for (const offset of [10, 0]) {
+    const cut = 4 * (STAMP.length + part.length) + offset
+    expect((await tail([log.slice(0, cut), log.slice(cut)])).output).toBe(`${part.repeat(6)}end ${STAMP}\nnext\n`)
+  }
+})
+
+test('shows a last line that has not ended', async () => {
+  expect((await tail([`${STAMP}one\n${STAMP}two`])).output).toBe('one\ntwo')
 })
 
 test("reports Docker's own messages as an error, never as log lines", async () => {
