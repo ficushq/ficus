@@ -2184,7 +2184,7 @@ d /var/lib/ficus/box-tmp/${BOX}/var-tmp 1777 root root -"
   # unit the box user started in this manager. The box converts later.
   tmp_state() { sed -n 's/^box-provision.sh: FICUS_BOX_TMP box=[^ ]* state=//p' "${R}/stderr.log"; }
   MANAGER_CG=sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service
-  for work in ficus.slice/ficus-docker.slice/docker-c1.scope app.slice/my-app.service; do
+  for work in ficus.slice/ficus-docker.slice/docker-c1.scope app.slice/my-app.service app.slice/ssh-agent.service; do
     legacy_box
     UNIT_CG="${R}/${MANAGER_CG}/${work}"
     mkdir -p "${UNIT_CG}"

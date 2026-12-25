@@ -584,7 +584,7 @@ that only when it would stop nothing a reprovision leaves running today:
   started in that manager, and for transient timers, paths and sockets.
 - It does not wait for commands, monitors, tmux or local apps. They run in the
   server's own unit, which a reprovision restarts anyway. Docker without
-  containers, D-Bus and the GnuPG and SSH agents start again on demand.
+  containers, D-Bus and the GnuPG services start again on demand.
 
 Until then the box stays on the shared `/tmp`. The next provision tries again,
 and a machine reboot also converts it.

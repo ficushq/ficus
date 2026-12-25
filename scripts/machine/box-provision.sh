@@ -963,7 +963,7 @@ fail_box_tmp() {
 # containers, and any service or scope the box user started in this manager
 # itself. Prints their names. Everything the sandbox server started (commands,
 # monitors, tmux, local apps) is in the server's own unit, which a reprovision
-# restarts anyway. Docker without containers, D-Bus and the GnuPG and SSH agents
+# restarts anyway. Docker without containers, D-Bus and the GnuPG services
 # start again on demand. Fails when this cannot be read, so an unreadable slice
 # never counts as idle.
 box_manager_work() {
@@ -976,7 +976,7 @@ box_manager_work() {
     name="${unit##*/}"
     case "${name}" in
       '' | init.scope | "${USER_UNIT_NAME}" | "${USER_PROXY_NAME}" | docker.service | dbus.service | dbus-broker.service) continue ;;
-      gpg-agent.service | dirmngr.service | keyboxd.service | ssh-agent.service) continue ;;
+      gpg-agent.service | dirmngr.service | keyboxd.service) continue ;;
     esac
     grep -qx 'populated 0' "${unit}/cgroup.events" 2>/dev/null || printf '%s\n' "${name}"
   done <<<"${units}"
