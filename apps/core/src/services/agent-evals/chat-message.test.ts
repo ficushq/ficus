@@ -53,6 +53,13 @@ const CHATS: { scenario: string; where: 'history' | 'opening'; content: string; 
     sender: PRIYA,
   },
   {
+    scenario: 'schedule-fresh-agent',
+    where: 'opening',
+    content:
+      'Every Monday at 09:00, please check https://example.com/changelog and https://example.com/deprecations for any mention of "Ficus". Stay silent unless there is a mention. Please set it up now; no need to run it first.',
+    sender: NOAH,
+  },
+  {
     scenario: 'cli-discovery',
     where: 'opening',
     content:

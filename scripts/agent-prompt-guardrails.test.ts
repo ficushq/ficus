@@ -49,12 +49,12 @@ function composeStaticPrompt(type: AgentTypeFile): string {
  * budget when guidance is removed.
  */
 const STATIC_PROMPT_BYTE_BUDGETS: Record<string, number> = {
-  manager: 51_000,
-  consultant: 41_500,
-  reviewer: 31_000,
+  manager: 52_000,
+  consultant: 42_500,
+  reviewer: 31_500,
   sysops: 29_500,
-  architect: 29_000,
-  'security-auditor': 29_000,
+  architect: 29_500,
+  'security-auditor': 29_500,
   engineer: 29_000,
   general: 25_500,
   'system-manager': 20_500,

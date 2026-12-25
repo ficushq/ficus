@@ -61,6 +61,16 @@ interface WebhookEnableResult {
   webhookUrl: string
 }
 
+/** Which options each --action takes, for create and update help. */
+const ACTION_OPTIONS_HELP = `
+Options for each --action:
+  inbox_message       needs --content and either --target-agent or --target-manager; takes --subject
+  spawn_agent         needs --agent-type and --prompt
+  create_work_stream  needs --title; takes --description, --handoff-message, --skip-if-unresolved and
+                      one workflow source (--workflow or a --flow option)
+spawn_agent, create_work_stream and --target-manager need a schedule scoped with --squad.
+`
+
 export function registerScheduleCommands(program: Command) {
   const sched = program
     .command('schedule')
@@ -68,11 +78,26 @@ export function registerScheduleCommands(program: Command) {
     .addHelpText(
       'after',
       `
-Reminder to yourself (an inbox message at a set time):
+Choose the action by who should do the work each time:
+  inbox_message       wakes an existing agent, with its history, when the follow-up needs its context
+  spawn_agent         starts a fresh agent for a small self-contained check; it knows only its --prompt
+  create_work_stream  starts a flow for a recurring deliverable that needs review or delivery
+
+Reminder to yourself (to reach the squad manager instead, use --target-manager):
   ficus schedule create --squad <squad-id> --name <name> --action inbox_message --target-agent <your-agent-id> --content <text> --run-at <ISO-datetime>
-Timing: --run-at <ISO-datetime> runs once; --interval <15m|2h> or --cron "<expr>" repeats.
-Find ids with list --squad <squad-id>; pause with disable <id>, resume with enable <id>,
-run now with trigger <id>, remove with delete <id>.
+Weekly check by a fresh agent, silent unless it finds something:
+  ficus schedule create --squad <squad-id> --name <name> --action spawn_agent --agent-type general --prompt <task, what to report and to whom, else stay silent> --cron "0 9 * * 1"
+Weekly deliverable through a flow:
+  ficus schedule create --squad <squad-id> --name <name> --action create_work_stream --title <title> --description <brief> --workflow <preset-id> --cron "0 9 * * 1"
+
+Timing: --run-at <ISO-datetime> runs once; --interval <15m|2h> or --cron "<expr>" repeats,
+until --expires-at <ISO-datetime> if set. Cron uses the server's time zone.
+Find ids with list --squad <squad-id>, and check there before adding a duplicate.
+Pause with disable <id>, resume with enable <id>, remove with delete <id>.
+trigger <id> runs it now in place of its next run, so a --run-at schedule is then finished.
+When an agent goes dormant, schedules aimed at it are disabled; waking it does not restore them.
+You need the permission for what a schedule does: workstreams:create, agents:create or inbox:write.
+Without it, ask your manager. Reminders to yourself are always allowed.
 Scheduled work follows its flow and delivery policy; a schedule grants no authority,
 and never use one to get around a pause or an open wait.
 `
@@ -133,6 +158,13 @@ and never use one to get around a pause or an open wait.
   // ficus schedule create
   addStructuredInputOptions(sched.command('create'), true)
     .description('Create a schedule')
+    .addHelpText(
+      'after',
+      `${ACTION_OPTIONS_HELP}
+Every schedule needs --squad or --agent, and one of --run-at, --interval, --cron or --webhook-only.
+When to use which action: ficus schedule --help
+`
+    )
     .option('--squad <id>', 'Squad scope')
     .option('--agent <id>', 'Agent scope')
     .requiredOption('--name <name>', 'Schedule name')
@@ -284,6 +316,10 @@ and never use one to get around a pause or an open wait.
   // ficus schedule update <id>
   addStructuredInputOptions(sched.command('update <id>'), true)
     .description('Update a schedule')
+    .addHelpText(
+      'after',
+      `${ACTION_OPTIONS_HELP}--action replaces the whole action, so pass all of its options again.\n`
+    )
     .option('--name <name>', 'New name')
     .option('--enable', 'Enable schedule')
     .option('--disable', 'Disable schedule')

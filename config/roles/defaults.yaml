@@ -159,6 +159,8 @@ roles:
       - agents:read
       - workspace:read # ficus squad workspace / ficus squad file
       - schedules:read # ficus schedule list/show
+      # A schedule's action needs its own permission as well, so a worker can schedule and run
+      # reminders (inbox:write) but not work streams or agents (routes/schedules.ts).
       - schedules:create # ficus schedule create (self-reminders)
       - schedules:update # ficus schedule update --enable/--disable
       - schedules:delete # ficus schedule delete

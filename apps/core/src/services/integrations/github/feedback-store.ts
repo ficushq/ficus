@@ -42,8 +42,12 @@ type Event = typeof integrationOutputEvents.$inferSelect
 export interface FeedbackCaptureDependencies {
   /** Internal OFF observation only. No author checks/history I/O; never grants canonical approval. */
   unfiltered?: 'content' | 'parent'
-  /** Filtered: live connection AND exact native resource. OFF: local connection authority only. */
-  authorizeSource(event: Event): Promise<boolean>
+  /**
+   * Filtered: live connection AND exact native resource. OFF: local connection authority only.
+   * Must query through `store` when it is given: that call runs under the authority lock, where a
+   * second pool connection can deadlock the pool (see `lockGitHubTrustAuthority`).
+   */
+  authorizeSource(event: Event, store?: typeof db | DbTx): Promise<boolean>
   /**
    * Authenticated current-object read. Null/mismatch/error cannot establish freshness. A
    * {@link GitHubApiUnavailableError} (GitHub could not answer) defers the capture instead.
@@ -228,7 +232,7 @@ export async function captureGitHubFeedback(eventId: string, deps: FeedbackCaptu
     if (!deletion && !unfiltered && !enabled) throw new Error('feedback_filter_disabled')
     if (!deletion && unfiltered && enabled) throw new Error('feedback_filter_enabled')
     // OFF uses only a local authority callback; final freshness effects serialize with rotation.
-    if (unfiltered && !(await deps.authorizeSource(event))) throw new Error('feedback_source_unavailable')
+    if (unfiltered && !(await deps.authorizeSource(event, tx))) throw new Error('feedback_source_unavailable')
     await tx.insert(githubFeedbackObjects).values(identity).onConflictDoNothing()
     const [object] = await tx.select().from(githubFeedbackObjects).where(condition).for('update')
     if (!object) throw new Error('feedback_capture_failed')

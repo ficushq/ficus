@@ -40,6 +40,16 @@ describe('ficus workstream attachment', () => {
     await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
   })
 
+  it('get help says agents can view an image without downloading it', () => {
+    const ws = new Command('workstream')
+    registerWorkstreamAttachmentCommands(ws)
+    const get = ws.commands[0]!.commands.find((command) => command.name() === 'get')!
+    let help = ''
+    get.configureOutput({ writeOut: (chunk) => void (help += chunk) })
+    get.outputHelp()
+    expect(help).toContain('Agents can view an image with the read_attachment tool, without downloading it.')
+  })
+
   it('add shares a stored image or chat file by ID, with exactly one source', async () => {
     ;(apiPost as ReturnType<typeof mock>).mockResolvedValueOnce(share)
     await run(['attachment', 'add', stream, '--image', imageId])

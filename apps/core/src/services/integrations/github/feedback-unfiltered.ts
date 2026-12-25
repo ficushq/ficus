@@ -24,9 +24,9 @@ export async function observeUnfilteredGitHubFeedback(event: Event): Promise<boo
   for (const unfiltered of parts) {
     const captured = await captureGitHubFeedback(event.id, {
       unfiltered,
-      authorizeSource: (source) =>
+      authorizeSource: (source, store = db) =>
         source.authority.kind === 'connection'
-          ? authorized(db, 'github', source.authority, source.authority.squadId)
+          ? authorized(store, 'github', source.authority, source.authority.squadId)
           : Promise.resolve(false),
     })
     if (captured.obsoleteCount) eventEmitter.emit('githubFeedback.updated', { squadId: captured.revision.squadId })

@@ -209,7 +209,7 @@ export abstract class AgentRunner {
   private activeHealthAttempt: ProviderHealthAttempt | undefined
   /** Conservative execution-local fence for same-prompt provider failover. */
   private transportReplaySafe = true
-  /** How the newest run's last reply ended. Unlike the collector, a late message save never resets it. */
+  /** How the newest run's last reply ended. Unlike the collector's error, saving a message never clears it. */
   private finalReply: FinalReply | undefined
   _timing?: RunnerTiming
 

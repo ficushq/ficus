@@ -280,6 +280,7 @@ describe('schedule flow CLI', () => {
     expect(help).toContain('--interval <15m|2h>')
     expect(help).toContain('--cron')
     expect(help).toContain('a schedule grants no authority')
+    expect(help).toContain('workstreams:create, agents:create or inbox:write')
     expect(help).toContain('never use one to get around a pause or an open wait')
 
     // The reminder example in the help must be a command the CLI accepts as written.
@@ -308,5 +309,63 @@ describe('schedule flow CLI', () => {
         }),
       })
     )
+    // So must the two examples that repeat.
+    const repeating = [...help.matchAll(/ficus (schedule create [^\n]+--cron [^\n]+)/g)].map((match) =>
+      // A quoted value or a placeholder is one argument.
+      match[1]!.match(/"[^"]*"|<[^>]*>|\S+/g)!.map((word) => word.replace(/^["<]|[">]$/g, ''))
+    )
+    expect(repeating).toHaveLength(2)
+    ;(apiPost as ReturnType<typeof mock>).mockClear()
+    for (const example of repeating) await run(example)
+    expect(outputError).not.toHaveBeenCalled()
+    const bodies = (apiPost as ReturnType<typeof mock>).mock.calls.map((call) => call[1])
+    expect(bodies.map((body) => [body.schedule, body.action.type])).toEqual([
+      [{ cron: '0 9 * * 1' }, 'spawn_agent'],
+      [{ cron: '0 9 * * 1' }, 'create_work_stream'],
+    ])
+    expect(help).toContain('--target-manager')
+    expect(help).toContain('in place of its next run')
+  })
+
+  it('create and update help say which options each action needs, matching what the CLI enforces', async () => {
+    const program = new Command()
+    registerScheduleCommands(program)
+    const sched = program.commands.find((command) => command.name() === 'schedule')!
+    const exit = spyOn(process, 'exit').mockImplementation(((code?: number) => {
+      throw new Error(`exit ${code}`)
+    }) as never)
+    const errors = spyOn(console, 'error').mockImplementation(() => {})
+    const needs = {
+      inbox_message: ['--content', '--target-agent'],
+      spawn_agent: ['--agent-type', '--prompt'],
+      create_work_stream: ['--title'],
+    }
+    for (const verb of ['create', 'update']) {
+      let help = ''
+      const command = sched.commands.find((candidate) => candidate.name() === verb)!
+      command.configureOutput({ writeOut: (chunk) => void (help += chunk) })
+      command.outputHelp()
+      for (const [action, flags] of Object.entries(needs)) {
+        const line = help.split('\n').find((text) => text.trim().startsWith(`${action} `) && text.includes('needs'))
+        for (const flag of flags) expect(line).toContain(flag)
+
+        // Every option the help calls needed is refused when left out, and together they are enough.
+        const base = verb === 'create' ? ['--squad', 's', '--name', 'n', '--interval', '1h'] : ['schedule-id']
+        const send = (verb === 'create' ? apiPost : apiPatch) as ReturnType<typeof mock>
+        for (const omitted of [undefined, ...flags]) {
+          send.mockClear()
+          const given = flags.filter((flag) => flag !== omitted).flatMap((flag) => [flag, 'value'])
+          await run(['schedule', verb, ...base, '--action', action, ...given])
+          expect({ verb, action, omitted, sent: send.mock.calls.length }).toEqual({
+            verb,
+            action,
+            omitted,
+            sent: omitted ? 0 : 1,
+          })
+        }
+      }
+    }
+    expect(errors).toHaveBeenCalled()
+    expect(exit).toHaveBeenCalled()
   })
 })
