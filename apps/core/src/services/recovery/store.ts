@@ -6,6 +6,7 @@ import { bashOutcomeUnknownForError } from '../sandbox/client/http-client'
 import { ProviderRequestValidationError } from '../execution/provider-request-validation'
 import { ExecutionRequeueLimitError } from '../execution/requeue-limit'
 import { createLogger } from '../../lib/infra/logger'
+import { scheduleTimeout, withDeadline, type Schedule } from '../../lib/infra/deadline'
 import { recoveryRecipients, reportUnroutableRecovery } from './recipients'
 import { recoveryDecisionText, recoveryDecisionView, sendRecoveryHoldNotices } from './decision'
 import { z } from 'zod'
@@ -43,6 +44,13 @@ import { restartContextForCommandError } from '../sandbox/command-drain'
 import { resumedRunRetryContent, type ResumedRunObligations } from '../execution/resumed-run-failure'
 
 const log = createLogger('recovery-store')
+
+/**
+ * How long one accounting step may hold a tool call. Accounting already fails open when the database
+ * reports an error; a query that never answers must do the same instead of keeping a finished
+ * command's result from the agent.
+ */
+export const RECOVERY_ACCOUNTING_DEADLINE_MS = 10_000
 
 export type RecoveryRecord = typeof recoveryEpisodes.$inferSelect
 export interface RecoveryOrigin {
@@ -287,7 +295,11 @@ export async function describeRecoveryDecision(record: RecoveryRecord, executor:
 }
 
 /** Only runtime-issued references belong in the model's recovery instructions. */
-export async function recoveryHoldGuidance(record: RecoveryRecord): Promise<string> {
+export async function recoveryHoldGuidance(
+  record: RecoveryRecord,
+  describe: typeof describeRecoveryDecision = describeRecoveryDecision,
+  schedule: Schedule = scheduleTimeout
+): Promise<string> {
   const reference = `Recovery ${record.id} (expectedVersion ${record.version})`
   const resolution = record.workStreamId
     ? record.waitId
@@ -295,7 +307,12 @@ export async function recoveryHoldGuidance(record: RecoveryRecord): Promise<stri
       : 'No current flow attempt owns it; the runtime retains the hold, reports a diagnostic and exposes it as a whole-stream wait when it refuses a run.'
     : `This standalone recovery belongs to agent ${record.agentId}.`
   // The hold stands even when its routing cannot be read; then say so rather than guess a decider.
-  const view = await describeRecoveryDecision(record).catch((error) => {
+  const view = await withDeadline(
+    'reading who decides a recovery hold',
+    RECOVERY_ACCOUNTING_DEADLINE_MS,
+    () => describe(record),
+    schedule
+  ).catch((error) => {
     log.warn('Unable to read who decides a recovery hold', error)
     return undefined
   })

@@ -13,11 +13,14 @@ export const MAX_NAMED_STALLED_WORK = 5
 
 /**
  * The work that made no progress since `cutoff`, longest first, one entry per agent and stream. An
- * agent's queued turn or unread mail adds nothing when its stream is already listed.
+ * agent's own entry (a queued turn, unread mail, an overdue call) adds nothing when its stream is
+ * listed; a stream that only just became ready is not, so it hides nothing.
  */
 export function stalledWorkBefore(cutoff: Date, items: readonly StalledWork[]): StalledWork[] {
   const byWork = new Map<string, StalledWork>()
-  const withStream = new Set(items.flatMap((item) => (item.workStreamId && item.agentId ? [item.agentId] : [])))
+  const withStream = new Set(
+    items.flatMap((item) => (item.workStreamId && item.agentId && item.since <= cutoff ? [item.agentId] : []))
+  )
   const toolByAgent = new Map(
     items.flatMap((item) => (item.agentId && item.toolName ? [[item.agentId, item.toolName] as const] : []))
   )

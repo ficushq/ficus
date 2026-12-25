@@ -18,6 +18,13 @@ describe('overdue tool calls', () => {
     expect(overdueCall([call('bash', { command: 'x', timeout: 3600 })], 3_600_000 + margin)).toBeUndefined()
   })
 
+  test('a timeout the model sent as text counts, as it does when the command runs', () => {
+    const calls = [call('squad_bash', { command: 'make', timeout: '3600' })]
+    expect(overdueCall(calls, 3_600_000 + margin)).toBeUndefined()
+    expect(overdueCall(calls, 3_600_000 + margin + 1)).toBeDefined()
+    expect(overdueCall([call('squad_bash', { command: 'make', timeout: 'soon' })], 180_000 + margin + 1)).toBeDefined()
+  })
+
   test('answered calls, and messages with a call that has no known limit, are never overdue', () => {
     const day = 24 * 60 * 60_000
     expect(overdueCall([call('bash', {}, 'done')], day)).toBeUndefined()
@@ -50,6 +57,15 @@ describe('stalled work', () => {
       { agentId: agentA, workStreamId: streamA, since: at(10), toolName: 'squad_bash' },
       { agentId: agentB, since: at(20) },
     ])
+  })
+
+  test('a stream that only just became ready does not hide its agent being stuck for longer', () => {
+    expect(
+      stalledWorkBefore(at(30), [
+        { agentId: agentA, workStreamId: streamA, since: at(40) },
+        { agentId: agentA, since: at(1), toolName: 'squad_bash' },
+      ])
+    ).toEqual([{ agentId: agentA, since: at(1), toolName: 'squad_bash' }])
   })
 
   test('stores a few entries with the full count, and reads back only well-formed ones', () => {

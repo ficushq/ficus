@@ -20,6 +20,8 @@ import {
   RECOVERY_ATTEMPT_BUDGET,
 } from '@ficus/shared'
 import {
+  RECOVERY_ACCOUNTING_DEADLINE_MS,
+  describeRecoveryDecision,
   recordRecoveryFailure,
   settleRecoveryOperation,
   settleRecoveryOnModelTool,
@@ -27,6 +29,7 @@ import {
   RecoveryHeldError,
   recoveryHoldGuidance,
   type RecoveryOrigin,
+  type RecoveryRecord,
 } from './store'
 import { RESTART_RECOVERY_BRIEF } from '@ficus/shared/restart-context'
 import {
@@ -38,18 +41,14 @@ import { toolRecoveryContext, type ToolRecoveryContext } from './context'
 import { createLogger } from '../../lib/infra/logger'
 const log = createLogger('recovery-boundary')
 
-/**
- * How long one accounting step may hold a tool call. Accounting already fails open when the database
- * reports an error; a query that never answers must do the same instead of keeping a finished
- * command's result from the agent.
- */
-export const RECOVERY_ACCOUNTING_DEADLINE_MS = 10_000
+export { RECOVERY_ACCOUNTING_DEADLINE_MS }
 
 export interface RecoveryAccounting {
   observeProgress: (origin: RecoveryOrigin) => Promise<void>
   retryDelay: typeof recoveryRetryDelay
   recordFailure: typeof recordRecoveryFailure
   settle: typeof settleRecoveryOperation
+  describeDecision: typeof describeRecoveryDecision
   schedule: Schedule
 }
 
@@ -183,11 +182,14 @@ export function wrapToolWithRecovery<T extends ToolDefinition>(
     retryDelay: recoveryRetryDelay,
     recordFailure: recordRecoveryFailure,
     settle: settleRecoveryOperation,
+    describeDecision: describeRecoveryDecision,
     schedule: scheduleTimeout,
     ...overrides,
   }
   const bounded = <R>(what: string, step: () => Promise<R>) =>
     withDeadline(what, RECOVERY_ACCOUNTING_DEADLINE_MS, step, accounting.schedule)
+  const holdGuidance = (record: RecoveryRecord) =>
+    recoveryHoldGuidance(record, accounting.describeDecision, accounting.schedule)
   const classified = withToolMetadata(tool)
   const harmlessInterruption = (error: unknown) =>
     replayIsHarmless(classified.ficus.replay) && !restartContextForCommandError(error) && interruptedMidCall(error)
@@ -295,7 +297,7 @@ export function wrapToolWithRecovery<T extends ToolDefinition>(
             if (context.held) {
               const message = error instanceof Error ? error.message : String(error)
               throw new Error(
-                `${message}\n\nThis failure does not count toward the recovery budget. ${await recoveryHoldGuidance(context.held)}`,
+                `${message}\n\nThis failure does not count toward the recovery budget. ${await holdGuidance(context.held)}`,
                 { cause: error }
               )
             }
@@ -327,7 +329,7 @@ export function wrapToolWithRecovery<T extends ToolDefinition>(
                     ? ''
                     : RESTART_RECOVERY_BRIEF
                   : 'Inspect the affected state inside your authorized workspace before an explicit safe retry. Do not repeat unknown external side effects.'
-                : `${record.state.cycleFailures >= RECOVERY_ATTEMPT_BUDGET ? 'The unexplained-failure budget is exhausted. ' : ''}${await recoveryHoldGuidance(record)}`
+                : `${record.state.cycleFailures >= RECOVERY_ATTEMPT_BUDGET ? 'The unexplained-failure budget is exhausted. ' : ''}${await holdGuidance(record)}`
             let message = error instanceof Error ? error.message : String(error)
             if (restart && !message.includes(`[reason: core_restart; restart id: ${restart.restartId}]`))
               message = `${commandCanceledForRestartError(restart).message} ${message}`

@@ -3,6 +3,7 @@ import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { manualSchedule } from '../../test-utils/manual-schedule'
 import { TOOL_DEADLINE_MARGIN_MS, wrapToolsWithDeadline } from '../../tools/tool-deadline'
 import { BashOutcomeUnknownError } from '../sandbox/client/http-client'
+import { initialRecoveryState } from './policy'
 import type { RecoveryRecord } from './store'
 import { RECOVERY_ACCOUNTING_DEADLINE_MS, wrapToolWithRecovery, type RecoveryAccounting } from './runtime'
 
@@ -94,6 +95,30 @@ test('a lost command reaches the agent as unknown when its failure cannot be rec
     const error = (await result) as Error
     expect(error.message).toContain('outcome is unknown')
     expect(error.message).toContain('Do not repeat the operation until its affected state')
+  } finally {
+    spies.forEach((spy) => spy.mockRestore())
+  }
+})
+
+test('a failure that opens a hold keeps its own error when nobody can read who decides it', async () => {
+  const spies = quiet()
+  try {
+    const held = {
+      id: 'hold-1',
+      version: 3,
+      state: { ...initialRecoveryState('make'), state: 'waiting-manager' },
+    } as RecoveryRecord
+    const failing = async () => {
+      throw new Error('disk is full')
+    }
+    const { clock, execute } = wrapped(failing, { recordFailure: async () => held, describeDecision: never })
+    const result = execute('call-1', { command: 'make', timeout: 3600 }).catch((error: Error) => error)
+    await clock.advance(RECOVERY_ACCOUNTING_DEADLINE_MS)
+    const error = (await result) as Error
+    expect(error.message).toContain('disk is full')
+    expect(error.message).toContain('Recovery hold-1 (expectedVersion 3)')
+    expect(error.message).toContain('Who decides it could not be read just now')
+    expect(clock.pending).toBe(0)
   } finally {
     spies.forEach((spy) => spy.mockRestore())
   }

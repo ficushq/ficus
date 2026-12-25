@@ -684,7 +684,7 @@ The current repository has these distinct lifetime controls:
     never runs it again. Once an exit code has arrived, it counts even if the stream does not
     end within 10 seconds.
   - Every recovery accounting step around a call (the hold check, recording a failure,
-    settling a success) may take `RECOVERY_ACCOUNTING_DEADLINE_MS` (10 seconds). Past that it
+    reading who decides a hold, settling a success) may take `RECOVERY_ACCOUNTING_DEADLINE_MS` (10 seconds). Past that it
     is treated like a failed step, so a finished command still returns its real result while
     the database is out. A recovery hold that was already read still refuses the call.
   - `wrapToolsWithDeadline` is the outermost wrapper of `bash`, `squad_bash`, `read`, `write`
@@ -694,8 +694,8 @@ The current repository has these distinct lifetime controls:
     moment the tool starts, so the hold check and a retry delay before it cost it nothing.
 - Saving a session message has a two-minute deadline (`PERSISTENCE_TASK_DEADLINE_MS`), so one
   lost save cannot keep a finished run active. A tool result whose save fails is written once
-  more, and a message row that is saved late still gets the results that came in meanwhile. A run whose saved tool call still has no result
-  far past all of these limits is reported by the
+  more, and a message row that is saved late still gets the results that came in meanwhile. A
+  run whose saved tool call still has no result far past all of these limits is reported by the
   [squad stall alert](fleet-stall-alerts.md#stuck-tool-calls).
 - `SandboxClient.bash` uses an explicit cancellation signal, not its unary RPC
   deadline (normally 30 seconds). It incrementally decodes SSE lines and requires a

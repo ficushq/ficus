@@ -20,9 +20,9 @@ import { toolReplay } from './metadata'
 const log = createLogger('tool-deadline')
 
 /**
- * Time on top of a tool's own limit. Longer than every bounded step around the command together
- * (accounting before and after, the box's reply margin, cleanup), so those report first and this
- * one only fires when a step has no answer and no deadline.
+ * Time on top of a tool's own limit, counted from the start of the tool. Longer than every bounded
+ * step after that together (the box's reply margin, cleanup, the outage check, accounting), so those
+ * report first and this one only fires when a step has no answer and no deadline.
  */
 export const TOOL_DEADLINE_MARGIN_MS = 3 * 60_000
 
@@ -33,7 +33,10 @@ export const FILE_TOOL_LIMIT_MS = 2 * 60_000
 export function toolTimeLimitMs(toolName: string, params: unknown): number | undefined {
   if (toolName === 'bash' || toolName === 'squad_bash') {
     const timeout = (params as { timeout?: unknown } | null | undefined)?.timeout
-    return normalizeBashTimeoutSeconds(typeof timeout === 'number' ? timeout : undefined) * 1000
+    // A model may send the number as text. Pi converts it before the tool runs, but the saved call
+    // that the stall check reads keeps what the model sent.
+    const seconds = typeof timeout === 'string' && timeout.trim() ? Number(timeout) : timeout
+    return normalizeBashTimeoutSeconds(typeof seconds === 'number' ? seconds : undefined) * 1000
   }
   if (toolName === 'read' || toolName === 'write' || toolName === 'edit') return FILE_TOOL_LIMIT_MS
   return undefined

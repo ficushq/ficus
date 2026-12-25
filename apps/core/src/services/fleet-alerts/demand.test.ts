@@ -1239,6 +1239,15 @@ describe('actionable squad demand', () => {
       })
     })
 
+    test('is not hidden by a work stream of the same agent that only just became ready', async () => {
+      await addWorkStream({ agentIds: [liveTargetAgentId], createdAt: at(10) })
+      await addRunningCall({})
+      expect(await snapshot()).toMatchObject({
+        unservedSince: at(550),
+        stalled: [{ agentId: liveTargetAgentId, since: at(550), toolName: 'squad_bash' }],
+      })
+    })
+
     test('does not include an answered call, a long command within its hour, or a run resumed since', async () => {
       await addRunningCall({ result: 'done' })
       expect((await snapshot()).count).toBe(0)

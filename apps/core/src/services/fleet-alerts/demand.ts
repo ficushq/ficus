@@ -489,10 +489,11 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
       if (unserved.length) streamClocks.set(stream, Math.min(...unserved))
     }
     // A run stuck in a tool call still looks busy to every other source, and an agent without a stream
-    // has no other source at all. Count it unless its stream is already demand.
+    // has no other source at all. Count it unless its stream is already listed as stalled.
     const overdue = overdueCalls.filter((call) => call.squadId === row.squadId)
     const overdueAlone = overdue.filter(
-      (call) => !waiting.some((item) => item.workStreamId && item.agentId === call.agentId)
+      (call) =>
+        !waiting.some((item) => item.workStreamId && item.agentId === call.agentId && item.since <= stalledCutoff)
     )
     const streams = [...streamClocks.keys()]
     const dates = [
