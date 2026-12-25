@@ -1412,19 +1412,35 @@ jobs:
           version=$(dpkg-query -W -f='${Version}' docker-ce)
           sudo timeout --kill-after=15s 180s apt-get update -qq
           sudo env DEBIAN_FRONTEND=noninteractive timeout --kill-after=15s 180s \
-            apt-get install -y -qq --no-install-recommends "docker-ce-rootless-extras=$version" uidmap slirp4netns dbus-user-session openssh-server postgresql
+            apt-get install -y -qq --no-install-recommends "docker-ce-rootless-extras=$version" uidmap slirp4netns dbus-user-session openssh-server postgresql tmux
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Write the monitor commands Core runs in a box
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/box-monitor" node_modules/@ficus
+          # The one package the launcher imports; no install needed.
+          ln -s ../../packages/shared node_modules/@ficus/shared
+          bun scripts/machine/box-cgroup-monitor.ts "$RUNNER_TEMP/box-monitor"
       - name: Prove real daemon, shim and payload ancestry across recreation
+        env:
+          FICUS_CI_MONITOR_DIR: ${{ runner.temp }}/box-monitor
         run: |
           set -euo pipefail
           status=0
           out=$(sudo env FICUS_TEST_DISPOSABLE_SYSTEMD=1 \
             "GITHUB_ACTIONS=$GITHUB_ACTIONS" "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" \
             "GITHUB_RUN_ID=$GITHUB_RUN_ID" "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
+            "FICUS_CI_MONITOR_DIR=${FICUS_CI_MONITOR_DIR:-}" \
             timeout --kill-after=90s 10m bash scripts/machine/box-cgroup.integration.sh 2>&1) || status=$?
           printf '%s\n' "$out"
           if (( status != 0 )); then
             # Keep the last (failed) provision record complete; earlier success
-            # records remain in job output. Its 160 KiB budget also fits the 1 MiB
+            # records remain in job output. Its 224 KiB budget also fits the 1 MiB
             # summary ceiling after HTML escaping. Before-provision failures
             # have no record, so retain their original fixture diagnostics.
             diagnostic=$(printf '%s\n' "$out" | awk '
@@ -1446,6 +1462,7 @@ jobs:
           grep -Fxq '5 real rootless containment phases passed' <<<"$out"
           grep -Fxq '1 killed-daemon recovery phase passed' <<<"$out"
           grep -Fxq '1 private tmp phase passed' <<<"$out"
+          grep -Fxq '1 tmux scope phase passed' <<<"$out"
 
   # Managed BigBrain containment on a DISPOSABLE runner (never a shared or production host):
   # real toolkit install, root launcher, two vaults with their own accounts, loop mounts,

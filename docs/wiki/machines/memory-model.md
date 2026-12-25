@@ -135,9 +135,11 @@ What can be killed, and what never is:
   boxes). A launcher therefore cannot find `workload/` from its own cgroup, so
   `ficus_tmux_new` resolves it in the creating command (still in its
   `inv-<id>` leaf), passes it to the session as `FICUS_WORKLOAD_DIR`, and
-  moves the pane back. Before this, every squad box ran its apps' launchers
-  and commands together in tmux's scope with no leaf, so one memory kill took
-  both and nothing was recorded. A managed app reports whether its leaf was
+  moves the pane back. Helpers the launcher started before that stay in the
+  scope (a monitor's log writer and watchdog); see
+  [tmux scopes](runtime-provisioning.md#private-tmp-per-box). Before this, every
+  squad box ran its apps' launchers and commands together in tmux's scope with
+  no leaf, so one memory kill took both and nothing was recorded. A managed app reports whether its leaf was
   created (`memoryGroup` on the app: `isolated`, or `unavailable` with the
   reason) instead of skipping it silently.
 - **A user-mode box's rootless Docker:** `ficus-docker.slice` (dockerd and

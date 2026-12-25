@@ -463,6 +463,8 @@ case "$verb" in
         rm -rf "$STUB_R/sys/fs/cgroup/ficus.slice/ficus-box.slice/$u" ;;
       esac
     done
+    # What ends together with the box server, as a test describes it.
+    case "$units" in *" ficus-sandbox-server.service"*) [ ! -f "$STUB_R/fakedb/on-server-stop" ] || . "$STUB_R/fakedb/on-server-stop" ;; esac
     case "$units" in *" docker.service"*) [ ! -f "$STUB_R/fakedb/fail-docker-stop" ] || exit 94 ;; esac
     case "$units" in *" docker.service"*) rm -f "$STUB_R/fakedb/active-docker.service" ;; esac
     case "$units" in *" user@1001.service"*)
@@ -2239,6 +2241,67 @@ d /var/lib/ficus/box-tmp/${BOX}/var-tmp 1777 root root -"
   expect_eq 'existing box: a transient timer, which a restart would lose, delays it' \
     "$PROV_RC $(manager_starts) $(tmp_state)" '0 0 waiting running=run-1.timer count=1'
   rm -rf "${R}"
+
+  # tmux puts each pane into a scope outside the server's unit. Whether one ends
+  # with the server, as a reprovision's restart would end it, is found out by
+  # stopping the server first. Real tmux and a real monitor: box-cgroup.integration.sh.
+  TMUX_SCOPE=app.slice/tmux-spawn-199fd2ae-5212-400e-a575-861206bd5e35.scope
+  SERVER_CG=app.slice/ficus-sandbox-server.service
+  REAL_TARGET="${TARGET}"
+  tmux_box() { # OTHER RUNNING UNIT...
+    local work
+    TARGET="${REAL_TARGET}"
+    legacy_box
+    TARGET="${R}/short-waits.sh"
+    sed -E 's/^(BOX_SERVER_STOP_SECONDS|BOX_TMUX_SCOPE_SECONDS)=.*/\1=1/' "${REAL_TARGET}" >"${TARGET}"
+    for work in "${TMUX_SCOPE}" "${SERVER_CG}" "$@"; do
+      mkdir -p "${R}/${MANAGER_CG}/${work}"
+      printf 'populated 1\n' >"${R}/${MANAGER_CG}/${work}/cgroup.events"
+    done
+    printf 'echo "populated 0" >"$STUB_R/%s/cgroup.events"\n' "${MANAGER_CG}/${SERVER_CG}" >"${R}/fakedb/on-server-stop"
+  }
+  stops() { grep -E '^systemctl (--user )?(stop|start) .*(ficus-sandbox-server|user@1001)' "${R}/calls.log" | grep -vF 'start user@1001.service' | sed -E 's/^systemctl (--user )?//; s/ficus-sandbox-server/server/g' | paste -sd'|' -; }
+  expect_eq 'tmux scopes: the test shortens both waits' \
+    "$(grep -cE '^(BOX_SERVER_STOP_SECONDS|BOX_TMUX_SCOPE_SECONDS)=[0-9]+$' "${REAL_TARGET}")" 2
+
+  tmux_box
+  printf 'echo "populated 0" >"$STUB_R/%s/cgroup.events"\n' "${MANAGER_CG}/${TMUX_SCOPE}" >>"${R}/fakedb/on-server-stop"
+  user_provision
+  expect_eq 'tmux scope that ends with the server: the box converts' \
+    "$PROV_RC $(manager_starts) $(manager_tmp) $(tmp_state)" "0 1 ${R}/var/lib/ficus/box-tmp/${BOX}/tmp private"
+  expect_eq 'tmux scope that ends with the server: socket and server stop before the manager' \
+    "$(stops)" 'stop --no-block server.socket server-proxy.service server.service|stop user@1001.service|start server.socket'
+  rm -rf "${R}"
+
+  tmux_box
+  user_provision
+  expect_eq 'tmux scope that outlives the server: the box waits for it, manager untouched' \
+    "$PROV_RC $(manager_starts) $(manager_tmp) $(tmp_state)" "0 0 ${R}/tmp waiting running=${TMUX_SCOPE##*/} count=1"
+  expect_eq 'tmux scope that outlives the server: the box is reachable again' \
+    "$(grep -c '^systemctl --user start ficus-sandbox-server.socket$' "${R}/calls.log")" 2
+  user_provision --defer-socket-start
+  expect_eq 'tmux scope that outlives the server: a socket Core holds closed stays closed' \
+    "$(grep -c '^systemctl --user start ficus-sandbox-server.socket$' "${R}/calls.log")" 0
+  rm -rf "${R}"
+
+  # The server did not stop in time, so nothing is known about the scope.
+  tmux_box
+  rm "${R}/fakedb/on-server-stop"
+  user_provision
+  expect_eq 'tmux scope, server still stopping: the box waits' \
+    "$PROV_RC $(manager_starts) $(tmp_state)" '0 0 waiting running=unknown count=1'
+  rm -rf "${R}"
+
+  # Other work makes the box wait in any case: its server is not stopped to ask
+  # about tmux, and the line names what it really waits for.
+  for work in ficus.slice/ficus-docker.slice/docker-c1.scope app.slice/tmux-spawn-mine.scope app.slice/my-app.service; do
+    tmux_box "${work}"
+    user_provision
+    expect_eq "tmux scope beside ${work##*/}: waits for that alone, and stops nothing" \
+      "$PROV_RC $(manager_starts) $(tmp_state) $(stops)" "0 0 waiting running=${work##*/} count=1 start server.socket"
+    rm -rf "${R}"
+  done
+  TARGET="${REAL_TARGET}"
 
   # Settings this host refuses, or ignores with a warning, are found on the
   # throwaway unit: no box unit keeps them, and the running manager is not
