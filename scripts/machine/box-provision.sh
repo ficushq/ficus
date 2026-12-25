@@ -889,8 +889,12 @@ close_shared_tmp_entries() {
     [ -d "${FICUS_HOST_ROOT}${dir}" ] && dirs+=("${FICUS_HOST_ROOT}${dir}")
   done
   [ "${#dirs[@]}" -gt 0 ] && uid="$(box_uid)" || return 0
-  run_as_box find "${dirs[@]}" -mindepth 1 -maxdepth 1 -uid "${uid}" \
-    ! -type l -perm /077 -exec chmod go-rwx -- {} + >/dev/null 2>&1 || true
+  # From /: find -exec returns to the directory it started in, and the box user
+  # cannot enter root's home, where an SSH login starts.
+  (cd / && run_as_box find "${dirs[@]}" -mindepth 1 -maxdepth 1 -uid "${uid}" \
+    ! -type l -perm /077 -exec chmod go-rwx -- {} +) >/dev/null ||
+    echo "box-provision.sh: NOTE could not close every old file of ${UNIX_USER} in the shared /tmp" >&2
+  return 0
 }
 
 # --- systemd-oomd backstop ----------------------------------------------------

@@ -28,6 +28,8 @@ for tool in dockerd-rootless-setuptool.sh docker rootlesskit newuidmap slirp4net
 TARGET="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/box-provision.sh"
 TRACE="${TARGET%/*}/box-provision-ci-trace.sh"
 CAPTURE="${TARGET%/*}/box-provision-ci-capture.sh"
+# Where Core's SSH commands start as root: a directory no box user can enter.
+cd /root
 BOX="box_$(printf '%s' "${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}-${RANDOM}" | sha256sum | cut -c1-12)"
 if id -u "$BOX" >/dev/null 2>&1; then exit 2; fi
 OTHER="box_$(printf '%s' "$BOX-other" | sha256sum | cut -c1-12)"
@@ -102,6 +104,9 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
+# A command that fails without a message (a timeout, say) still names its line.
+set -E
+trap 'echo "Fixture command failed: line $LINENO, status $?" >&2' ERR
 trap 'exit 130' INT
 trap 'exit 143' TERM
 owned=true
@@ -340,14 +345,22 @@ assert_killed_daemon_recovery() {
 # replace what the other keeps in the world-writable directories, by the
 # literal path. BOX runs in its user manager, OTHER in its own system unit.
 SHARED_DIRS='/tmp /var/tmp /dev/shm /run/lock'
-in_box() { # SCRIPT: a command of BOX, started by its manager like its server
-  timeout --kill-after=5s 60s runuser -u "$BOX" -- env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" \
-    systemd-run --user --quiet --pipe --wait --collect -E "DOCKER_HOST=unix:///run/user/$uid/docker.sock" \
-    -E "HOME=/home/$BOX" -E "DOCKER_CONFIG=/home/$BOX/.docker" -E DOCKER_CONTEXT= /bin/bash -c "$1"
+in_box() { # SCRIPT: as BOX, inside the namespaces of a process its manager started
+  local pid
+  pid="$(userctl show -p MainPID --value ficus-ci-tmp.service)"
+  if [ "$pid" = 0 ]; then
+    # Type=exec: started only once the process is inside its namespaces.
+    timeout --kill-after=5s 30s runuser -u "$BOX" -- env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" \
+      systemd-run --user --quiet --collect --unit ficus-ci-tmp -p Type=exec /bin/sleep 600
+    pid="$(userctl show -p MainPID --value ficus-ci-tmp.service)"
+  fi
+  timeout --kill-after=5s 60s nsenter --mount --ipc --target "$pid" runuser -u "$BOX" -- \
+    env -u DOCKER_CONTEXT "HOME=/home/$BOX" "DOCKER_CONFIG=/home/$BOX/.docker" \
+    "DOCKER_HOST=unix:///run/user/$uid/docker.sock" /bin/bash -c "$1" </dev/null
 }
 in_other() { # SCRIPT: as OTHER, inside the namespaces of its running unit
   timeout --kill-after=5s 60s nsenter --mount --ipc --target "$(systemctl show -p MainPID --value "ficus-box-$OTHER.service")" \
-    runuser -u "$OTHER" -- /bin/bash -c "$1"
+    runuser -u "$OTHER" -- /bin/bash -c "$1" </dev/null
 }
 assert_private_tmp() {
   local dir manager out old=/tmp/ficus-ci-old-file kept
@@ -417,6 +430,7 @@ assert_private_tmp() {
   bash "$TARGET" --unix-user "$OTHER" --remove
   check 'removal deletes only that box' "$(ls /var/lib/ficus/box-tmp)" "$BOX"
   rm -rf -- "/etc/systemd/system/ficus-box-$OTHER.service.d"
+  userctl stop ficus-ci-tmp.service
   echo 'PASS private tmp'
 }
 
