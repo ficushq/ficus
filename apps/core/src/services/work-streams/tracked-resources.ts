@@ -22,7 +22,7 @@ import { db, squads, workStreams, workStreamFlowRuns, integrationOutputEvents, t
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { codeHostingRegistry } from '../integrations/code-hosting'
 import { subscriptionTargetsResource, trackedResourceRegistry } from '../integrations/tracked-resources'
-import { isOutputEventAuthorizedForSquad, reconcileOutputDeliveries } from '../integrations/outputs/runtime'
+import { isOutputEventAuthorizedForSquad, reconcileOutputDeliveriesSafely } from '../integrations/outputs/runtime'
 import { integrationOutputRegistry } from '../integrations/outputs/registry'
 import { eventTrackedResource, type TrackedTarget } from '../integrations/outputs/tracked-match'
 import { deliveryView } from './delivery-pull-requests'
@@ -343,7 +343,7 @@ async function withLockedStream<T>(
   })
   if (changed) {
     eventEmitter.emit('workStream.updated', { workStreamId: streamId, squadId })
-    await reconcileOutputDeliveries(streamId)
+    await reconcileOutputDeliveriesSafely(streamId)
   }
   return value
 }

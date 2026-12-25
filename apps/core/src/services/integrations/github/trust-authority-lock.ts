@@ -2,6 +2,14 @@ import { sql } from 'drizzle-orm'
 import { db, transactionInTurn, type DbTx } from '../../../db'
 
 /**
+ * How long a holder may wait for one row lock. The watchdog ends a silent holder after 25 s by closing
+ * its connection, but Postgres does not notice that while the statement waits: the session keeps the
+ * authority lock until the row is free, so everyone behind it is held up and ended in turn. Postgres
+ * itself ends this wait earlier, which rolls back and frees the authority lock at once.
+ */
+export const AUTHORITY_ROW_LOCK_TIMEOUT_MS = 20_000
+
+/**
  * Serializes infrequent human trust and API RBAC writes, including links whose
  * subjects do not yet appear in the dynamic-trust scan. Always acquire BEFORE
  * user/proof/trust row locks; transaction-scoped, with no provider I/O inside.
@@ -16,11 +24,18 @@ import { db, transactionInTurn, type DbTx } from '../../../db'
  * for a second one can wait for ever: Postgres sees no deadlock, and the whole process stalls until
  * the liveness watchdog destroys the pool (2026-12-25).
  *
+ * A holder can fail at any statement: the database, {@link AUTHORITY_ROW_LOCK_TIMEOUT_MS} or the
+ * watchdog may end it. So every caller either reports the failure or leaves something durable that a
+ * later pass picks up. See "Work under the GitHub authority lock" in docs/wiki/database.md.
+ *
  * A transaction that takes this lock first should be opened with
  * {@link gitHubAuthorityTransaction}, so that it waits its turn without a connection.
  */
 export async function lockGitHubTrustAuthority(tx: DbTx): Promise<void> {
-  await tx.execute(sql`SELECT pg_advisory_xact_lock(438, 5)`)
+  // Evaluated from left to right: the limit is for what the holder waits for, not for its turn.
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(438, 5), set_config('lock_timeout', ${String(AUTHORITY_ROW_LOCK_TIMEOUT_MS)}, true)`
+  )
 }
 
 /**

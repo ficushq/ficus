@@ -204,8 +204,8 @@ export async function applyDecision(id: string, attemptId: number, reply: Workfl
   await finishDecidedDeliverable(id, applied.state, applied.version)
   const { deliverFlow } = await import('./execution')
   await deliverFlow(id)
-  const { reconcileOutputDeliveries } = await import('../integrations/outputs/runtime')
-  await reconcileOutputDeliveries(id)
+  const { reconcileOutputDeliveriesSafely } = await import('../integrations/outputs/runtime')
+  await reconcileOutputDeliveriesSafely(id)
   eventEmitter.emit('workStream.updated', { workStreamId: id, squadId: applied.stream.squadId })
   return true
 }

@@ -70,6 +70,33 @@ opened the transaction, its age, and how many callers wait. It never logs parame
 a pooler, a caller that waits for one of the pooler's server connections counts as waiting when it
 opens a transaction, and as a query on a connection otherwise.
 
+### Work under the GitHub authority lock
+
+Closing a connection does not end a statement that Postgres is still waiting on: the session keeps its
+locks until the row it waits for is free. So whoever takes the authority lock also gets a `lock_timeout`
+of 20 s (`AUTHORITY_ROW_LOCK_TIMEOUT_MS`), shorter than the watchdog's 25 s. A holder stuck behind a
+busy row fails by itself, rolls back and frees the lock at once.
+
+Any of these transactions can therefore be ended, and nothing may be lost when it is:
+
+| Transaction                                                       | When it is ended                                                                           |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Preparing, binding and routing an event, rules, notices to agents | The stored event stays unmatched; the worker's 15 s tick runs it again                     |
+| Feedback already captured as releasable                           | The release pass picks the revision up, after its 60 s lease when it held one              |
+| Handing a delivery to its recipients                              | The delivery stays `pending` or `queued`; the same tick runs it again                      |
+| Settling a feedback screen                                        | Its lease expires and it is asked again; after the last attempt it stays held for a person |
+| Withholding feedback whose author lost trust                      | Every delivery checks trust again, so nothing gets out; the next pass withholds it         |
+| A person's change to trust, users or roles                        | Rolled back, and the request answers with an error                                         |
+
+Repeating is safe because every effect has its own key: one delivery per event, stream and subscription,
+one trigger run per rule and resource, one inbox row per idempotency key, one chat receipt per message.
+
+When you add a step after one of these transactions commits, ask what a retry sees. A step that only runs
+because the commit just happened (such as routing earlier comments to a newly bound stream) needs a
+record of what is still owed, written in that transaction. Work whose own change has committed uses
+`reconcileOutputDeliveriesSafely`, so a failed delivery pass is not reported as a failed change.
+`test-utils/end-stalled-turn.ts` ends a transaction the way the watchdog does.
+
 ### `createPostgresConnection(url, options)`
 
 Every postgres connection in the codebase goes through this function. It wraps the `postgres` (postgres.js) driver and automatically configures SSL for AWS RDS:

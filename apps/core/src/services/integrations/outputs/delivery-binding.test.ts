@@ -26,6 +26,7 @@ import * as githubConnection from '../github/resolve-connection'
 import type { VerifiedIngressEvent } from '../types'
 import type { IntegrationOutputAuthority } from './types'
 import { publishIntegrationOutputs } from './runtime'
+import { endTurnWaitingForRow, retryUnmatchedOutputs } from '../../../test-utils/end-stalled-turn'
 import { githubOutputAdapter } from './github'
 import { changeRequestHeadFromFact, matchStreamBranch } from './delivery-binding'
 import { recordChangeRequestBinding } from '../../work-streams/change-request-binding'
@@ -328,6 +329,75 @@ describe('binding a delivery pull request when it is observed', () => {
     // Redelivery stays idempotent: one delivery per event and subscription.
     await publish(event)
     expect(await routed(id)).toEqual(['code-host-comment', 'code-host-updated'])
+  })
+
+  test('a comment that arrived before the binding is still routed when the pass that bound it was ended', async () => {
+    const id = await create('work/comment-then-ended')
+    const other = await create('work/comment-then-ended-other')
+    await publish(commented(131))
+    const event = opened(pull(131, { head: 'work/comment-then-ended' }))
+    // Routing visits every followed stream, so a busy row of an unrelated one stops it after the binding.
+    const ended = await endTurnWaitingForRow(sql`select 1 from work_streams where id = ${other} for update`, () =>
+      publish(event)
+    )
+    expect(ended.status).toBe('rejected')
+    expect(await boundNumber(id)).toBe(131)
+    expect(await routed(id)).not.toContain('code-host-comment')
+    await retryUnmatchedOutputs()
+    expect(await routed(id)).toEqual(['code-host-comment', 'code-host-updated'])
+    await retryUnmatchedOutputs()
+    expect(await routed(id)).toEqual(['code-host-comment', 'code-host-updated'])
+    expect(
+      await db
+        .select({ id: integrationOutputEvents.id })
+        .from(integrationOutputEvents)
+        .where(
+          sql`${integrationOutputEvents.fact}->>'resourceKey' = ${`${repository}#131`} and (${integrationOutputEvents.matchedAt} is null or ${integrationOutputEvents.lastErrorCode} is not null)`
+        )
+    ).toEqual([])
+  })
+
+  test('a new head reaches the streams stacked on it when the first pass was ended, never an older one', async () => {
+    const dependency = await create('work/stacked-base', { changeRequest: 132 })
+    const dependent = await create('work/stacked-top')
+    await db
+      .update(workStreams)
+      .set({
+        dependsOn: [dependency],
+        dependencyEdges: {
+          [dependency]: {
+            condition: 'ready',
+            readyUnlockedAt: new Date().toISOString(),
+            stack: {
+              mode: 'stacked',
+              decidedAt: new Date().toISOString(),
+              branch: 'work/stacked-base',
+              headSha: 'a'.repeat(40),
+            },
+          },
+        },
+      })
+      .where(eq(workStreams.id, dependent))
+    const observed = async () => {
+      const [row] = await db.select().from(workStreams).where(eq(workStreams.id, dependent))
+      return row!.dependencyEdges![dependency]!.stack!.observedHeadSha
+    }
+    const pushed = (sha: string) => {
+      const pr = pull(132, { head: 'work/stacked-base' })
+      return opened({ ...pr, head: { ...pr.head, sha } }, 'synchronize')
+    }
+    const endPublishing = (sha: string) =>
+      endTurnWaitingForRow(sql`select 1 from squads where id = ${squadId} for update`, () => publish(pushed(sha)))
+
+    expect((await endPublishing('b'.repeat(40))).status).toBe('rejected')
+    expect(await observed()).toBeUndefined()
+    await retryUnmatchedOutputs()
+    expect(await observed()).toBe('b'.repeat(40))
+
+    expect((await endPublishing('c'.repeat(40))).status).toBe('rejected')
+    await publish(pushed('d'.repeat(40)))
+    await retryUnmatchedOutputs()
+    expect(await observed()).toBe('d'.repeat(40))
   })
 
   test('an existing binding is never overwritten by another pull request from the branch', async () => {

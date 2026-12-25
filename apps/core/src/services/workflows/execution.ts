@@ -679,8 +679,8 @@ export async function ensureFlowDispatch(id: string): Promise<boolean> {
   // A review that just opened (or whose head moved) gets its Changes snapshot.
   ensureReviewChangesInBackground(id)
   await deliverFlow(id)
-  const { reconcileOutputDeliveries } = await import('../integrations/outputs/runtime')
-  await reconcileOutputDeliveries(id)
+  const { reconcileOutputDeliveriesSafely } = await import('../integrations/outputs/runtime')
+  await reconcileOutputDeliveriesSafely(id)
   return true
 }
 
@@ -1227,8 +1227,8 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
     await promoteEligibleQueuedStreams(streamBefore.squadId)
   }
   await deliverFlow(id)
-  const { reconcileOutputDeliveries } = await import('../integrations/outputs/runtime')
-  await reconcileOutputDeliveries(id)
+  const { reconcileOutputDeliveriesSafely } = await import('../integrations/outputs/runtime')
+  await reconcileOutputDeliveriesSafely(id)
   eventEmitter.emit('workStream.updated', { workStreamId: id, squadId: streamBefore.squadId })
   // An agent that recorded its result on parked work is told plainly that nothing follows yet.
   if (

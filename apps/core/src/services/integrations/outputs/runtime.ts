@@ -119,6 +119,16 @@ const SKIPPED_DELIVERY_REASONS = [
   SUPPRESSED_DELIVERY_REASON,
 ]
 
+/**
+ * Error code of an event that bound its pull request to the named work stream and has not routed the
+ * earlier feedback on it yet. Written with the binding: a retry finds the stream bound already, so
+ * nothing else would say that this step is still owed.
+ */
+const EARLIER_EVENTS_PENDING = 'earlier_events_pending:'
+/** Record a failure without losing {@link EARLIER_EVENTS_PENDING}. */
+const errorCodeKeepingPending = (code: string | null) =>
+  sql`CASE WHEN ${integrationOutputEvents.lastErrorCode} LIKE ${`${EARLIER_EVENTS_PENDING}%`} THEN ${integrationOutputEvents.lastErrorCode} ELSE ${code}::text END`
+
 async function shouldNotifyEvent(store: Store, event: Event): Promise<boolean> {
   const adapter = integrationOutputRegistry.adapter(event.integration)
   if (!adapter?.shouldNotify || event.authority.kind !== 'connection') return true
@@ -278,7 +288,7 @@ async function recordIntegrationOutputInPass(
       throw new Error('github_output_pass_exhausted')
     await db
       .update(integrationOutputEvents)
-      .set({ fact, authority, matchedAt: null, lastErrorCode: null })
+      .set({ fact, authority, matchedAt: null, lastErrorCode: errorCodeKeepingPending(null) })
       .where(
         and(
           eq(integrationOutputEvents.id, event.id),
@@ -311,18 +321,7 @@ export async function publishIntegrationOutput(
   } catch (error) {
     triggerError = error
   }
-  // Before routing settles the event: streams built on a pull request's branch hear about its new
-  // head whether or not that pull request's own flow follows code-host changes.
-  if (!event.matchedAt && event.fact.output === 'pull_request.updated') {
-    try {
-      const { recordDependencyHeadFromEvent } = await import('../../work-streams/dependency-stacking')
-      await recordDependencyHeadFromEvent(event, (squadId) =>
-        authorized(db, event.integration, event.authority, squadId)
-      )
-    } catch (error) {
-      log.warn(`Failed to record a new branch head from event ${event.id}:`, error)
-    }
-  }
+  await recordNewDependencyHead(event)
   const bound = await matchOutputEvent(event)
   const deliveries = await db
     .select({ id: integrationOutputDeliveries.workStreamId })
@@ -339,11 +338,42 @@ export async function publishIntegrationOutput(
   if (triggerError) {
     await db
       .update(integrationOutputEvents)
-      .set({ lastErrorCode: 'trigger_routing_failed' })
+      .set({ lastErrorCode: errorCodeKeepingPending('trigger_routing_failed') })
       .where(eq(integrationOutputEvents.id, event.id))
     throw triggerError
   }
   return event.id
+}
+
+/**
+ * Before routing settles the event: streams built on a pull request's branch hear about its new
+ * head whether or not that pull request's own flow follows code-host changes.
+ */
+async function recordNewDependencyHead(event: Event) {
+  const head = (event.fact.data.pullRequest as { headSha?: unknown } | undefined)?.headSha
+  if (event.matchedAt || event.fact.output !== 'pull_request.updated' || typeof head !== 'string') return
+  try {
+    // A retry can run after the next push was handled; it must not put the older head back.
+    const [later] = await db
+      .select({ id: integrationOutputEvents.id })
+      .from(integrationOutputEvents)
+      .where(
+        and(
+          eq(integrationOutputEvents.integration, event.integration),
+          sql`${integrationOutputEvents.fact}->>'resourceKey' = ${event.fact.resourceKey}`,
+          sql`${integrationOutputEvents.fact}->>'output' = 'pull_request.updated'`,
+          sql`${integrationOutputEvents.authority} = ${JSON.stringify(event.authority)}::jsonb`,
+          sql`${integrationOutputEvents.fact}->'data'->'pullRequest'->>'headSha' <> ${head}`,
+          gt(integrationOutputEvents.createdAt, event.createdAt)
+        )
+      )
+      .limit(1)
+    if (later) return
+    const { recordDependencyHeadFromEvent } = await import('../../work-streams/dependency-stacking')
+    await recordDependencyHeadFromEvent(event, (squadId) => authorized(db, event.integration, event.authority, squadId))
+  } catch (error) {
+    log.warn(`Failed to record a new branch head from event ${event.id}:`, error)
+  }
 }
 
 function adapterShouldRefine(integration: string, current: IntegrationOutputFact, incoming: IntegrationOutputFact) {
@@ -369,14 +399,30 @@ async function matchOutputEvent(event: Event): Promise<string[]> {
           await lockGitHubOutputAuthority(tx, event)
           return isGitHubOutputAdmitted(tx, event)
         }
-      : undefined
+      : undefined,
+    async (tx, workStreamId) => {
+      await tx
+        .update(integrationOutputEvents)
+        .set({ lastErrorCode: `${EARLIER_EVENTS_PENDING}${workStreamId}` })
+        .where(eq(integrationOutputEvents.id, event.id))
+    }
   )
   if (await shouldNotifyEvent(db, event)) await routeOutputEvent(event)
   else await recordSkippedOutputDeliveries(event)
   // Feedback on the pull request that arrived before it was bound (for example a comment
   // delivered ahead of the opened event) was not routed then; route it to the newly bound stream.
-  for (const id of bound) await routeEarlierResourceEvents(event, id)
-  return bound
+  // A pass that bound it and then failed left the stream's ID on the event.
+  const owed = bound.length ? bound : await pendingEarlierEvents(event.id)
+  for (const id of owed) await routeEarlierResourceEvents(event, id)
+  return owed
+}
+
+async function pendingEarlierEvents(eventId: string): Promise<string[]> {
+  const [row] = await db
+    .select({ code: integrationOutputEvents.lastErrorCode })
+    .from(integrationOutputEvents)
+    .where(eq(integrationOutputEvents.id, eventId))
+  return row?.code?.startsWith(EARLIER_EVENTS_PENDING) ? [row.code.slice(EARLIER_EVENTS_PENDING.length)] : []
 }
 
 async function routeEarlierResourceEvents(event: Event, workStreamId: string) {
@@ -388,8 +434,10 @@ async function routeEarlierResourceEventsInPass(event: Event, workStreamId: stri
     .from(workStreamFlowRuns)
     .where(eq(workStreamFlowRuns.workStreamId, workStreamId))
   if (!run) return
-  const limit = event.integration === 'github' ? reserveGitHubLookahead(25) : 100
-  if (!limit) return
+  const wanted = event.integration === 'github' ? 25 : 100
+  const limit = event.integration === 'github' ? reserveGitHubLookahead(wanted) : wanted
+  // A retry shares its pass with other events. Fail, so that a later pass does what is still owed.
+  if (!limit) throw new Error('github_output_pass_exhausted')
   const earlier = await db
     .select({ id: integrationOutputEvents.id })
     .from(integrationOutputEvents)
@@ -414,6 +462,7 @@ async function routeEarlierResourceEventsInPass(event: Event, workStreamId: stri
     if (event.integration === 'github') await withGitHubCandidate(process, undefined)
     else await process()
   }
+  if (limit < wanted && earlier.length === limit) throw new Error('github_output_pass_exhausted')
 }
 
 async function routeOutputEvent(event: Event, only?: string[]) {
@@ -689,6 +738,18 @@ async function hasLaterChecksHead(store: Store, event: Event) {
 
 export async function reconcileOutputDeliveries(workStreamId: string) {
   return withGitHubOutputPass(() => reconcileOutputDeliveriesInPass(workStreamId))
+}
+
+/**
+ * For callers whose own change has committed: a failed delivery pass must not make them report that
+ * change as failed. The deliveries stay pending, and the worker's next tick runs the pass again.
+ */
+export async function reconcileOutputDeliveriesSafely(workStreamId: string): Promise<void> {
+  try {
+    await reconcileOutputDeliveries(workStreamId)
+  } catch (error) {
+    log.warn(`Event delivery deferred for ${workStreamId}`, error)
+  }
 }
 
 /** A delivery's inbox row for one recipient, prepared but not yet accepted. */
@@ -1335,12 +1396,13 @@ async function reconcileUnmatchedOutputsInPass() {
         if (outcome.kind !== 'ready') return
         const event = outcome.event
         await applyOutputTriggers(event)
+        await recordNewDependencyHead(event)
         for (const id of await matchOutputEvent(event)) await reconcileOutputDeliveries(id)
         await finalizeOutputRouting(event)
       } catch {
         await db
           .update(integrationOutputEvents)
-          .set({ lastErrorCode: 'output_routing_failed' })
+          .set({ lastErrorCode: errorCodeKeepingPending('output_routing_failed') })
           .where(eq(integrationOutputEvents.id, source.id))
       }
     }

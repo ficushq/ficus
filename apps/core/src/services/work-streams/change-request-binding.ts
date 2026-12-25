@@ -45,7 +45,8 @@ export function changeRequestBindingMetadata(
  * replaced) exactly like a canonical one. Which pull request may replace it is the caller's
  * policy (`mayReplaceSettled`).
  *
- * `admit` runs first in the transaction and can veto the write (event admission).
+ * `admit` runs first in the transaction and can veto the write (event admission). `onBound` runs
+ * last, only when the binding is written.
  */
 export async function recordChangeRequestBinding(
   streamId: string,
@@ -54,10 +55,11 @@ export async function recordChangeRequestBinding(
   options: {
     stillMatches?: (metadata: unknown) => boolean
     admit?: (tx: DbTx) => Promise<boolean>
+    onBound?: (tx: DbTx) => Promise<void>
     replaceSettled?: boolean
   } = {}
 ): Promise<boolean> {
-  const { stillMatches, admit } = options
+  const { stillMatches, admit, onBound } = options
   const changed = await db.transaction(async (tx) => {
     if (admit && !(await admit(tx))) return false
     // Global lock order: squad before work stream.
@@ -89,6 +91,7 @@ export async function recordChangeRequestBinding(
         updatedAt: new Date(),
       })
       .where(eq(workStreams.id, streamId))
+    await onBound?.(tx)
     return true
   })
   // A bound delivery pull request can make this stream `ready` for its dependents.

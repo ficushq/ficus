@@ -48,6 +48,7 @@ import {
 import { lockFlowInboxDelivery } from '../../work-streams/wait-scope'
 import { CI_DRAFT_NOTICE, githubOutputAdapter } from './github'
 import { checksFact } from '../../../test-utils/github-checks'
+import { endTurnWaitingForRow, retryUnmatchedOutputs } from '../../../test-utils/end-stalled-turn'
 
 const prefix = `outputs-${randomUUID()}`
 const eventIds: string[] = []
@@ -447,6 +448,50 @@ test('an undelivered notice is dropped once a newer commit is pushed', async () 
     status: 'superseded',
     reason: 'Pull request has a newer commit',
   })
+})
+
+test('routing ended while it waits for a work stream row is done again, once', async () => {
+  const id = await create(61)
+  const event = fact(61)
+  const ended = await endTurnWaitingForRow(sql`select 1 from work_streams where id = ${id} for update`, () =>
+    publish(event)
+  )
+  expect(ended.status).toBe('rejected')
+  expect(await deliveries(id)).toEqual([])
+  for (let pass = 0; pass < 2; pass++) {
+    await retryUnmatchedOutputs()
+    await ensureFlowDispatch(id)
+    const rows = await deliveries(id)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.targets).toHaveLength(1)
+    expect(
+      await db
+        .select()
+        .from(inbox)
+        .where(sql`${inbox.metadata}->>'integrationDeliveryId' = ${rows[0]!.id}`)
+    ).toHaveLength(1)
+  }
+})
+
+test('a committed step is not reported as failed when the delivery pass after it is ended', async () => {
+  const id = await create(62, { inactive: true })
+  await publish(fact(62))
+  const run = (await getFlow(id))!
+  const advanced = await endTurnWaitingForRow(
+    sql`select 1 from integration_connections where id = ${fixtureConnectionId} for update`,
+    () =>
+      advanceFlow(
+        id,
+        { action: 'complete', expectedVersion: run.version, attemptId: 1, outcome: 'completed', evidence: 'Ready' },
+        randomUUID(),
+        { type: 'legacy' }
+      )
+  )
+  expect(advanced.status).toBe('fulfilled')
+  expect((await deliveries(id))[0]!.status).toBe('pending')
+  // What the worker's tick runs for every active flow.
+  await ensureFlowDispatch(id)
+  expect(await deliveries(id)).toMatchObject([{ status: 'queued', targets: [{ attemptId: 2 }] }])
 })
 
 test('an event does not create an inactive consumer; activation delivers to the new attempt', async () => {
@@ -1303,6 +1348,27 @@ test('failed native notifications remain retryable and reconciliation completes 
       expect(done!.lastErrorCode).toBeNull()
     } finally {
       sending.mockRestore()
+    }
+  })
+})
+
+test('a rule whose transaction is ended starts its work stream on the next pass, once', async () => {
+  await withNativeRouting(async (connectionId, managerId) => {
+    const requested = fact(63, {
+      output: 'pull_request.review_requested',
+      data: { repository: `${prefix}/repo`, pullRequest: { number: 63 }, requestedReviewer: 'ficus-bot' },
+    })
+    const ended = await endTurnWaitingForRow(
+      sql`select 1 from integration_connections where id = ${connectionId} for update`,
+      () => publishIntegrationOutput('github', requested, { kind: 'connection', connectionId, squadId })
+    )
+    expect(ended.status).toBe('rejected')
+    const started = () => db.select().from(workStreams).where(eq(workStreams.squadId, squadId))
+    expect(await started()).toEqual([])
+    for (let pass = 0; pass < 2; pass++) {
+      await retryUnmatchedOutputs()
+      expect(await started()).toHaveLength(1)
+      expect(await db.select().from(inbox).where(eq(inbox.recipientId, managerId))).toHaveLength(1)
     }
   })
 })
