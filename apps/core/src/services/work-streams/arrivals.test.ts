@@ -1,6 +1,7 @@
 // The arrivals ledger (phase 1): every path records what arrives for a live stream, active or parked;
 // the derived capacity field says which kind of waiting a stream is in; an agent's held-messages line
 // lists what is recorded for it while its stream is parked. Nothing here changes who runs.
+import { asksToMarkReady } from '../integrations/github/checks-output'
 import { afterAll, beforeAll, beforeEach, expect, spyOn, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { eq, inArray, like, sql } from 'drizzle-orm'
@@ -148,9 +149,13 @@ test('a successful CI run is recorded without asking for capacity; every other e
   expect(codeHostEventWantsCapacity({ output: 'pull_request.ci_completed', data: { state: 'failure' } })).toBe(true)
   const checks = (data: Record<string, unknown>) =>
     codeHostEventWantsCapacity({ output: 'pull_request.checks_reported', data })
-  expect(checks({ state: 'success', draft: false })).toBe(false)
   // Only the delivery participant can mark a draft ready, so a parked one is brought back for it.
-  expect(checks({ state: 'success', draft: true })).toBe(true)
+  for (const state of ['success', 'skipped'])
+    for (const draft of [true, false]) {
+      expect(checks({ state, draft })).toBe(draft)
+      // The notice asks for capacity exactly when it says why.
+      expect(asksToMarkReady({ output: 'pull_request.checks_reported', data: { state, draft } })).toBe(draft)
+    }
   for (const state of ['failure', 'cancelled', 'incomplete', 'unknown']) expect(checks({ state })).toBe(true)
   expect(codeHostEventWantsCapacity({ output: 'pull_request.reviewed', data: { state: 'approved' } })).toBe(true)
 })

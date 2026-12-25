@@ -5,7 +5,7 @@ import {
   CHECKS_REGISTER_MS,
   checksReportState,
   checksSettled,
-  EXTERNAL_CHECK_WAIT_MS,
+  STALLED_CHECK_WAIT_MS,
   readHeadChecks,
   reportChecks,
   reportUnreadableChecks,
@@ -250,6 +250,43 @@ describe('checks that do not count', () => {
   })
 })
 
+test('a failure in a run that a newer run replaced is not a failure of the commit', () => {
+  const older = job({ id: 1, name: 'title', run: 1, conclusion: 'FAILURE', done: 5 })
+  const newer = (conclusion: string) => job({ id: 2, name: 'title', run: 2, conclusion })
+  const suites = (conclusion: string) => [suite(1, 'FAILURE'), suite(2, conclusion)]
+  // GitHub may or may not still list the older job; its suite stays either way.
+  for (const contexts of [[older, newer('SUCCESS')], [newer('SUCCESS')]])
+    expect(watch().observe(12, contexts, suites('SUCCESS')).notice).toMatchObject({ state: 'success', failed: 0 })
+  const again = watch().observe(12, [older, newer('FAILURE')], suites('FAILURE')).notice
+  expect(again).toMatchObject({ state: 'failure', failed: 1 })
+  expect(again!.listed.map((check) => check.name)).toEqual(['title'])
+  // The older run never started a job, so only its suite says that it failed.
+  const fixed = watch().observe(12, [newer('SUCCESS')], [suite(1, 'STARTUP_FAILURE'), suite(2, 'SUCCESS')])
+  expect(fixed.notice).toMatchObject({ state: 'success', failed: 0 })
+  // Neither another workflow of the same name nor another event's run replaces it.
+  const named = (id: number, run: number, conclusion: string) => {
+    const other = suite(run, conclusion)
+    return { ...other, workflowRun: { ...other.workflowRun, workflow: { databaseId: id, name: 'CI' } } }
+  }
+  const twin = watch().observe(12, [newer('SUCCESS')], [named(1, 1, 'STARTUP_FAILURE'), named(2, 2, 'SUCCESS')])
+  expect(twin.notice).toMatchObject({ state: 'failure', failed: 1 })
+  const push = watch().observe(12, [newer('SUCCESS')], [suite(1, 'STARTUP_FAILURE', 'CI', 'push'), suite(2, 'SUCCESS')])
+  expect(push.notice).toMatchObject({ state: 'failure', failed: 1 })
+})
+
+test('a job that waits for a person is named as unfinished instead of holding the notice forever', () => {
+  const contexts = [
+    job({ id: 1, conclusion: 'SUCCESS' }),
+    { ...job({ id: 2, name: 'deploy preview' }), status: 'WAITING' },
+  ]
+  const pr = watch()
+  expect(pr.observe(12, contexts, [suite(1)]).notice).toBeUndefined()
+  expect(pr.observe(10 + STALLED_CHECK_WAIT_MS / MINUTE, contexts, [suite(1)]).notice).toMatchObject({
+    state: 'incomplete',
+    unfinished: ['deploy preview'],
+  })
+})
+
 test('a job that failed in an older run still counts when the newer run has no such job', () => {
   const contexts = [
     job({ id: 1, name: 'build', run: 1, conclusion: 'FAILURE' }),
@@ -282,11 +319,11 @@ test('checks from other apps count: a failed status, a running one, and one nobo
   const pr = watch()
   const waiting = [green, status('licence/cla', 'PENDING', 1)]
   expect(pr.observe(12, waiting, [suite(1, 'SUCCESS')])).toMatchObject({ idle: false })
-  const stalled = pr.observe(10 + EXTERNAL_CHECK_WAIT_MS / MINUTE, waiting, [suite(1, 'SUCCESS')])
+  const stalled = pr.observe(10 + STALLED_CHECK_WAIT_MS / MINUTE, waiting, [suite(1, 'SUCCESS')])
   expect(stalled.notice).toMatchObject({ state: 'incomplete', unfinished: ['licence/cla'], running: 1 })
   const signed = [green, status('licence/cla', 'SUCCESS', 60)]
   expect(pr.observe(62, signed, [suite(1, 'SUCCESS')]).notice).toMatchObject({ state: 'success' })
-  // A GitHub Actions job always ends, so it is waited for however long it takes.
+  // A running GitHub Actions job always ends, so it is waited for however long it takes.
   expect(watch().observe(300, [green, job({ id: 2, name: 'slow' })], [suite(1)]).notice).toBeUndefined()
 })
 

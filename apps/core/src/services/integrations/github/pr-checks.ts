@@ -90,10 +90,10 @@ const MAX_CHECK_PAGES = 5
 
 const CONTEXTS = `pageInfo { hasNextPage endCursor } nodes { __typename
   ... on CheckRun { databaseId name status conclusion detailsUrl completedAt
-    checkSuite { app { slug } workflowRun { databaseId event workflow { name } } } }
+    checkSuite { app { slug } workflowRun { databaseId event workflow { databaseId name } } } }
   ... on StatusContext { context state targetUrl createdAt } }`
 const SUITES = `pageInfo { hasNextPage endCursor } nodes { status conclusion createdAt updatedAt app { slug }
-  workflowRun { databaseId event url workflow { name } } }`
+  workflowRun { databaseId event url workflow { databaseId name } } }`
 
 // The PR head and the commit used by the rollup must agree in this same observation. The counts cover
 // the whole connection, so "something is running" never depends on paging. One GraphQL point.

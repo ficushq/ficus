@@ -13,6 +13,19 @@ export function isFailedChecksFact(fact: Pick<IntegrationOutputFact, 'output' | 
 }
 
 /**
+ * CI on a draft ended without a failure, which only marking the pull request ready follows up. That
+ * includes a draft whose checks were all skipped: some workflows run only once it is ready. The
+ * notice says so (`CI_DRAFT_NOTICE`), and it brings a parked stream back for its participant.
+ */
+export function asksToMarkReady(fact: Pick<IntegrationOutputFact, 'output' | 'data'>): boolean {
+  return (
+    fact.output === CHECKS_OUTPUT &&
+    ['success', 'skipped'].includes(String(fact.data?.state)) &&
+    fact.data.draft === true
+  )
+}
+
+/**
  * The fact behind one CI notice. Only Ficus's own poll observes the whole commit, so the event is
  * refused from any other origin, a signed webhook included.
  */

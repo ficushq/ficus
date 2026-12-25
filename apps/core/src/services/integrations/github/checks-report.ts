@@ -23,11 +23,12 @@ export const CHECKS_QUIET_MS = 60_000
 /** How long a required check may be absent before the commit is reported without it. */
 export const REQUIRED_CHECK_WAIT_MS = 15 * 60_000
 /**
- * How long another app's check may stay unfinished once everything else is. Such a check can wait for
- * a person or never be answered (a licence signature, a manual sign-off), so the commit is then
- * reported with it named as unfinished. A GitHub Actions run always ends, so it is always waited for.
+ * How long a check that may never end can stay unfinished once everything else is: another app's check
+ * (a licence signature, a manual sign-off), or a GitHub Actions job waiting for a person to approve
+ * its deployment. The commit is then reported with it named as unfinished. A GitHub Actions job that
+ * is queued or running always ends, so it is always waited for.
  */
-export const EXTERNAL_CHECK_WAIT_MS = 30 * 60_000
+export const STALLED_CHECK_WAIT_MS = 30 * 60_000
 /** A pull request first watched this long after its checks finished gets no notice about them. */
 export const CHECKS_HISTORY_MS = 60 * 60_000
 /** Failed or stopped checks listed with their links in one notice, and names in its other lists. */
@@ -44,8 +45,8 @@ export interface HeadCheck {
   outcome: CheckOutcome
   conclusion: string
   url?: string
-  /** Reported by an app other than GitHub Actions. */
-  external?: true
+  /** It can wait for a person or never be answered; see {@link STALLED_CHECK_WAIT_MS}. */
+  mayStall?: true
 }
 
 export interface ChecksObservation {
@@ -82,7 +83,7 @@ export interface ChecksNotice {
   listed: ListedCheck[]
   /** Required checks that never appeared. */
   missing: string[]
-  /** Other apps' checks that are still unfinished in a `finished` notice. */
+  /** Checks that are still unfinished in a `finished` notice, see {@link STALLED_CHECK_WAIT_MS}. */
   unfinished: string[]
   /** False when the base branch's required checks could not be read. */
   requiredKnown: boolean
@@ -153,11 +154,15 @@ function outcomeOf(conclusion: string): Exclude<CheckOutcome, 'running'> {
   return 'failed'
 }
 
+/** Two workflow files can share a name, so a run replaces another only within the same workflow. */
+const workflowIdentity = (workflow: Raw | null | undefined) => String(workflow?.databaseId ?? workflow?.name ?? '')
+
 /**
  * The checks that count on a head, from its GraphQL rollup contexts and check suites.
  *
  * A newer run of the same workflow, event and job replaces an older one, as on the pull request page,
- * and a cancelled run that a newer run of its workflow replaced does not count at all. GitHub Actions
+ * and a run that a newer run of its workflow replaced counts only through a job the newer run does not
+ * have, never through its suite or a cancelled job. GitHub Actions
  * suites cover what has no check run of its own: a run whose later jobs do not exist yet is still
  * running, and one that never started (an invalid workflow file, an approval it waits for) failed.
  * Suites of other apps count only through their check runs, because GitHub opens an empty suite for
@@ -178,6 +183,7 @@ export function readHeadChecks(
         app: String(node.checkSuite?.app?.slug ?? ''),
         runId: Number.isSafeInteger(run?.databaseId) ? (run.databaseId as number) : 0,
         workflow: safeCheckText(run?.workflow?.name),
+        workflowId: workflowIdentity(run?.workflow),
         event: String(run?.event ?? ''),
       }
     })
@@ -188,16 +194,17 @@ export function readHeadChecks(
       suite,
       runId: suite.workflowRun.databaseId as number,
       workflow: safeCheckText(suite.workflowRun.workflow?.name),
+      workflowId: workflowIdentity(suite.workflowRun.workflow),
       event: String(suite.workflowRun.event ?? ''),
     }))
-  const replaced = (run: { runId: number; workflow: string; event: string }) =>
+  const replaced = (run: { runId: number; workflowId: string; event: string }) =>
     workflowSuites.some(
-      (other) => other.runId > run.runId && other.workflow === run.workflow && other.event === run.event
+      (other) => other.runId > run.runId && other.workflowId === run.workflowId && other.event === run.event
     )
 
   const latest = new Map<string, (typeof checkRuns)[number]>()
   for (const run of checkRuns) {
-    const key = JSON.stringify([run.app, run.workflow, run.event, run.node.name])
+    const key = JSON.stringify([run.app, run.workflowId, run.event, run.node.name])
     const current = latest.get(key)
     if (
       !current ||
@@ -211,11 +218,11 @@ export function readHeadChecks(
   const activity: number[] = []
   /** Outcomes already listed per workflow run, so its suite adds only what no job shows. */
   const shown = new Map<number, Set<CheckOutcome>>()
-  for (const { node, app, runId, workflow, event } of latest.values()) {
+  for (const { node, app, runId, workflow, workflowId, event } of latest.values()) {
     const completed = node.status === 'COMPLETED'
     const conclusion = completed ? String(node.conclusion ?? 'unknown').toLowerCase() : ''
     const outcome = completed ? outcomeOf(conclusion) : 'running'
-    if (runId && outcome === 'stopped' && replaced({ runId, workflow, event })) continue
+    if (runId && outcome === 'stopped' && replaced({ runId, workflowId, event })) continue
     const at = completed ? time(node.completedAt) : undefined
     if (at !== undefined) activity.push(at)
     if (runId) shown.set(runId, (shown.get(runId) ?? new Set()).add(outcome))
@@ -227,7 +234,7 @@ export function readHeadChecks(
       outcome,
       conclusion,
       ...(url ? { url } : {}),
-      ...(app === ACTIONS_APP ? {} : { external: true as const }),
+      ...(app !== ACTIONS_APP || node.status === 'WAITING' ? { mayStall: true as const } : {}),
     })
   }
   for (const node of statuses) {
@@ -243,10 +250,10 @@ export function readHeadChecks(
       outcome,
       conclusion: outcome === 'running' ? '' : state,
       ...(url ? { url } : {}),
-      external: true,
+      mayStall: true,
     })
   }
-  for (const { suite, runId, workflow, event } of workflowSuites) {
+  for (const { suite, runId, workflow, workflowId, event } of workflowSuites) {
     const completed = suite.status === 'COMPLETED'
     const conclusion = completed ? String(suite.conclusion ?? 'unknown').toLowerCase() : ''
     const outcome = completed ? outcomeOf(conclusion) : 'running'
@@ -255,8 +262,11 @@ export function readHeadChecks(
       if (at !== undefined) activity.push(at)
     }
     if (outcome === 'passed' || outcome === 'skipped' || shown.get(runId)?.has(outcome)) continue
+    // However a replaced run ended, the newer run is the workflow's result. A job that only the older
+    // run had is still counted above, through its own check run.
+    if (completed && replaced({ runId, workflowId, event })) continue
     // A cancelled run whose jobs show why (one failed, say) adds nothing either.
-    if (outcome === 'stopped' && (replaced({ runId, workflow, event }) || shown.get(runId)?.has('failed'))) continue
+    if (outcome === 'stopped' && shown.get(runId)?.has('failed')) continue
     const url = safeCheckUrl(suite.workflowRun.url)
     checks.push({
       id: `suite:${runId}:${conclusion}`,
@@ -313,7 +323,7 @@ export function checksSettled(state: ChecksReportState, observation: ChecksObser
   const running = observation.checks.filter((check) => check.outcome === 'running')
   const quiet = now - quietSince(state, observation)
   return (
-    running.every((check) => check.external && quiet >= EXTERNAL_CHECK_WAIT_MS) &&
+    running.every((check) => check.mayStall && quiet >= STALLED_CHECK_WAIT_MS) &&
     now - arrivedAt(state, observation) >= CHECKS_REGISTER_MS &&
     quiet >= CHECKS_QUIET_MS
   )

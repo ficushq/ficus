@@ -120,8 +120,9 @@ export function classifyInboxArrival(
 
 /**
  * A code-host event wants capacity unless it is CI that passed (one workflow run, or every check on a
- * commit): that asks nobody for a change, so it travels with the next batch instead. Passing CI on a
- * draft does ask: the delivery participant can mark the pull request ready, and nothing else says so.
+ * commit): that asks nobody for a change, so it travels with the next batch instead. CI without a
+ * failure on a draft does ask: the delivery participant can mark the pull request ready, and nothing
+ * else says so (`asksToMarkReady` adds the sentence on the same terms).
  */
 export function codeHostEventWantsCapacity(fact: Pick<IntegrationOutputFact, 'output' | 'data'>): boolean {
   const state = String(fact.data?.state ?? '')

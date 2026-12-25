@@ -10,8 +10,7 @@ import {
 } from '@ficus/shared'
 import type { IntegrationOutputAdapter } from './types'
 import { isFicusGitHubAppClientId } from '../github/ficus-app'
-import { normalizeGitHubChecks } from '../github/checks-output'
-import { CHECKS_OUTPUT } from '../github/feedback-status'
+import { asksToMarkReady, normalizeGitHubChecks } from '../github/checks-output'
 import { PULL_REQUEST_CHECKS_EVENT } from '../github/pr-checks'
 
 const outputTitles = Object.fromEntries(githubOutputCatalog.map((event) => [event.output, event.title]))
@@ -119,8 +118,7 @@ export const githubOutputAdapter: IntegrationOutputAdapter = {
     const reReview = changesRequestedReReviewGuidance(fact)
     if (reReview) return `${fact.body}\n\n${reReview}`
     if (fact.output === 'pull_request.ci_completed') return `${fact.body}\n\n${CI_RUN_NOTICE}`
-    if (fact.output === CHECKS_OUTPUT && fact.data.state === 'success' && fact.data.draft === true)
-      return `${fact.body}\n\n${CI_DRAFT_NOTICE}`
+    if (asksToMarkReady(fact)) return `${fact.body}\n\n${CI_DRAFT_NOTICE}`
     // Feedback and CI already describe the event itself, not the parent resource.
     // Keep their text intact (including edited comments and review-thread links).
     if (
