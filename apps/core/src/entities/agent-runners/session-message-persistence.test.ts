@@ -1,7 +1,12 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'bun:test'
 import type { MessageMetadata } from '@ficus/shared'
 import { and, asc, eq, inArray } from 'drizzle-orm'
-import { SessionMessagePersistence, type SessionMessagePersistenceDeps } from './session-message-persistence'
+import {
+  PERSISTENCE_TASK_DEADLINE_MS,
+  SessionMessagePersistence,
+  type SessionMessagePersistenceDeps,
+} from './session-message-persistence'
+import { manualSchedule } from '../../test-utils/manual-schedule'
 import { StreamBuffer } from '../../services/streaming/buffer'
 import { StreamEventCollector } from '../../services/streaming/events'
 import { eventEmitter } from '../../lib/infra/event-emitter'
@@ -26,8 +31,8 @@ function makeDeps(overrides: Partial<SessionMessagePersistenceDeps> = {}): Sessi
 
 /** Test seam: expose the protected enqueue for chain-mechanics tests. */
 class TestPersistence extends SessionMessagePersistence {
-  push(task: () => Promise<void>): void {
-    this.enqueue(task)
+  push(task: () => Promise<void>, retry?: () => Promise<void>): void {
+    this.enqueue(task, retry)
   }
 }
 
@@ -104,6 +109,41 @@ describe('SessionMessagePersistence chain', () => {
     })
     await p.waitForAll()
     expect(order).toEqual([2])
+  })
+
+  it('a save whose answer never arrives does not hold up later saves or the end of the run', async () => {
+    const clock = manualSchedule()
+    const p = new TestPersistence(makeDeps({ schedule: clock.schedule }))
+    const order: number[] = []
+    p.push(() => new Promise<never>(() => {}))
+    p.push(async () => {
+      order.push(2)
+    })
+    const settled = p.waitForAll()
+    await clock.advance(PERSISTENCE_TASK_DEADLINE_MS - 1)
+    expect(order).toEqual([])
+    await clock.advance(1)
+    await settled
+    expect(order).toEqual([2])
+    expect(clock.pending).toBe(0)
+  })
+
+  it('repeats a save that is safe to repeat once, in its place', async () => {
+    const clock = manualSchedule()
+    const p = new TestPersistence(makeDeps({ schedule: clock.schedule }))
+    const order: string[] = []
+    p.push(
+      () => new Promise<never>(() => {}),
+      async () => {
+        order.push('retried')
+      }
+    )
+    p.push(async () => {
+      order.push('next')
+    })
+    await clock.advance(PERSISTENCE_TASK_DEADLINE_MS)
+    await p.waitForAll()
+    expect(order).toEqual(['retried', 'next'])
   })
 
   it('waitForAll covers tasks enqueued while earlier tasks were still running', async () => {
@@ -354,6 +394,119 @@ describe('SessionMessagePersistence persisted events', () => {
       if (ownerId) await db.delete(agents).where(eq(agents.id, ownerId))
       await db.delete(agentTypes).where(eq(agentTypes.id, typeId))
     }
+  })
+
+  describe('a message row that is saved after its deadline', () => {
+    const toolStart = (id: string) =>
+      ({
+        type: 'message_update',
+        assistantMessageEvent: {
+          type: 'toolcall_start',
+          contentIndex: 0,
+          partial: { content: [{ type: 'toolCall', id, name: 'squad_bash' }] },
+        },
+      }) as any
+    const toolEnd = (toolCallId: string, result: string) =>
+      ({ type: 'tool_execution_end', toolCallId, result, isError: false }) as any
+
+    /** The first save answers only when the test lets it; the tool call it announces is `tc-1`. */
+    async function lateSave(run: (fixture: any) => Promise<void>) {
+      const typeId = `late-save-${crypto.randomUUID()}`
+      await AgentType.create({
+        id: typeId,
+        model: 'anthropic:claude-sonnet-4-5',
+        name: 'Late save fixture',
+        systemPrompt: 'Test.',
+      })
+      const agent = await Agent.create({ agentTypeId: typeId })
+      const clock = manualSchedule()
+      const answer = Promise.withResolvers<void>()
+      const landed = Promise.withResolvers<void>()
+      let saves = 0
+      try {
+        const { p, collector } = makeBound({
+          schedule: clock.schedule,
+          agent: {
+            id: agent.id,
+            recordMessage: async (input: any) => {
+              if (++saves > 1) return agent.recordMessage(input)
+              await answer.promise
+              const row = await agent.recordMessage(input)
+              landed.resolve()
+              return row
+            },
+            confirmSessionDelivery: async () => [],
+            update: async () => ({}),
+          } as any,
+        })
+        collector.handleEvent(toolStart('tc-1'))
+        p.enqueuePersistedEvent(persistedEvent({ role: 'assistant', content: [{ type: 'toolCall', id: 'tc-1' }] }))
+        await clock.advance(PERSISTENCE_TASK_DEADLINE_MS)
+        const call = async () => {
+          const rows = await db.select().from(messages).where(eq(messages.agentId, agent.id))
+          return rows
+            .flatMap((row) => (row.metadata as MessageMetadata | null)?.content ?? [])
+            .flatMap((block) => (block.type === 'tool_use' ? [block.toolCall] : []))
+            .find((toolCall) => toolCall.toolCallId === 'tc-1')
+        }
+        /** The late save runs outside the chain, then puts what is left to write on it. */
+        const land = async () => {
+          answer.resolve()
+          await landed.promise
+          await clock.settle()
+          await p.waitForAll()
+        }
+        await run({ p, collector, call, land })
+      } finally {
+        await db.delete(messages).where(eq(messages.agentId, agent.id))
+        await db.delete(agents).where(eq(agents.id, agent.id))
+        await db.delete(agentTypes).where(eq(agentTypes.id, typeId))
+      }
+    }
+
+    it('gets a result that arrived before it, and does not pass for the last message', async () => {
+      await lateSave(async ({ p, collector, call, land }) => {
+        collector.handleEvent(toolEnd('tc-1', 'pushed'))
+        p.enqueuePersistedEvent(persistedEvent({ role: 'toolResult', toolCallId: 'tc-1', content: 'pushed' }))
+        p.enqueuePersistedEvent(persistedEvent({ role: 'assistant', content: 'all done' }))
+        await p.waitForAll()
+        expect(p.lastAssistant()?.response).toBe('all done')
+
+        await land()
+        expect(await call()).toMatchObject({ result: 'pushed', isError: false })
+        expect(p.lastAssistant()?.response).toBe('all done')
+      })
+    })
+
+    it('gets a result that arrives after it', async () => {
+      await lateSave(async ({ p, collector, call, land }) => {
+        await land()
+        expect(await call()).toMatchObject({ result: '' })
+        collector.handleEvent(toolEnd('tc-1', 'pushed'))
+        p.enqueuePersistedEvent(persistedEvent({ role: 'toolResult', toolCallId: 'tc-1', content: 'pushed' }))
+        await p.waitForAll()
+        expect(await call()).toMatchObject({ result: 'pushed' })
+      })
+    })
+
+    it('stays the last message when an empty one follows it, so its abort marks are reported', async () => {
+      await lateSave(async ({ p, land }) => {
+        await land()
+        p.enqueuePersistedEvent(persistedEvent({ role: 'assistant', stopReason: 'aborted', content: [] }))
+        await p.markActiveToolAborted()
+        expect(p.lastAssistant()?.metadata?.content).toMatchObject([
+          { type: 'tool_use', toolCall: { toolCallId: 'tc-1', result: 'Command aborted', isError: true } },
+        ])
+      })
+    })
+
+    it('is marked aborted when the run was stopped meanwhile', async () => {
+      await lateSave(async ({ p, call, land }) => {
+        await p.markActiveToolAborted()
+        await land()
+        expect(await call()).toMatchObject({ result: 'Command aborted', isError: true })
+      })
+    })
   })
 
   it('patches only the active tool row before emitting its scoped message.updated event', async () => {
