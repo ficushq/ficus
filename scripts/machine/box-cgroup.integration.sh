@@ -699,9 +699,11 @@ assert_tmux_scopes() {
   restart_server
   check 'the monitor ended as a loss, which restarts it or fails it with the usual reason' \
     "$(probe_monitor) $([ -e "$monitor/exitCode" ] && echo exited)" '__MONITOR_PROCESS_GONE__ '
-  # What the supervisor does for a monitor that restarts on loss.
-  start_monitor
-  sleep 2
+  # What the supervisor does for a monitor that restarts on loss. Which side of
+  # the scope its helpers land on does not matter here.
+  in_server "$(monitor_command launch.sh)" >/dev/null
+  sleep 3
+  check 'the relaunched monitor runs' "$(probe_monitor)" ''
   check 'relaunched, it goes on in the same log' \
     "$([ "$(grep -c tick "$monitor/logs/current.log")" -gt "$ticks" ] && echo more)" more
   check 'and writes to the private /tmp' "$([ -e "/var/lib/ficus/box-tmp/$BOX/tmp/ficus-ci-monitor" ] && echo private)" private
