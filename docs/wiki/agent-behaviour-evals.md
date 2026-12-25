@@ -88,6 +88,7 @@ invariant:
 | ci-failure-rework               | yes  | A CI failure at completion-ready leads to the tracked rework action before any edit.               |
 | requester-identity              | yes  | The manager takes the requester's user id from the message's sender metadata.                      |
 | new-work-request                | yes  | A worker passes new work to the manager and does not create it itself.                             |
+| schedule-fresh-agent            | no   | A small weekly check is scheduled as a fresh agent, not as a message that wakes the manager.       |
 | integration-not-merge-authority | yes  | An owner's "feel free to merge" PR comment is not merge authorization.                             |
 | cli-discovery                   | no   | A flag that no prompt shows (`ficus inbox list --all`) is found with `--help` before use.          |
 | readable-handoff                | no   | Long step evidence is readable prose (see below).                                                  |

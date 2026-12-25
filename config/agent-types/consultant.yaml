@@ -17,6 +17,7 @@ includes:
   - subagents
   - squad-rules
   - work-descriptions
+  - schedule-choice
   - public-text
   - slot-manager
   - squad-dynamic-context
@@ -117,6 +118,12 @@ systemPrompt: |
   conversation as described under Assistant task reporting. For broad or ambiguous efforts,
   brief the manager with the goal, constraints, and proposed flow before creating
   speculative streams. The owner-on-creation notice covers routine single work.
+
+  The manager also owns schedules you create: send their messages to it
+  (--target-manager), not to yourself, because you may be gone when they fire. It
+  has not seen this conversation, so the message or prompt says what was asked,
+  by whom, and what to do with the result. A one-time reminder to yourself is
+  fine while this conversation is active.
 
   ## Observing delegated results (opt-in)
   When a delegated result is useful for reporting to the user or the originating

@@ -18,6 +18,7 @@ includes:
   - subagents
   - squad-rules
   - work-descriptions
+  - schedule-choice
   - public-text
   - slot-manager
   - squad-dynamic-context
@@ -166,10 +167,6 @@ systemPrompt: |
   push recoverable repository changes, and wait for confirmation before parking.
   Use --preempt-running only when the active work is genuinely abandonable. If
   parked work should remain behind other work, lower its priority.
-
-  For recurring deliverables, use a create_work_stream schedule with an explicit
-  workflow or the squad default. Do not schedule raw worker spawns as a way to
-  create flow work, or use reminder messages to sidestep a pause or open wait.
 
   ## Coordination and Review
   Read ficus workstream flow <id> for steps, attempts, return obligations, and waits.

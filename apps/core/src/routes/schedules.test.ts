@@ -1,5 +1,7 @@
 import { createBlankWorkflow, type WorkflowSource } from '@ficus/shared'
 import { AgentType } from '../entities/AgentType'
+import { Agent } from '../entities/Agent'
+import { join } from 'path'
 import { afterAll, beforeAll, describe, expect, it, spyOn } from 'bun:test'
 import { Hono } from 'hono'
 import { schedulesRouter } from './schedules'
@@ -7,10 +9,19 @@ import { randomUUID } from 'crypto'
 import { Schedule } from '../entities/Schedule'
 import { InboxMessage } from '../entities/InboxMessage'
 import { identityMiddleware } from '../middleware/identity'
-import { authHeaders, cleanupTestRbac, createTestAdmin, createTestAgentToken, type TestUser } from '../test-utils'
-import { db, agents, schedules, squads, roles, systemTokens } from '../db'
+import {
+  authHeaders,
+  cleanupTestRbac,
+  createTestAdmin,
+  createTestAgentToken,
+  createTestRole,
+  type TestUser,
+} from '../test-utils'
+import { db, agents, inbox, schedules, squads, roles, systemTokens } from '../db'
 import { createSystemToken } from '../services/auth/system-tokens'
-import { eq, inArray } from 'drizzle-orm'
+import { and, eq, inArray } from 'drizzle-orm'
+import { makeDormant } from '../services/agent/lifecycle'
+import { rolePermissions } from '../services/agent-evals/prompt'
 
 const app = new Hono()
 app.use('*', identityMiddleware)
@@ -550,4 +561,73 @@ describe('schedule webhook URLs', () => {
       await db.delete(squads).where(eq(squads.id, squad.id))
     }
   })
+})
+
+// The consultant guidance (config/agent-types/consultant.yaml) relies on both halves of this.
+describe('schedules a consultant creates', () => {
+  it('reach the squad manager after the consultant goes dormant, unlike one aimed at the consultant', async () => {
+    const { squad, agent: manager } = await createLiveAgentScope(`${rbacPrefix}-consultant`)
+    await db.update(squads).set({ managerAgentId: manager.id }).where(eq(squads.id, squad.id))
+    const consultant = await Agent.create({ agentTypeId: 'consultant', squadId: squad.id })
+    // The permissions the shipped manager role, which consultants use, really grants.
+    await createTestRole({
+      slug: 'default-manager',
+      isSystem: true,
+      permissions: rolePermissions(join(import.meta.dir, '../../../..'), 'default-manager'),
+    })
+    const token = await createTestAgentToken({ agentId: consultant.id, squadId: squad.id })
+    const create = async (name: string, target: Record<string, string>) => {
+      const response = await app.request('/api/schedules', {
+        method: 'POST',
+        headers: { ...authHeaders(token.token), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scopeType: 'squad',
+          scopeId: squad.id,
+          name,
+          schedule: { interval: '1h' },
+          action: { type: 'inbox_message', target, content: name },
+        }),
+      })
+      expect(response.status).toBe(201)
+      return ((await response.json()) as { id: string }).id
+    }
+    // Matched by content: the manager also gets a health notice about the schedule dormancy disables.
+    const received = () =>
+      db
+        .select({ id: inbox.id })
+        .from(inbox)
+        .where(
+          and(eq(inbox.recipientType, 'agent'), eq(inbox.recipientId, manager.id), eq(inbox.content, 'to the manager'))
+        )
+    try {
+      const toManager = await create('to the manager', { type: 'squad_manager' })
+      const toSelf = await create('to the consultant', { type: 'agent', agentId: consultant.id })
+
+      // Testing a new schedule by hand works with the same permissions and replaces its next run.
+      const planned = (await Schedule.mustFind(toManager)).nextTriggerAt!
+      const triggered = await app.request(`/api/schedules/${toManager}/trigger`, {
+        method: 'POST',
+        headers: authHeaders(token.token),
+      })
+      expect(triggered.status).toBe(200)
+      expect((await Schedule.mustFind(toManager)).nextTriggerAt!.getTime()).toBe(planned.getTime() + 3_600_000)
+      expect(await received()).toHaveLength(1)
+
+      await makeDormant(consultant)
+      expect((await Agent.mustFind(consultant.id)).status).toBe('dormant')
+      expect(await Schedule.mustFind(toSelf)).toMatchObject({ enabled: false, lastErrorCode: 'target_agent_dormant' })
+      expect(await Schedule.mustFind(toManager)).toMatchObject({ enabled: true, automaticallyDisabledAt: null })
+
+      await db
+        .update(schedules)
+        .set({ nextTriggerAt: new Date(Date.now() - 1_000) })
+        .where(eq(schedules.id, toManager))
+      expect(await (await Schedule.mustFind(toManager)).triggerIfDue()).toBe(true)
+      expect(await received()).toHaveLength(2)
+    } finally {
+      await db.delete(schedules).where(eq(schedules.scopeId, squad.id))
+      await db.delete(squads).where(eq(squads.id, squad.id))
+      await db.delete(roles).where(eq(roles.slug, 'default-manager'))
+    }
+  }, 60_000)
 })
