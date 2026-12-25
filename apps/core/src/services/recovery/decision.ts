@@ -71,34 +71,35 @@ export function recoveryDecisionText(view: RecoveryDecisionView): string {
   const actions = view.actions.map((action) => ACTION_TEXT[action])
   const choice = actions.length > 1 ? `${actions.slice(0, -1).join(', ')} or ${actions.at(-1)}` : actions[0]
   const only = view.target === 'owner' ? ' No agent can decide it, including the squad manager.' : ''
-  const stopOnly = view.unbound
-    ? ' No current flow attempt owns this hold, so Stop is its only decision: it retires the hold and keeps its counts.'
-    : ''
+  const stopOnly = view.unbound ? ' No current flow attempt owns this hold; Stop retires it and keeps its counts.' : ''
   return `It is decided by ${view.decidedBy}. Accepted now: ${choice ?? 'nothing'}.${only}${stopOnly}`
 }
 
 /**
  * Tell the squad manager and the stream's owner agent, once each, that a stream hold opened or that
  * someone else must now decide it. The manager who decides gets the decision request instead. A
- * hold is notified through its wait, so a new wait or a new decider is a new notice; later failures
- * on the same hold are not. The notice carries facts only; `decideRecovery` alone authorizes.
+ * hold recorded before its wait opens is announced right away, and again with the wait to decide:
+ * nothing guarantees that the held agent runs again soon. A new wait or a new decider is a new
+ * notice; later failures on the same hold are not. The notice carries facts only; `decideRecovery`
+ * alone authorizes.
  */
 export async function sendRecoveryHoldNotices(
   record: RecoveryRecord,
   view: RecoveryDecisionView,
   { managerAsked }: { managerAsked: boolean }
 ): Promise<void> {
-  if (!record.workStreamId || !record.waitId) return
+  if (!record.workStreamId) return
   const [stream] = await db.select().from(workStreams).where(eq(workStreams.id, record.workStreamId))
-  if (!stream) return
+  if (!stream || ['done', 'canceled'].includes(stream.status)) return
   const { Squad } = await import('../../entities/Squad')
   const manager = (await Squad.find(stream.squadId))?.managerAgentId
   const recipients = new Set([manager, stream.ownerAgentId].filter((id): id is string => Boolean(id)))
   // The held agent has the refusal itself, and cannot act on a notice.
   recipients.delete(record.agentId)
   if (managerAsked && manager) recipients.delete(manager)
-  const scope =
-    view.unbound || record.flowAttemptId == null
+  const scope = !record.waitId
+    ? `Its wait is not open yet: it opens when the agent's next call or run is refused, and the hold can be decided from then on. Until then, \`ficus workstream flow ${stream.id}\` shows the hold while the agent has current work in the stream.`
+    : view.unbound || record.flowAttemptId == null
       ? 'It holds the whole work stream, including its other participants.'
       : `It holds flow attempt ${record.flowAttemptId}.`
   const { InboxMessage } = await import('../../entities/InboxMessage')
@@ -112,10 +113,10 @@ export async function sendRecoveryHoldNotices(
           wakeEligible: true,
           subject: `Recovery hold on work stream ${workStreamTitle(stream)}`,
           content: [
-            `Agent ${record.agentId} is held in work stream ${workStreamTitle(stream)} (${stream.id}) by recovery ${record.id}, version ${record.version}, through wait ${record.waitId}. ${scope}`,
+            `Agent ${record.agentId} is held in work stream ${workStreamTitle(stream)} (${stream.id}) by recovery ${record.id}, version ${record.version}${record.waitId ? `, through wait ${record.waitId}` : ''}. ${scope}`,
             recoverySummary(record.state, { unbound: view.unbound }).text,
             recoveryDecisionText(view),
-            ...(view.target === 'manager' && recipientId === manager
+            ...(record.waitId && view.target === 'manager' && recipientId === manager
               ? [
                   `You decide it: \`ficus workstream resolve-input ${stream.id} ${record.waitId}\` with the action and expectedVersion ${record.version}.`,
                 ]
@@ -133,7 +134,7 @@ export async function sendRecoveryHoldNotices(
             decidedBy: view.target,
           },
         },
-        `recovery-hold:${record.id}:${record.waitId}:${view.target}:${recipientId}`
+        `recovery-hold:${record.id}:${record.waitId ?? 'unopened'}:${view.target}:${recipientId}`
       )
     } catch (error) {
       // One unavailable recipient must not silence the others or the decision itself.

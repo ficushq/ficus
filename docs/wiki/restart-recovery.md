@@ -529,8 +529,10 @@ the decider and the accepted actions, and it grants no authority. A manager who
 decides gets the Continue / Stop request instead of the notice; an owner agent who is
 also the manager gets one message; the held agent gets none. The notice is keyed by
 recovery, wait and kind of decider, so a later failure on the same hold does not
-repeat it. The person who decides gets a separate inbox notice linked to the Needs
-You card. Standalone recoveries have no stream and send only the decision request.
+repeat it. An unbound hold can be recorded before its wait opens. Both agents are then
+told right away that the wait is not open yet, and once more when it opens, because
+nothing guarantees that the held agent runs again soon. The person who decides gets a
+separate inbox notice linked to the Needs You card. Standalone recoveries have no stream and send only the decision request.
 
 **What a held worker may still do.** The tool wrapper (`services/recovery/runtime.ts`)
 refuses every call of a held agent before it runs, with two exceptions:
@@ -547,7 +549,8 @@ a second hold or change the version that the decider needs.
 `GET /api/workflows/runs/:id` (`ficus workstream flow`) therefore lists
 `recoveryHolds` before the flow state: the wait, the held agent, whether the whole
 stream or one attempt is held, who decides, the accepted actions and the version. The
-field is absent when nothing is held. The waits themselves are in `openWaits`; the flow
+field is absent when nothing is held. A hold whose wait is not open yet is listed only
+while its agent has current work in the stream. The waits themselves are in `openWaits`; the flow
 `state` has no waits.
 
 **Unbound stream holds.** A held stream recovery whose captured attempt is no
@@ -555,7 +558,10 @@ longer current (for example a delivery continuation exhausted while the stream
 was completion-ready, after which the delivery pass was superseded or tracked
 rework started a new attempt) still refuses its agent's runs in that stream.
 A current execution of the same lineage adopts it and binds an attempt wait as
-before. When a run is refused and nothing can adopt the hold,
+before, but only when its cycle was exhausted (or a request was rejected). A hold
+forced earlier, because no current attempt owned the failure, is never adopted: the
+attempt did not spend that budget, so the refused run opens the whole-stream wait.
+When a run is refused and nothing can adopt the hold,
 `recoveryRetryDelay` exposes it as a whole-stream manual wait (`flowAttemptId`
 null) carrying the same typed `continue` request, routed to the owner once the
 hold is owner-escalated. The stream's waits and Needs You show it, and the owner

@@ -144,12 +144,14 @@ async function episode() {
   return rows[0]!
 }
 
-async function holdNotices(recipientId: string) {
-  return db
+/** Notices that name a wait; `all` adds the one sent before the wait opened. */
+async function holdNotices(recipientId: string, { all = false } = {}) {
+  const rows = await db
     .select()
     .from(inbox)
     .where(and(eq(inbox.recipientId, recipientId), sql`${inbox.metadata}->>'source' = 'recovery-hold-opened'`))
     .orderBy(inbox.createdAt)
+  return all ? rows : rows.filter((row) => row.metadata.waitId)
 }
 
 async function flowOutput() {
@@ -423,3 +425,90 @@ test('an unbound hold after a crash loop or a rejected request does not present 
     expect(recoverySummary({ ...state, ...kind }, { unbound: true }).text).not.toContain('Continue')
   }
 })
+
+/** The worker's step starts again as attempt 2 of the same participant and agent. */
+async function startSecondAttempt() {
+  const [run] = await db.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, stream.id))
+  const attempt = run!.state.attempts[0]!
+  const state = {
+    ...run!.state,
+    attempts: [
+      { ...attempt, status: 'completed' as const },
+      { ...attempt, id: 2, status: 'running' as const },
+    ],
+    activeAttemptId: 2,
+  }
+  await db
+    .update(workStreamFlowRuns)
+    .set({ state, attemptAgents: { '1': worker.id, '2': worker.id } })
+    .where(eq(workStreamFlowRuns.workStreamId, stream.id))
+}
+
+test.each(['a run without an attempt', 'a late failure of a replaced attempt'])(
+  'a hold from %s opens a decidable wait when the next attributed run is refused',
+  async (kind) => {
+    const { recordRecoveryFailure, recoveryRetryDelay, decideRecovery, RecoveryHeldError } = await import('./store')
+    const replaced = kind.startsWith('a late')
+    const failed = await runningOrigin(replaced)
+    if (replaced) await startSecondAttempt()
+    await recordRecoveryFailure(failed, {
+      operationKey: 'forced-hold',
+      attempted: 'run the requested command',
+      invocationId: 'one',
+      error: new Error('Lost outcome'),
+    })
+    const recorded = await episode()
+    expect(recorded).toMatchObject({ version: 1, waitId: null, flowAttemptId: replaced ? 1 : null })
+    // Recording the hold already tells both agents, before anything runs the worker again.
+    for (const recipient of [squad.managerAgentId!, coordinator.id]) {
+      const notices = await holdNotices(recipient, { all: true })
+      expect(notices).toHaveLength(1)
+      expect(notices[0]!.content).toContain('wait is not open yet')
+      expect(notices[0]!.content).toContain(`ficus workstream flow ${stream.id}`)
+    }
+
+    // The turn ends, and a flow wake runs the worker on its current attempt.
+    await db.update(executions).set({ status: 'completed' }).where(eq(executions.id, failed.executionId))
+    const [next] = await db
+      .insert(executions)
+      .values({
+        agentId: worker.id,
+        status: 'running',
+        flowContext: { workStreamId: stream.id, attemptId: replaced ? 2 : 1, stepId },
+      })
+      .returning()
+    const origin = { agentId: worker.id, executionId: next!.id }
+    for (let n = 0; n < 2; n++)
+      await expect(recoveryRetryDelay(origin, 'execution:run')).rejects.toBeInstanceOf(RecoveryHeldError)
+
+    const held = await episode()
+    // Not moved to the current attempt, and nothing about its budget changed.
+    expect(held).toMatchObject({ id: recorded.id, version: 1, flowAttemptId: recorded.flowAttemptId })
+    expect(held.state).toMatchObject({ failures: 1, cycleFailures: 1 })
+    const waits = await db
+      .select()
+      .from(workStreamWaits)
+      .where(and(eq(workStreamWaits.workStreamId, stream.id), isNull(workStreamWaits.closedAt)))
+    expect(waits).toHaveLength(1)
+    expect(waits[0]).toMatchObject({ id: held.waitId, flowAttemptId: null, actor: 'human' })
+    expect(waits[0]!.structured!.unbound).toBe(true)
+    for (const recipient of [squad.managerAgentId!, coordinator.id]) {
+      const notices = await holdNotices(recipient, { all: true })
+      expect(notices).toHaveLength(2)
+      expect(notices[1]!.content).toContain(`through wait ${held.waitId}`)
+    }
+    const personal = await db
+      .select()
+      .from(inbox)
+      .where(and(eq(inbox.recipientId, ownerId), sql`${inbox.metadata}->>'waitId' = ${held.waitId}`))
+    expect(personal).toHaveLength(1)
+    expect((await flowOutput()).recoveryHolds).toMatchObject([
+      { waitId: held.waitId, wholeStream: true, decidedBy: 'owner', actions: ['stop'] },
+    ])
+
+    const stop = { action: 'stop' as const, expectedVersion: held.version }
+    await expect(decideRecovery(held.id, stop, { agentId: worker.id })).rejects.toThrow('Only the authorized owner')
+    await decideRecovery(held.id, stop, { userId: ownerId }, { id: held.waitId!, workStreamId: stream.id })
+    expect(await recoveryRetryDelay(origin, 'execution:run')).toBe(0)
+  }
+)

@@ -249,9 +249,19 @@ async function activeRecovery(executor: DbHandle, source: RecoverySource, operat
   return undefined
 }
 
+/**
+ * Held for want of a current attempt before its cycle was exhausted. An attempt that adopted it would
+ * be held on a budget it never spent, which `openWait` refuses, so nobody could see or decide the hold.
+ * It stays a diagnostic and becomes a whole-stream wait. Request validation holds on its first failure.
+ */
+function heldBeforeExhaustion({ state }: RecoveryRecord): boolean {
+  return state.state !== 'recovering' && state.cycleFailures < RECOVERY_ATTEMPT_BUDGET && !state.requestValidation
+}
+
 async function adoptRecovery(tx: Tx, source: RecoverySource, record: RecoveryRecord): Promise<RecoveryRecord> {
   if (
     record.state.legacyImportUnbound ||
+    heldBeforeExhaustion(record) ||
     !source.current ||
     (record.agentId === source.execution.agentId && record.flowAttemptId === source.flowAttemptId) ||
     (record.flowAttemptId != null && source.active.includes(record.flowAttemptId))
