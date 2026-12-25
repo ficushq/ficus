@@ -71,6 +71,9 @@ it('monitor tool description tells agents to keep monitors quiet and event-drive
   expect(tool.description).toContain('Do not use a monitor to detach a one-shot build')
   expect(tool.description).toContain('foreground Bash invocation')
   expect(tool.description).toContain('3600')
+  expect(tool.description).toContain('ficus commands in a monitor are signed in read-only')
+  expect(tool.description).toContain('ficus system logs, are refused')
+  expect(tool.description).toContain('Do not discard stderr')
 })
 
 describe('createMonitorTool', () => {

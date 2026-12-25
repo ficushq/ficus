@@ -81,11 +81,18 @@ deliberately narrower than the agent's own:
   which exchanges it for the squad's integration credentials. Everything else
   is refused with 403 in the identity middleware, because many write routes
   authorize by the agent identity itself rather than by a permission. It never
-  opens a WebSocket, terminal or log stream.
+  opens a WebSocket, terminal or log stream, so `ficus system logs` fails in a
+  monitor with HTTP 401 even when the agent holds `system:logs`. Run it from
+  the agent's own shell; `--since` covers the time in between
+  ([system logs](system-logs.md#searching-a-time-range)).
 - **Short-lived.** It expires at the monitor's deadline (`agent_tokens.expires_at`),
   is revoked when the monitor ends and when a relaunch replaces it, and is
   refused at authentication once its monitor is no longer active. Dormancy and
   termination revoke it with the agent's other tokens.
+
+A monitor reports only what its command prints, so a script that discards
+stderr hides a refused command and looks like a quiet monitor. Let errors
+through, or print a line when a command fails.
 
 The token reaches the box out of band (an exec environment variable, never
 argv). The launch command writes it to an owner-only hand-off file,
