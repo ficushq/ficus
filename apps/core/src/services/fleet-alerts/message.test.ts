@@ -77,6 +77,44 @@ describe('fleet incident messages', () => {
     })
   })
 
+  describe('stuck agents and work streams', () => {
+    const agentId = '9f6c186f-7f95-4686-a92f-56095edd2660'
+    const streamId = '8feeb6aa-7f95-4686-a92f-56095edd2661'
+    const details = {
+      demandCount: 7,
+      oldestDemandAt: ago(45).toISOString(),
+      stalledCount: 7,
+      stalled: [{ agentId, workStreamId: streamId, since: ago(45).toISOString(), toolName: 'squad_bash' }],
+    }
+
+    test('are named with a link, since when, and what they are stuck in', () => {
+      const message = renderFleetIncidentMessage(
+        claim({ details }),
+        {
+          squadName: 'Source',
+          stalled: {
+            agents: new Map([[agentId, 'engineer']]),
+            workStreams: new Map([[streamId, { number: 2187, title: 'Fix [x](https://evil.example)\n# now' }]]),
+          },
+        },
+        NOW
+      )
+      expect(message.content).toEndWith(
+        'Stuck:\n' +
+          `- [engineer 9f6c186f](ficus:agent:${agentId}) on [#2187 Fix \\[x\\]\\(https://evil.example\\) \\# now](ficus:ws:2187): ` +
+          'no progress since 2026-09-23 11:15 UTC (45m), in a `squad_bash` call far past its time limit\n' +
+          '- and 6 more'
+      )
+      expect(JSON.stringify(message.push)).not.toContain('2187')
+    })
+
+    test('are only counted for readers who may not see them', () => {
+      const message = renderFleetIncidentMessage(claim({ details }), { squadName: 'Source' }, NOW)
+      expect(message.content).toEndWith('Stuck: 7 agents or work streams')
+      expect(message.content).not.toContain(agentId.slice(0, 8))
+    })
+  })
+
   test('a squad stalled by a provider names the provider', () => {
     const message = renderFleetIncidentMessage(
       claim({

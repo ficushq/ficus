@@ -164,10 +164,16 @@ export class BashOutcomeUnknownError extends Error {
 
   constructor(
     readonly invocationId: string,
-    readonly failureClass: SandboxTransportKind | 'protocol_truncated',
+    /** `deadline`: Core stopped waiting; the box had not answered long after the command's own limit. */
+    readonly failureClass: SandboxTransportKind | 'protocol_truncated' | 'deadline',
     cause?: unknown
   ) {
-    super('Bash invocation outcome is unknown: the stream ended before an exit code', { cause })
+    super(
+      failureClass === 'deadline'
+        ? "Bash invocation outcome is unknown: no exit code arrived within the command's time limit"
+        : 'Bash invocation outcome is unknown: the stream ended before an exit code',
+      { cause }
+    )
     this.name = 'BashOutcomeUnknownError'
   }
 }
@@ -454,6 +460,8 @@ export interface ClientReadableStream<T> extends EventEmitter {
   on(event: 'error', listener: (err: Error) => void): this
   on(event: string, listener: (...args: any[]) => void): this
   cancel(): void
+  /** Close the connection of a command that already reported its exit code. Stops nothing on the box. */
+  disconnect(): void
   cancelAndWait(reason: BashCancelReason, restart?: RestartContext): Promise<void>
 }
 
@@ -590,6 +598,7 @@ export class SandboxClient {
     Object.defineProperty(emitter, 'invocationId', { value: invocationId, enumerable: true })
     let cancellation: Promise<void> | undefined
     let cancellationRequested = false
+    let disconnected = false
     this.abortControllers.add(ac)
 
     const run = async () => {
@@ -628,11 +637,12 @@ export class SandboxClient {
             }
           }
         }
-        if (!terminalObserved && !cancellationRequested) {
+        if (!terminalObserved && !cancellationRequested && !disconnected) {
           emitter.emit('error', new BashOutcomeUnknownError(invocationId, 'protocol_truncated'))
         }
       } catch (error) {
-        const abortedForCleanup = cancellationRequested && (error as { name?: string })?.name === 'AbortError'
+        const abortedForCleanup =
+          (cancellationRequested || disconnected) && (error as { name?: string })?.name === 'AbortError'
         if (!abortedForCleanup) {
           const transport = classifySandboxTransportError(error, 'response')
           emitter.emit(
@@ -662,6 +672,11 @@ export class SandboxClient {
         }
       })()
       return cancellation
+    }
+
+    emitter.disconnect = () => {
+      disconnected = true
+      ac.abort()
     }
 
     emitter.cancel = () => {

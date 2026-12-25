@@ -1,7 +1,8 @@
+import { ensureMessageQueryIndex } from '../../test-utils/message-query-indexes'
 import { ensureLegacyWorkStreamFixtureSchema, legacyWorkStreams } from '../../test-utils/legacy-work-stream-schema'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { createBlankWorkflow, createWorkflowRun, resolveWorkflow, type WorkflowStep } from '@ficus/shared'
-import { eq, inArray } from 'drizzle-orm'
+import { eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db'
 import {
   agents,
@@ -22,6 +23,7 @@ import {
   workStreams,
 } from '../../db/schema'
 import { MONITOR_LIVENESS_WINDOW_MS } from '../monitors/liveness'
+import { overdueCandidatesQuery } from './overdue-tool-calls'
 import { getSquadDemandSnapshots, FOREGROUND_PROGRESS_WINDOW_MS, SUPERVISED_ACTIVITY_WINDOW_MS } from './demand'
 
 const NOW = new Date('2026-08-18T12:00:00.000Z')
@@ -1166,6 +1168,102 @@ describe('actionable squad demand', () => {
     expect(snapshots.get(targetSquadId)).toMatchObject({ count: 0, firstDemandAt: null })
     expect(snapshots.get(crossSquadId)).toMatchObject({ count: 0, firstDemandAt: null })
   })
+  describe('a tool call far past its limit', () => {
+    async function addRunningCall(input: { result?: string; startedAt?: Date; runStartedAt?: Date; timeout?: number }) {
+      const [execution] = await db
+        .insert(executions)
+        .values({
+          agentId: liveTargetAgentId,
+          status: 'running',
+          startedAt: at(600),
+          runStartedAt: input.runStartedAt ?? at(600),
+        })
+        .returning()
+      await db.insert(messages).values({
+        agentId: liveTargetAgentId,
+        role: 'assistant',
+        content: '',
+        createdAt: input.startedAt ?? at(550),
+        metadata: {
+          executionId: execution!.id,
+          content: [
+            {
+              type: 'tool_use',
+              id: 'call-1',
+              toolCall: {
+                toolCallId: 'call-1',
+                toolName: 'squad_bash',
+                args: JSON.stringify({ command: 'git push', ...(input.timeout ? { timeout: input.timeout } : {}) }),
+                result: input.result ?? '',
+                isError: false,
+              },
+            },
+          ],
+        },
+      })
+    }
+    // Times as text: toMatchObject does not compare the value of a Date.
+    const snapshot = async () =>
+      JSON.parse(JSON.stringify((await getSquadDemandSnapshots({ now: NOW })).get(targetSquadId)))
+    const since = at(550).toISOString()
+
+    test('is demand by itself, from saved rows alone, and names the agent and tool', async () => {
+      await addRunningCall({})
+      expect(await snapshot()).toMatchObject({
+        count: 1,
+        unservedSince: since,
+        stalled: [{ agentId: liveTargetAgentId, since, toolName: 'squad_bash' }],
+      })
+    })
+
+    test('is found through the execution index, one message per run, however long the transcript', async () => {
+      await addRunningCall({})
+      await db.execute(sql`
+        INSERT INTO messages (agent_id, role, content, created_at, metadata)
+        SELECT ${liveTargetAgentId}::uuid, 'assistant', '', ${at(600).toISOString()}::timestamptz + n * interval '1 second',
+          jsonb_build_object('executionId', gen_random_uuid()::text)
+        FROM generate_series(1, 3000) AS n`)
+      // Migrations create it; the test schema push leaves it out.
+      await ensureMessageQueryIndex('idx_messages_agent_execution')
+      await db.execute(sql`ANALYZE messages`)
+      const [row] = await db.execute(sql`EXPLAIN (ANALYZE, FORMAT JSON) ${overdueCandidatesQuery(NOW)}`)
+      const nodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(nodes)]
+      const reads = nodes((row!['QUERY PLAN'] as any)[0].Plan).filter((node) => node['Relation Name'] === 'messages')
+      expect(reads.map((node) => node['Index Name'])).toEqual(['idx_messages_agent_execution'])
+      expect(reads[0]['Actual Rows']).toBeLessThanOrEqual(1)
+    })
+
+    test('is listed once, on its work stream', async () => {
+      const id = await addWorkStream({ agentIds: [liveTargetAgentId], createdAt: at(700) })
+      await addRunningCall({})
+      expect(await snapshot()).toMatchObject({
+        count: 1,
+        stalled: [{ agentId: liveTargetAgentId, workStreamId: id, since, toolName: 'squad_bash' }],
+      })
+    })
+
+    test('is not hidden by a work stream of the same agent that only just became ready', async () => {
+      await addWorkStream({ agentIds: [liveTargetAgentId], createdAt: at(10) })
+      await addRunningCall({})
+      expect(await snapshot()).toMatchObject({
+        count: 2,
+        unservedSince: since,
+        stalled: [{ agentId: liveTargetAgentId, since, toolName: 'squad_bash' }],
+      })
+    })
+
+    test('does not include an answered call, a long command within its hour, or a run resumed since', async () => {
+      await addRunningCall({ result: 'done' })
+      expect((await snapshot()).count).toBe(0)
+      await db.delete(executions).where(eq(executions.agentId, liveTargetAgentId))
+      await addRunningCall({ startedAt: at(65), timeout: 3600 })
+      expect((await snapshot()).count).toBe(0)
+      await db.delete(executions).where(eq(executions.agentId, liveTargetAgentId))
+      await addRunningCall({ runStartedAt: at(20) })
+      expect((await snapshot()).count).toBe(0)
+    })
+  })
+
   test('suppresses all squad demand while the instance is maintenance-paused', async () => {
     const [prior] = await db.select().from(instanceMaintenanceState).where(eq(instanceMaintenanceState.id, 'global'))
     await db

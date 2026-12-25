@@ -675,6 +675,28 @@ The current repository has these distinct lifetime controls:
   capped at 3600 seconds. The executor enforces that deadline by terminating the
   owned session before returning its timeout/exit-124 frame. That expected command
   timeout is not an unexplained transport loss.
+- Core has its own deadline behind the executor's, because a box, a stream or a database
+  query can also say nothing at all. Three layers, each longer than the one inside it:
+  - `createHttpBashOperations` ends a command `BASH_REPLY_MARGIN_MS` (60 seconds) after its
+    own limit when no exit code arrived, whether the request never reached the box or the
+    stream stayed open. This is a `BashOutcomeUnknownError` with failure class `deadline`:
+    Core asks the box to stop the command (at most 45 seconds, then "could not confirm") and
+    never runs it again. Once an exit code has arrived, it counts even if the stream does not
+    end within 10 seconds.
+  - Every recovery accounting step around a call (the hold check, recording a failure,
+    reading who decides a hold, settling a success) may take `RECOVERY_ACCOUNTING_DEADLINE_MS` (10 seconds). Past that it
+    is treated like a failed step, so a finished command still returns its real result while
+    the database is out. A recovery hold that was already read still refuses the call.
+  - `wrapToolsWithDeadline` is the outermost wrapper of `bash`, `squad_bash`, `read`, `write`
+    and `edit`, on every runtime. Three minutes after the tool's limit (the command's timeout,
+    or two minutes for a file tool) it returns an unknown-outcome result whatever is still
+    waiting inside, and frees the command for a deliberate retry. The limit counts from the
+    moment the tool starts, so the hold check and a retry delay before it cost it nothing.
+- Saving a session message has a two-minute deadline (`PERSISTENCE_TASK_DEADLINE_MS`), so one
+  lost save cannot keep a finished run active. A tool result whose save fails is written once
+  more, and a message row that is saved late still gets the results that came in meanwhile. A
+  run whose saved tool call still has no result far past all of these limits is reported by the
+  [squad stall alert](fleet-stall-alerts.md#stuck-tool-calls).
 - `SandboxClient.bash` uses an explicit cancellation signal, not its unary RPC
   deadline (normally 30 seconds). It incrementally decodes SSE lines and requires a
   terminal numeric exit code. It has no application-level output-idle timer and

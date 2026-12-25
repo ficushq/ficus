@@ -13,6 +13,8 @@ import { awaitsCodeHostDelivery } from '../workflows/delivery-state'
 import { borrowedWorkflowActorSql, currentWorkflowActorSql } from '../workflows/membership-sql'
 import { currentWorkStreamRouting } from '../workflows/current-routing'
 import { heldByParkedStreamSql } from '../work-streams/parked-crew'
+import { findOverdueToolCalls } from './overdue-tool-calls'
+import { stalledWorkBefore, type StalledWork } from './stalled-work'
 
 export interface SquadDemandSnapshot {
   count: number
@@ -25,6 +27,8 @@ export interface SquadDemandSnapshot {
   unservedSince?: Date | null
   /** Present only when every demand item has a known executable agent route. */
   agentIds?: string[]
+  /** The agents and streams without progress for the whole foreground window, longest first. */
+  stalled?: StalledWork[]
 }
 
 const liveAgentStatusSql = sql.join(
@@ -142,6 +146,7 @@ interface DemandRow extends Record<string, unknown> {
   unservedSince: Date | string | null
   streams: StreamDemand[] | null
   agentIds: string[] | null
+  agentDemand: Array<{ agentId: string; since: string }> | null
   unknownRoutes: boolean
   messages: InboxDemand[] | null
 }
@@ -328,6 +333,7 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
     ), aggregate_demand AS (
       SELECT squad_id, count(*)::integer AS count, min(demanded_at) AS first_demand_at, min(unserved_since) AS unserved_since,
         array_agg(DISTINCT agent_id) FILTER (WHERE agent_id IS NOT NULL) AS agent_ids,
+        jsonb_agg(jsonb_build_object('agentId', agent_id, 'since', unserved_since)) FILTER (WHERE agent_id IS NOT NULL) AS agent_demand,
         bool_or(agent_id IS NULL) AS unknown_routes
       FROM demand
       GROUP BY squad_id
@@ -390,7 +396,7 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
     SELECT squad.id AS "squadId",
       COALESCE(aggregate.count, 0)::integer AS count,
       aggregate.first_demand_at AS "firstDemandAt", aggregate.unserved_since AS "unservedSince",
-      aggregate.agent_ids AS "agentIds", COALESCE(aggregate.unknown_routes, false) AS "unknownRoutes",
+      aggregate.agent_ids AS "agentIds", aggregate.agent_demand AS "agentDemand", COALESCE(aggregate.unknown_routes, false) AS "unknownRoutes",
       (SELECT jsonb_agg(jsonb_build_object('id', message.id, 'recipientId', message.recipient_id,
         'senderType', message.sender_type, 'metadata', jsonb_build_object(
           'source', message.metadata->'source', 'wakeEligible', message.metadata->'wakeEligible',
@@ -438,6 +444,8 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
     }
   }
   const clocks = await getStreamDemandClocks([...routesByStream.values()].flat(), input.now)
+  const overdueCalls = await findOverdueToolCalls(input.now)
+  const stalledCutoff = new Date(input.now.getTime() - FOREGROUND_PROGRESS_WINDOW_MS)
   const snapshots = new Map<string, SquadDemandSnapshot>()
   for (const row of rows) {
     const eligible: InboxDemand[] = []
@@ -449,10 +457,14 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
       (message) => message.agentStatus !== 'dormant' || wakingAgents.has(message.recipientId)
     )
     const streamClocks = new Map<StreamDemand, number>()
+    const waiting: StalledWork[] = (row.agentDemand ?? []).map((item) => ({
+      agentId: item.agentId,
+      since: new Date(item.since),
+    }))
     for (const stream of row.streams ?? []) {
-      const groups = new Map<number | undefined, { busy: boolean; clocks: number[] }>()
+      const groups = new Map<number | undefined, { busy: boolean; clocks: number[]; agentIds: string[] }>()
       for (const route of routesByStream.get(stream) ?? []) {
-        const group = groups.get(route.attemptId) ?? { busy: false, clocks: [] }
+        const group = groups.get(route.attemptId) ?? { busy: false, clocks: [], agentIds: [] }
         const clock = clocks.get(route.key)!
         group.busy ||=
           clock.slotWaiting ||
@@ -462,33 +474,59 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
             new Date(clock.progressAt).getTime() > input.now.getTime() - FOREGROUND_PROGRESS_WINDOW_MS
           )
         group.clocks.push(new Date(clock.unservedSince).getTime())
+        if (route.agentId) group.agentIds.push(route.agentId)
         groups.set(route.attemptId, group)
       }
       // Any alternative can serve one route. Only independent runnable routes
       // compete for the oldest unserved clock; a stale sibling remains visible.
-      const unserved = [...groups.values()].flatMap((group) => (group.busy ? [] : [Math.max(...group.clocks)]))
+      const unserved = [...groups.values()].flatMap((group) => {
+        if (group.busy) return []
+        const since = Math.max(...group.clocks)
+        // Alternatives for one route are equally able to serve it; naming the first is enough.
+        waiting.push({ workStreamId: stream.id, agentId: group.agentIds[0], since: new Date(since) })
+        return [since]
+      })
       if (unserved.length) streamClocks.set(stream, Math.min(...unserved))
     }
+    // A run stuck in a tool call still looks busy to every other source, and an agent without a stream
+    // has no other source at all. Count it unless its stream is already listed as stalled.
+    const overdue = overdueCalls.filter((call) => call.squadId === row.squadId)
+    const overdueAlone = overdue.filter(
+      (call) =>
+        !waiting.some((item) => item.workStreamId && item.agentId === call.agentId && item.since <= stalledCutoff)
+    )
     const streams = [...streamClocks.keys()]
     const dates = [
       ...streams.map((stream) => new Date(stream.createdAt).getTime()),
       ...messages.map((message) => new Date(message.createdAt).getTime()),
+      ...overdueAlone.map((call) => call.since.getTime()),
     ]
     if (row.firstDemandAt) dates.push(new Date(row.firstDemandAt).getTime())
-    const unservedTimes = [
-      ...streamClocks.values(),
-      ...messages.map((message) =>
+    const messageClocks = messages.map((message) => ({
+      agentId: message.recipientId,
+      since: new Date(
         Math.max(new Date(message.createdAt).getTime(), message.readyAt ? new Date(message.readyAt).getTime() : 0)
       ),
+    }))
+    const unservedTimes = [
+      ...streamClocks.values(),
+      ...messageClocks.map((message) => message.since.getTime()),
+      ...overdueAlone.map((call) => call.since.getTime()),
     ]
+    const stalled = stalledWorkBefore(stalledCutoff, [
+      ...waiting,
+      ...messageClocks,
+      ...overdue.map((call) => ({ agentId: call.agentId, since: call.since, toolName: call.toolName })),
+    ])
     if (row.unservedSince) unservedTimes.push(new Date(row.unservedSince).getTime())
     // An undispatched stream or a schedule may still need routing/spawning.
     // Keep its demand, but do not invent a provider explanation for it.
     snapshots.set(row.squadId, {
-      count: Number(row.count) + messages.length + streams.length,
+      count: Number(row.count) + messages.length + streams.length + overdueAlone.length,
       firstDemandAt: dates.length ? new Date(Math.min(...dates)) : null,
       unservedSince: unservedTimes.length ? new Date(Math.min(...unservedTimes)) : null,
-      ...(!row.unknownRoutes && streams.length === 0 && dates.length > 0
+      ...(stalled.length ? { stalled } : {}),
+      ...(!row.unknownRoutes && streams.length === 0 && overdueAlone.length === 0 && dates.length > 0
         ? { agentIds: [...new Set([...(row.agentIds ?? []), ...messages.map((message) => message.recipientId)])] }
         : {}),
     })
