@@ -75,6 +75,7 @@ opens a transaction, and as a query on a connection otherwise.
 Core runs with Postgres's JIT compilation off. Postgres compiles a statement to machine code when its
 estimated cost is over 100,000, and does so again on every run. A long statement with many subqueries
 passes that limit with hardly any data, and the pool connection is taken while it compiles.
+Postgres 19 turned JIT off by default for this reason; up to Postgres 18 it is on.
 
 `disableJitForCore` (`db/jit.ts`) stores `jit = off` for Core's login role in Core's database. It runs
 before the migrations on every API and worker start and in `bun db:migrate`; the test database setup

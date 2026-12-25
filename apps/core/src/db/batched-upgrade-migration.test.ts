@@ -104,8 +104,8 @@ describe('upgrading a database many migrations behind', () => {
     // Every session opened from now on runs without JIT compilation (db/jit.ts).
     const later = createPostgresConnection(urlFor(databaseName), { max: 1, onnotice: () => {} })
     try {
-      const [setting] = await later`SELECT current_setting('jit') AS jit`
-      expect(setting!.jit).toBe('off')
+      const [setting] = await later`SELECT setting, source FROM pg_settings WHERE name = 'jit'`
+      expect(setting).toMatchObject({ setting: 'off', source: 'database user' })
     } finally {
       await later.end()
     }
