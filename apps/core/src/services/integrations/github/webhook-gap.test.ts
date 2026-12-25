@@ -6,7 +6,7 @@ const at = (minutes: number) => new Date(start + minutes * 60_000)
 
 function fixture(mark: Date | null) {
   const clock = { now: at(0) }
-  const store = {
+  const store: GitHubWebhookGapStore & { mark: Date | null; down: boolean } = {
     mark,
     down: false,
     async load() {
@@ -17,7 +17,7 @@ function fixture(mark: Date | null) {
       if (store.down) throw new Error('database unavailable')
       store.mark = value
     },
-  } satisfies GitHubWebhookGapStore & { mark: Date | null; down: boolean }
+  }
   return { clock, store, gap: () => new GitHubWebhookGap(store, () => clock.now) }
 }
 
