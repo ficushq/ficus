@@ -4140,8 +4140,8 @@ export const machineBoxes = pgTable(
     // Whether the box has its own /tmp, as its last provision reported it:
     // 'private', 'waiting' (still on the machine's shared /tmp; the next
     // provision tries again), 'failed' (this machine refused the settings, so it
-    // stays shared) or 'private_until_restart' (refused, but its running user
-    // manager still has them). A reboot can change what the box uses; the row
+    // stays shared) or 'private_until_restart' (its running user manager still
+    // has them, but would start without them). A reboot can change what the box uses; the row
     // says so after its next provision. Null until a provision reports it.
     tmpIsolation: text('tmp_isolation'),
     // Migration fence: true while a manual rebalance is moving this box to

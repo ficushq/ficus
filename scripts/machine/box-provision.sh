@@ -766,8 +766,9 @@ BOX_TMP_ROOT="/var/lib/ficus/box-tmp"
 BOX_TMP_DROPIN=50-ficus-box-tmp.conf
 # This run's result, for report_box_tmp:
 #   private                the box has its own directories
-#   private_until_restart  its running manager has them, but this host now
-#                          refuses the settings: shared after the next restart
+#   private_until_restart  its running manager has them, but its unit does not
+#                          (refused, or not confirmed again yet): shared after
+#                          the next restart
 #   waiting                still shared; the next provision tries again
 #   failed                 still shared; not tried again until something changes
 BOX_TMP_STATE=private
@@ -1119,19 +1120,19 @@ BOX_TMP_RESTART_LIMIT=3
 # does not come up with them, go back to how it ran before; only a manager that
 # does not start without the settings either fails the provision.
 convert_user_manager() { # MANAGER UNIT
-  local rc=0 count=0 fingerprint saved before after
+  local rc=0 count=0 started=0 fingerprint saved
   echo "box-provision.sh: restarting ${UNIX_USER}'s user manager to give it a private /tmp" >&2
   if [ "${DEFER_SOCKET_START}" = true ]; then
     # Core holds this socket closed: the new manager must not start it at
     # boot. provision_box enables it again, without starting it.
     run_as_box rm -f "$(user_home)/.config/systemd/user/sockets.target.wants/${USER_SOCKET_NAME}" || return 1
   fi
-  before="$(unit_main_pid "$1")" || before=""
-  restart_user_manager || true
-  after="$(unit_main_pid "$1")" || after=""
-  process_tmp_private "${after}" || rc=$?
-  # The old manager is still there, so nothing was learned about the settings.
-  if [ "${rc}" = 1 ] && [ "${after}" = "${before}" ]; then rc=2; fi
+  restart_user_manager || started=$?
+  process_tmp_private "$(unit_main_pid "$1")" || rc=$?
+  # Only a manager that finished starting shows what the settings do. After a
+  # failed or timed-out start, the process can be the old one, or a new one that
+  # has not entered its mounts yet: systemd names it as soon as it is forked.
+  if [ "${rc}" = 1 ] && [ "${started}" != 0 ]; then rc=2; fi
   if [ "${rc}" = 0 ]; then
     "${SUDO[@]}" rm -f "$(box_tmp_record restarts)"
     return 0
@@ -1189,6 +1190,16 @@ adopt_private_tmp() {
   case "${BOX_TMP_TRIAL}:${rc}" in
     refused:0) BOX_TMP_STATE=private_until_restart ;;
     refused:*) BOX_TMP_STATE=failed ;;
+    unclear:0)
+      # After an earlier refusal the box has no proven settings to keep.
+      if [ "${BOX_TMP_USE}" = none ]; then
+        BOX_TMP_STATE=private_until_restart
+        BOX_TMP_DETAIL="${BOX_TMP_DETAIL}; the next provision tries again"
+      else
+        BOX_TMP_STATE=private
+        BOX_TMP_DETAIL=""
+      fi
+      ;;
     *:0)
       BOX_TMP_STATE=private
       BOX_TMP_DETAIL=""

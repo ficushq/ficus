@@ -298,6 +298,13 @@ ln -s "$STUB_R$(sed -n "s|^BindPaths=\(.*\):/var/tmp$|\1|p" "$unit")" "$p/root/v
 [ ! -f "$STUB_R/fakedb/ignore-shm" ] || { rmdir "$p/root/dev/shm"; ln -s "$STUB_R/dev/shm" "$p/root/dev/shm"; }
 [ ! -f "$STUB_R/fakedb/trial-dies" ] || rm -rf "$p"'
     shim fake-manager-start '
+rm -f "$STUB_R/fakedb/manager-pid"
+# A start that times out after the fork: a new PID, not in its mounts yet.
+if [ -f "$STUB_R/fakedb/manager-late" ] && ls "$STUB_R/etc/systemd/system/user@1001.service.d/50-ficus-box-tmp.conf" >/dev/null 2>&1; then
+  id -nG "$1" >"$STUB_R/fakedb/manager-groups"
+  mkdir -p "$STUB_R/proc/4003/root"; ln -sfn "$STUB_R/tmp" "$STUB_R/proc/4003/root/tmp"
+  echo 4003 >"$STUB_R/fakedb/manager-pid"; exit 124
+fi
 if [ -f "$STUB_R/fakedb/manager-slow" ] && ls "$STUB_R/etc/systemd/system/user@1001.service.d/50-ficus-box-tmp.conf" >/dev/null 2>&1; then exit 124; fi
 [ ! -f "$STUB_R/fakedb/manager-refuses" ] || ! ls "$STUB_R/etc/systemd/system/user@1001.service.d/50-ficus-box-tmp.conf" >/dev/null 2>&1 || exit 1
 id -nG "$1" >"$STUB_R/fakedb/manager-groups"
@@ -406,7 +413,7 @@ case "$verb" in
       exit 1
     fi
     case " $* " in
-      *" MainPID "*" user@1001.service "*) if [ -f "$STUB_R/fakedb/manager-groups" ]; then echo 4001; else echo 0; fi; exit 0 ;;
+      *" MainPID "*" user@1001.service "*) if [ -f "$STUB_R/fakedb/manager-groups" ]; then cat "$STUB_R/fakedb/manager-pid" 2>/dev/null || echo 4001; else echo 0; fi; exit 0 ;;
       # 226 is systemd saying it could not apply the mounts or namespaces.
       *" ExecMainStatus "*)
         code=0
@@ -2338,6 +2345,40 @@ d /var/lib/ficus/box-tmp/${BOX}/var-tmp 1777 root root -"
   user_provision
   expect_eq 'refused on a converted box: shared and reported so after the restart' \
     "$PROV_RC $(manager_tmp) $(tmp_state | cut -d' ' -f1)" "0 ${R}/tmp failed"
+  rm -rf "${R}"
+
+  # Settings to try again after such a refusal, but an unclear trial: the unit
+  # still has none, so the box is private only until its manager restarts.
+  make_host
+  docker_shims
+  user_provision
+  touch "${R}/fakedb/refuse-box-tmp"
+  user_provision
+  rm "${R}/fakedb/refuse-box-tmp"
+  echo boot-2 >"${R}/proc/sys/kernel/random/boot_id"
+  touch "${R}/fakedb/trial-timeout"
+  user_provision
+  expect_eq 'unclear after a refusal: private until the manager restarts, and to be retried' \
+    "$PROV_RC $(manager_starts) $(tmp_state)" \
+    '0 0 private_until_restart the test unit did not start in time; the next provision tries again'
+  rm "${R}/fakedb/trial-timeout"
+  user_provision
+  expect_eq 'unclear after a refusal: the next provision gives the unit its settings back' \
+    "$PROV_RC $(manager_starts) $(tmp_state) $([ -e "$(manager_dropins)/50-ficus-box-tmp.conf" ] && echo dropin)" '0 0 private dropin'
+  rm -rf "${R}"
+
+  # The start times out with a new process that still sees the shared /tmp.
+  # That is the moment before it enters its mounts, not a refusal.
+  legacy_box
+  touch "${R}/fakedb/manager-late"
+  user_provision
+  expect_eq 'late manager: one timed-out start is not a refusal' \
+    "$PROV_RC $(manager_tmp) $(tmp_state)" \
+    "0 ${R}/tmp waiting the user manager did not come up in time with the settings (1 of 3)"
+  rm "${R}/fakedb/manager-late"
+  user_provision
+  expect_eq 'late manager: converts at the next provision, in the same boot' \
+    "$PROV_RC $(manager_tmp) $(tmp_state)" "0 ${R}/var/lib/ficus/box-tmp/${BOX}/tmp private"
   rm -rf "${R}"
 
   # A manager that is only slow to come up is not refused: the box goes back to

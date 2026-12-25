@@ -584,6 +584,11 @@ An existing box's manager that does not come up with the settings in time is
 started again without them, and the next provision tries again. After three such
 provisions in a row it counts as refused.
 
+**Cleanup.** `/etc/tmpfiles.d/ficus-box-<user>.conf` applies Ubuntu's rules:
+`/tmp` is emptied at boot and loses entries older than 30 days, `/var/tmp` is
+kept. Removing a box deletes its directories. They are not archived or
+migrated, and storage reports, which measure box homes, do not include them.
+
 **Existing boxes.** A running unit keeps the mounts it started with. A
 system-mode box changes when its server restarts, which a reprovision does
 anyway. A user-mode box needs its user manager restarted once. Provisioning does
@@ -603,13 +608,13 @@ and a machine reboot also converts it.
 state on the box's row as `tmpIsolation`, which `GET /api/machines/:id` returns
 for each box, and logs a warning unless it is `private`:
 
-| `tmpIsolation`          | Meaning                                                                                             |
-| ----------------------- | --------------------------------------------------------------------------------------------------- |
-| `private`               | The box has its own directories.                                                                    |
-| `waiting`               | Still shared. The next provision tries again; the log line says what it waits for.                  |
-| `failed`                | Still shared, because this machine refused the settings.                                            |
-| `private_until_restart` | Private now, but this machine refused the settings, so shared once the box's user manager restarts. |
-| `null`                  | No provision has reported it since this was added, or the box has just moved.                       |
+| `tmpIsolation`          | Meaning                                                                                                                                                          |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `private`               | The box has its own directories.                                                                                                                                 |
+| `waiting`               | Still shared. The next provision tries again; the log line says what it waits for.                                                                               |
+| `failed`                | Still shared, because this machine refused the settings.                                                                                                         |
+| `private_until_restart` | Private now, but shared once the box's user manager restarts: this machine refused the settings, or has not confirmed them again since. The log line says which. |
+| `null`                  | No provision has reported it since this was added, or the box has just moved.                                                                                    |
 
 The value is from the last provision, so a box that a reboot converted keeps
 showing `waiting` until its next one.
