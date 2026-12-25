@@ -38,8 +38,6 @@ export const REPO_ROOT = resolve(import.meta.dir, '..')
  * a suite in a job nobody waits for does not block a merge.
  */
 export const LANES_OUTSIDE_REQUIRED_CHECK: Readonly<Record<string, string>> = {
-  'subprocess-shards': 'real-subprocess Core tests, reported by its own `subprocess-tests` check',
-  'local-setup': 'the local setup suites, run in the job that then exercises a real setup end to end',
   'macos-portability-suite': 'needs a Darwin host, and is reported by the `macOS portability` check',
 }
 
