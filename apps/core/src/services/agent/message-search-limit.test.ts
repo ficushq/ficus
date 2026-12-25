@@ -81,7 +81,7 @@ describe('MessageSearchLimiter', () => {
     const first = run('first', agent('a'))
     const scope = new QueryCancellationScope()
     // Handled from the start: it is refused as soon as another search looks at the line.
-    const gone = expect(scope.run(() => run('gone', agent('a')))).rejects.toBeInstanceOf(MessageSearchBusyError)
+    const gone = scope.run(() => run('gone', agent('a'))).catch((error: unknown) => error)
     const next = run('next', agent('a'))
     scope.abandon()
     finish('first')
@@ -89,7 +89,7 @@ describe('MessageSearchLimiter', () => {
     expect(started).toEqual(['first', 'next'])
     finish('next')
     await Promise.all([first, next])
-    await gone
+    expect(await gone).toBeInstanceOf(MessageSearchBusyError)
   })
 })
 
@@ -100,10 +100,10 @@ describe('a caller that hung up while waiting', () => {
     const first = run('first', agent('a'))
     const scope = new QueryCancellationScope()
     // Handled from the start: it is refused as soon as another search looks at the line.
-    const gone = expect(scope.run(() => run('gone', agent('a')))).rejects.toBeInstanceOf(MessageSearchBusyError)
+    const gone = scope.run(() => run('gone', agent('a'))).catch((error: unknown) => error)
     scope.abandon()
     const next = run('next', agent('a'))
-    await gone
+    expect(await gone).toBeInstanceOf(MessageSearchBusyError)
     finish('first')
     await settle()
     finish('next')
