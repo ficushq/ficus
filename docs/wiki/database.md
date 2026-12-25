@@ -72,12 +72,54 @@ opens a transaction, and as a query on a connection otherwise.
 
 ### Long statements and JIT
 
-Postgres compiles a statement to machine code (JIT) when its estimated cost is over 100,000, and does so
-again on every run. A long statement with many subqueries passes that limit with hardly any data: the
-squad demand snapshot took 5.9 s on an almost empty database, of which 1 ms was reading. The pool
-connection is taken the whole time. Run such a statement with `executeWithoutJit` (`db/without-jit.ts`),
-which turns JIT off for that one transaction and can also give the statement a time limit. To check a
-statement, look for a `JIT:` section at the end of `EXPLAIN (ANALYZE)`.
+Core runs with Postgres's JIT compilation off. Postgres compiles a statement to machine code when its
+estimated cost is over 100,000, and does so again on every run. A long statement with many subqueries
+can pass that limit while it reads few rows, and the pool connection is taken while it compiles.
+Postgres 19 turned JIT off by default for this reason; up to Postgres 18 it is on.
+
+`disableJitForCore` (`db/jit.ts`) stores `jit = off` for Core's login role in Core's database. It runs
+before the migrations on every API and worker start and in `bun db:migrate`; the test database setup
+runs the same SQL.
+
+- **Behind a pooler:** Postgres applies the setting to each session it opens, so it needs nothing from
+  PgBouncer. A startup parameter would be ignored or refused, and a plain `SET` would stay on a server
+  connection that other clients share.
+- **No operator step:** a role may change its own defaults. If the database refuses, Core logs a warning
+  and starts with JIT as it was.
+- **Sessions already open keep their old setting.** On the first start with this change, connections
+  another process or the pooler already holds change only when they are replaced, by default within an hour.
+- **To use JIT anyway:** `ALTER ROLE <role> IN DATABASE <db> SET jit = on`. Core keeps an existing choice
+  for its role and database.
+
+Measured on Postgres 18.6 with synthetic data, default JIT limits, JIT on and off in turn. No live
+instance was measured. The small set has 300,000 messages, 5,000 agents and 3,000 streams; the large set
+has four times as much. "Not compiled" means the estimate stayed under the limit.
+
+| Statement                                | Small, JIT on | Small, off | Large, JIT on | Large, off   |
+| ---------------------------------------- | ------------- | ---------- | ------------- | ------------ |
+| Squad demand snapshot                    | not compiled  | 21 ms      | 464 ms        | 90 ms        |
+| Its stream clocks, 200 routes            | not compiled  | 13 ms      | 143 ms        | 15 ms        |
+| The same without attempts                | not compiled  | 20 ms      | 215 ms        | 44 ms        |
+| Overdue tool calls                       | not compiled  | 0.6 ms     | not compiled  | 3 ms         |
+| Eight scans of all messages              | not compiled  | 63–148 ms  | 371–1,973 ms  | 362–2,057 ms |
+| Snapshot before it was rewritten         | 8,029 ms      | 2,614 ms   | 47.9 s        | 42.9 s       |
+| Stream clocks before they were rewritten | 405 ms        | 341 ms     | 1,709 ms      | 1,742 ms     |
+
+The first four rows are medians of 5 runs. The others are medians of 5 on the small set and of 2 on the
+large one. The snapshot's estimate was 63,000 on the small set and 248,000 on the large one, the clocks'
+87,000 and 258,000.
+
+The statements came from the main page-load requests, eight worker jobs and part of the focused tests,
+so this is not every Core statement. The message scans came from the tests. No statement got clearly
+faster with JIT: on the large set, five of the eight scans and the old clocks were up to 15% faster with
+it and the other scans slower, which two runs cannot tell from noise.
+
+To check a statement, look for a `JIT:` section at the end of `EXPLAIN (ANALYZE)`, in a session with
+`SET jit = on`.
+
+To give a statement a time limit, set `statement_timeout` for its transaction, as `SnapshotTimeLimit`
+(`services/fleet-alerts/snapshot-time-limit.ts`) does for the stall check. Postgres then ends the statement
+itself, which frees the pool connection.
 
 ### Work under the GitHub authority lock
 

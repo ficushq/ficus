@@ -1,6 +1,6 @@
-import type { SQL } from 'drizzle-orm'
+import { sql, type SQL } from 'drizzle-orm'
+import { db } from '../../db'
 import { getPostgresError } from '../../db/errors'
-import { executeWithoutJit } from '../../db/without-jit'
 
 /** The snapshot runs every minute and normally takes a fraction of a second. */
 export const SNAPSHOT_TIME_LIMIT_MS = 10_000
@@ -35,7 +35,12 @@ export class SnapshotTimeLimit {
 
   async read<T extends Record<string, unknown>>(query: SQL) {
     try {
-      return await executeWithoutJit<T>(query, () => this.check())
+      return await db.transaction(async (tx) => {
+        // Asked for only once the connection is there, so the wait for it counts too. The setting ends
+        // with the transaction, also behind a transaction pooler.
+        await tx.execute(sql`SELECT set_config('statement_timeout', ${String(this.check())}, true)`)
+        return tx.execute<T>(query)
+      })
     } catch (error) {
       if (getPostgresError(error)?.code !== QUERY_CANCELED) throw error
       throw new SnapshotTimeLimitError(this.limitMs, { cause: error })

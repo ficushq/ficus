@@ -100,6 +100,15 @@ describe('upgrading a database many migrations behind', () => {
     expect(binding?.agent_id).toBe(managerId)
     const [concierge] = await connection`SELECT agent_type_id FROM agents WHERE id = ${conciergeId}`
     expect(concierge!.agent_type_id).toBe('consultant')
+
+    // Every session opened from now on runs without JIT compilation (db/jit.ts).
+    const later = createPostgresConnection(urlFor(databaseName), { max: 1, onnotice: () => {} })
+    try {
+      const [setting] = await later`SELECT setting, source FROM pg_settings WHERE name = 'jit'`
+      expect(setting).toMatchObject({ setting: 'off', source: 'database user' })
+    } finally {
+      await later.end()
+    }
   })
 })
 

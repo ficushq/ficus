@@ -65,7 +65,6 @@ test('the snapshot reads active work, not the agents, streams and messages a squ
   const reads: Array<Record<string, number>> = []
   await db
     .transaction(async (tx) => {
-      await tx.execute(sql`SET LOCAL jit = off`)
       await tx.execute(sql`CREATE FUNCTION pg_temp.fid(kind text, n int) RETURNS uuid LANGUAGE sql IMMUTABLE
         AS $$ SELECT md5(kind || ${sql.raw(`'${squadId}'`)} || n)::uuid $$`)
       await tx.execute(

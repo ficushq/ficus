@@ -141,7 +141,6 @@ export async function waitForDbAndMigrate(): Promise<void> {
   // A bundle older or newer than the migrations folder refuses before connecting,
   // taking the advisory lock, or opening any transaction or DDL.
   assertMigrationsMatchBuild(migrationsFolder)
-  await waitForDb(() => client`SELECT 1`)
 
   // PostgreSQL advisory locks are session-scoped, so locking, migration, and
   // unlocking must all use the same connection — a DIRECT one (never the
@@ -150,6 +149,9 @@ export async function waitForDbAndMigrate(): Promise<void> {
   await withDedicatedConnectionSlot(async () => {
     const direct = createPostgresConnection(getDirectConnectionString(), { max: 1, onnotice: () => {} })
     try {
+      // Not through the main pool yet: its connections would keep the defaults of a role that
+      // migrateDatabase is about to change (db/jit.ts).
+      await waitForDb(() => direct`SELECT 1`)
       const connection = await direct.reserve()
       try {
         await withMigrationLock(connection, () => migrateDatabase(connection, { migrationsFolder }))
@@ -161,6 +163,8 @@ export async function waitForDbAndMigrate(): Promise<void> {
       await direct.end({ timeout: 5 })
     }
   })
+  // The pool can take another way to the database (a pooler), which must answer too.
+  await waitForDb(() => client`SELECT 1`)
 }
 
 export * from './schema'
