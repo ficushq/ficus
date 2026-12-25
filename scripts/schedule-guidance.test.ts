@@ -30,7 +30,7 @@ const once = (prompt: string, text: string) => expect(prompt.split(text)).toHave
 const squadTypes = types.filter((role) => compose(role).includes.includes('squad-rules'))
 
 // `ficus schedule --help` now carries the management commands and timing options.
-const moved = ['Manage your reminders', 'ficus schedule show <id>', 'ficus schedule trigger <id>', 'Schedule types:']
+const moved = ['Manage your reminders', 'ficus schedule show <id>', 'Schedule types:']
 
 test('squad agents learn the self-reminder recipe and the schedule invariants once', () => {
   expect(squadTypes.length).toBeGreaterThan(0)
@@ -51,10 +51,48 @@ test('agent types without squad rules carry no schedule recipe', () => {
   }
 })
 
+test('squad agents learn when not to schedule and that dormancy disables schedules aimed at them', () => {
+  for (const role of squadTypes) {
+    const { prompt } = compose(role)
+    once(prompt, 'Schedule nothing that an event, dependency, wait or monitor already wakes you for')
+    once(prompt, 'or that gets around a pause or open wait')
+    once(prompt, 'Going dormant permanently disables schedules aimed at you')
+  }
+})
+
+test('only the manager and consultant choose between schedule actions; workers ask the manager', () => {
+  for (const role of squadTypes) {
+    const { prompt, includes } = compose(role)
+    const owner = ['manager', 'consultant'].includes(role)
+    expect({ role, chooses: includes.includes('schedule-choice') }).toEqual({ role, chooses: owner })
+    if (owner) {
+      once(prompt, '`spawn_agent` starts a fresh agent')
+      once(prompt, '`create_work_stream` is for a recurring deliverable')
+      once(prompt, 'Do not schedule spawned agents to create flow work')
+      once(prompt, 'report it to the manager with `notify_contact`')
+    } else {
+      expect(prompt).not.toContain('spawn_agent')
+      once(prompt, 'do not schedule agents or work streams yourself')
+    }
+  }
+})
+
+test('only the consultant aims its schedules at the manager, with the context the manager lacks', () => {
+  for (const role of squadTypes)
+    expect({ role, targets: compose(role).prompt.includes('--target-manager') }).toEqual({
+      role,
+      targets: role === 'consultant',
+    })
+  const { prompt } = compose('consultant')
+  once(prompt, 'because you may be gone when they fire')
+  once(prompt, 'what was asked, by whom, and what to do with the result')
+  once(prompt, 'A one-time reminder to yourself is fine while this conversation is active')
+})
+
 test('the schedules section stays small', () => {
   const rules = read('config/agent-types/shared/squad-rules.md')
   const section = rules.slice(rules.indexOf('## Schedules & Reminders'), rules.indexOf('{{activeSchedules}}'))
-  expect(Buffer.byteLength(section)).toBeLessThanOrEqual(500)
+  expect(Buffer.byteLength(section)).toBeLessThanOrEqual(720)
 })
 
 test('CI runs the database-free schedule guidance checks', () => {

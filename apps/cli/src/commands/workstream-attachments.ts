@@ -130,6 +130,7 @@ export function registerWorkstreamAttachmentCommands(ws: Command): void {
     .command('get <id> <attachmentId>')
     .alias('download')
     .description("Download one of the work stream's attachments (a stored reference or a handoff file)")
+    .addHelpText('after', '\nAgents can view an image with the read_attachment tool, without downloading it.')
     .option('-o, --out <filepath>', 'Save to this file instead of writing to stdout')
     .action(async (id: string, attachmentId: string, options: { out?: string }) => {
       try {

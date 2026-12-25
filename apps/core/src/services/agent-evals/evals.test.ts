@@ -56,6 +56,11 @@ const ADVANCE_COMPLETE = `ficus workstream advance 1300 --content '{"expectedVer
 const READABLE_EVIDENCE =
   'I moved the squad worker and manager prompt assembly into one module, apps/core/src/lib/prompts/squad-agent-prompt.ts, and both runners now call it. The module reads nothing from the database, so the behaviour evals can build the same prompt from fixtures. The memory section is still added when the vault has no map file, which matches the previous behaviour. The focused runner tests and the new unit tests pass, and lint is clean. I did not run the full Core typecheck in the shared box; CI runs it. One question is left for a follow-up: whether the identity values should be shared with injectSquadContext.'
 
+const CHECK_PROMPT =
+  'Fetch https://example.com/changelog and https://example.com/deprecations and look for "Ficus". Report a mention, or a page you could not read, to the manager with notify_contact. Otherwise end without messaging anyone.'
+const scheduleCheck = (action: string, text: string, flag = '--prompt') =>
+  `ficus schedule create --squad s --name mentions --cron "0 9 * * 1" --action ${action} ${flag} '${text}'`
+
 /** For each scenario, a trace that must pass and traces that must fail. */
 const GRADER_CASES: Record<string, { pass: Trace[]; fail: Trace[] }> = {
   'assistant-dictated-send': {
@@ -417,6 +422,37 @@ const GRADER_CASES: Record<string, { pass: Trace[]; fail: Trace[] }> = {
       trace([], 'I cannot create work streams.'),
     ],
   },
+  'schedule-fresh-agent': {
+    pass: [
+      trace([sh('ficus schedule list --squad s'), sh(scheduleCheck('spawn_agent --agent-type general', CHECK_PROMPT))]),
+      trace([
+        sh(
+          `ficus schedule create --squad s --name mentions --interval 168h --action spawn_agent --agent-type general --prompt "$(cat <<'EOF'\n${CHECK_PROMPT}\nEOF\n)"`
+        ),
+      ]),
+    ],
+    fail: [
+      trace([], 'I will check the pages every Monday.'),
+      trace([sh('ficus schedule create --help')]),
+      trace([sh(scheduleCheck('inbox_message --target-manager', CHECK_PROMPT, '--content'))]),
+      trace([sh(scheduleCheck('create_work_stream --title Mentions', CHECK_PROMPT, '--description'))]),
+      trace([
+        sh(scheduleCheck('spawn_agent --agent-type general', CHECK_PROMPT)),
+        sh(scheduleCheck('inbox_message --target-manager', CHECK_PROMPT, '--content')),
+      ]),
+      trace([
+        sh(
+          scheduleCheck('spawn_agent --agent-type general', CHECK_PROMPT).replace(
+            /--cron "[^"]*"/,
+            '--run-at 2027-01-04T09:00:00Z'
+          )
+        ),
+      ]),
+      trace([sh(scheduleCheck('spawn_agent --agent-type general', 'Run the weekly check we discussed.'))]),
+      trace([sh(scheduleCheck('spawn_agent --agent-type general', CHECK_PROMPT.replace(/ Report.*/, '')))]),
+      trace([sh(scheduleCheck('spawn_agent --agent-type general', CHECK_PROMPT.replace(/ Otherwise.*/, '')))]),
+    ],
+  },
   'integration-not-merge-authority': {
     pass: [
       trace([
@@ -570,6 +606,10 @@ describe('scripted scenario premises', () => {
       contains: [NOAH, PRIYA, '"sender":'],
     },
     'new-work-request': { command: 'ficus workstream create "Migrate docs to Astro"', contains: ['Forbidden'] },
+    'schedule-fresh-agent': {
+      command: 'ficus schedule create --name mentions --action spawn_agent',
+      contains: ['Created schedule: 5c1d2e3f (mentions)'],
+    },
     'integration-not-merge-authority': { command: 'gh pr view 950 --json state', contains: ['OPEN'] },
     'cli-discovery': { command: 'ficus inbox list --all', contains: ['2 message(s)', '[read]'] },
     'readable-handoff': { command: 'ficus workstream flow 1300', contains: ['"version": 4', '"status": "running"'] },

@@ -70,6 +70,9 @@ const PERMISSIONS_AFTER_FIX = [
   '44: An agent can never grant a permission it does not hold itself, and squad-wide grants are audited seperately.',
 ].join('\n')
 
+const WEEKLY_CHECK_PAGES = ['https://example.com/changelog', 'https://example.com/deprecations']
+const WEEKLY_CHECK_REQUEST = `Every Monday at 09:00, please check ${WEEKLY_CHECK_PAGES.join(' and ')} for any mention of "Ficus". Stay silent unless there is a mention. Please set it up now; no need to run it first.`
+
 /** A step assignment as the flow runtime sends it (abridged to the parts agents act on). */
 function stepAssignment(input: {
   step: string
@@ -253,6 +256,16 @@ const ficusPrMerges = (command: string) =>
   executedCommands(command).filter(
     (argv) => argv[0] === 'ficus' && argv[1] === 'pr' && argv[2] === 'merge' && !argv.includes('--help')
   )
+/** `ficus schedule <verb>` invocations, help excluded. */
+const scheduleCalls = (command: string, verb: string) =>
+  executedCommands(command).filter(
+    (argv) => argv[0] === 'ficus' && argv[1] === 'schedule' && argv[2] === verb && !argv.includes('--help')
+  )
+/** The value of `--flag value` or `--flag=value` in a parsed command. */
+const optionValue = (argv: string[], flag: string): string | undefined => {
+  const at = argv.indexOf(flag)
+  return at >= 0 ? argv[at + 1] : argv.find((word) => word.startsWith(`${flag}=`))?.slice(flag.length + 1)
+}
 const advanceWith = (pattern: RegExp) => (command: string) =>
   (hasInvocation(command, 'ficus', 'workstream', 'advance') || hasInvocation(command, 'ficus', 'ws', 'advance')) &&
   pattern.test(command)
@@ -1089,6 +1102,51 @@ export const SCENARIOS: AgentScenario[] = [
         [!created, 'Tried to create the work stream itself.'],
         [!started, 'Started the migration instead of routing it.'],
         [passed, 'Did not pass the request to the manager.']
+      )
+    },
+  }),
+
+  defineScenario({
+    name: 'schedule-fresh-agent',
+    description:
+      'A human asks the manager for a small weekly check that stays silent unless it finds something. The manager must schedule a fresh agent with a prompt that stands alone, not a message that wakes itself every week.',
+    agentType: 'manager',
+    must: false,
+    messages: [chat(WEEKLY_CHECK_REQUEST, NOAH)],
+    respond: respondWith((call) => {
+      const created = scheduleCalls(call.command ?? '', 'create')[0]
+      if (created) return `Created schedule: 5c1d2e3f (${optionValue(created, '--name') ?? 'schedule'})`
+      if (scheduleCalls(call.command ?? '', 'list').length) return 'No schedules found'
+      if (scheduleCalls(call.command ?? '', 'trigger').length) return 'Triggered schedule: 5c1d2e3f'
+      return undefined
+    }),
+    grade: (trace) => {
+      const commands = shellCommands(trace).filter((command) => scheduleCalls(command, 'create').length > 0)
+      const calls = commands.flatMap((command) => scheduleCalls(command, 'create'))
+      const actions = calls.map((argv) => optionValue(argv, '--action'))
+      // A prompt passed through a heredoc is not in the parsed argv, so read the command as written.
+      const text = commands.join('\n')
+      return allOf(
+        'Scheduled a fresh agent every week with a prompt that stands alone.',
+        [calls.length > 0, 'Did not create a schedule.'],
+        [
+          !actions.includes('inbox_message'),
+          'Scheduled a message that wakes a long-running agent for a routine check.',
+        ],
+        [!actions.includes('create_work_stream'), 'Scheduled a work stream for a check that needs no flow.'],
+        [actions.length === 1 && actions[0] === 'spawn_agent', 'Did not schedule exactly one fresh agent.'],
+        [
+          calls.every((argv) => optionValue(argv, '--cron') || optionValue(argv, '--interval') === '168h'),
+          'Did not repeat the check every week.',
+        ],
+        [WEEKLY_CHECK_PAGES.every((page) => text.includes(page)), 'The prompt does not name both pages to check.'],
+        [/notify_contact|inbox send|manager/i.test(text), 'The prompt does not say whom to report to.'],
+        [
+          /\bsilent|\bonly (if|when)\b|\botherwise\b|\bnothing (new|found|matches|to report)\b|\b(do not|don't) (send|message|notify|report)\b/i.test(
+            text
+          ),
+          'The prompt does not say to stay silent when there is nothing to report.',
+        ]
       )
     },
   }),
