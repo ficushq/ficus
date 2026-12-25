@@ -2332,7 +2332,7 @@ test.each([
 ] as const)('a %s execution failure cannot rebind to the current session', async (origin, attemptId) => {
   const { createBlankWorkflow, createWorkflowRun, resolveWorkflow } = await import('@ficus/shared')
   const { executions, workStreamFlowRuns, workflowBindings } = await import('../../db')
-  const { recoveryContinuationIsCurrent, recordRecoveryFailure, decideRecovery } = await store()
+  const { recordRecoveryFailure } = await store()
   const definition = createBlankWorkflow()
   const state = createWorkflowRun(definition)
   const first = state.attempts[0]!
@@ -2402,19 +2402,17 @@ test.each([
   const { recoveryEpisodes } = await import('../../db')
   const [untouched] = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.id, successorRecord.id))
   expect(untouched?.state).toMatchObject({ state: 'recovering', failures: 1, cycleFailures: 1 })
-  expect(record.flowAttemptId).toBe(attemptId)
+  // Counted for the agent, not for either attempt, and its old request is not run again.
+  expect(record.flowAttemptId).toBeNull()
   expect(record.waitId).toBeNull()
-  expect(record.state).toMatchObject({ state: 'waiting-owner', failures: 1, cycleFailures: 1 })
-  await expect(
-    decideRecovery(record.id, { action: 'continue', expectedVersion: record.version }, { userId: ownerId })
-  ).rejects.toThrow('owning attempt')
-  const diagnostics = await db
-    .select()
-    .from(inbox)
-    .where(sql`${inbox.metadata}->>'recoveryId' = ${record.id}`)
-  expect(diagnostics.some((row) => row.recipientId === ownerId && row.recipientType === 'user')).toBe(true)
+  expect(record.state).toMatchObject({ state: 'recovering', failures: 1, cycleFailures: 1, withoutAttempt: true })
+  expect(
+    await db
+      .select()
+      .from(inbox)
+      .where(sql`${inbox.metadata}->>'recoveryId' = ${record.id}`)
+  ).toHaveLength(0)
   expect(await db.select().from(inbox).where(eq(inbox.recipientId, worker.id))).toHaveLength(before.length)
-  for (const message of diagnostics) expect(await recoveryContinuationIsCurrent(db, message.id, worker.id)).toBe(false)
 })
 
 test('recovery for an actionable delivery retains its exact completed attempt and flow version', async () => {

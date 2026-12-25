@@ -1,8 +1,12 @@
 import { accessSync, constants, existsSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { CommandLogProvider, type SpawnCommand } from './command-provider'
+import { openFileRange } from './file-search'
+import { componentPrefix } from './stream-utils'
 import {
   clampTailLines,
+  type LogSearchRange,
+  type LogSearchSource,
   type SystemLogComponent,
   type SystemLogStreamOptions,
   type SystemLogStreamResult,
@@ -39,7 +43,20 @@ export class FileLogProvider extends CommandLogProvider {
   }
 
   override stream(...args: Parameters<CommandLogProvider['stream']>): SystemLogStreamResult {
-    const [components] = args
+    this.assertReadable(args[0])
+    return super.stream(...args)
+  }
+
+  async search(components: SystemLogComponent[], range: LogSearchRange): Promise<LogSearchSource[]> {
+    this.assertReadable(components)
+    return components.map((component) => ({
+      component,
+      prefix: componentPrefix(component, components),
+      open: () => openFileRange(this.paths[component], range),
+    }))
+  }
+
+  private assertReadable(components: SystemLogComponent[]): void {
     for (const component of components) {
       const path = this.paths[component]
       try {
@@ -54,6 +71,5 @@ export class FileLogProvider extends CommandLogProvider {
         })
       }
     }
-    return super.stream(...args)
   }
 }

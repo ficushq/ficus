@@ -11,9 +11,10 @@ import { diagnoseSystemLogsConnection, streamSystemLogs, type StreamSystemLogsDe
 const GOOD = 'agent-token-with-system-logs'
 const NO_PERMISSION = 'agent-token-without-system-logs'
 
-type Mode = 'tail' | 'follow' | 'stream-fails' | 'server-error'
+type Mode = 'tail' | 'search' | 'search-refused' | 'follow' | 'stream-fails' | 'server-error'
 let mode: Mode = 'tail'
 let lastRequest: URL | null = null
+let lastMessage: unknown = null
 let core: Server<URL>
 let tunnel: TCPSocketListener<TunnelState>
 let upgradeDroppingProxy: Server<undefined>
@@ -40,6 +41,15 @@ beforeAll(async () => {
     },
     websocket: {
       open(ws) {
+        if (mode === 'search-refused') {
+          ws.send(JSON.stringify({ type: 'error', message: 'You already have a log search running.' }))
+          ws.close(4500, 'Log search failed')
+          return
+        }
+        if (mode === 'search') {
+          ws.send(JSON.stringify({ type: 'search-ready' }))
+          return
+        }
         ws.send(JSON.stringify({ type: 'info', message: 'Streaming system logs via file' }))
         ws.send(new TextEncoder().encode('[worker] first line\n[worker] second line\n'))
         if (mode === 'stream-fails') {
@@ -50,7 +60,13 @@ beforeAll(async () => {
           ws.close(1000, 'Tail complete')
         }
       },
-      message() {},
+      message(ws, data) {
+        lastMessage = JSON.parse(String(data))
+        const search = { since: '2026-12-25T00:00:00.000Z' }
+        ws.send(JSON.stringify({ type: 'info', message: 'Searching system logs via file', search }))
+        ws.send(new TextEncoder().encode('[worker] first line\n[worker] second line\n'))
+        ws.close(1000, 'Search complete')
+      },
     },
   })
 
@@ -113,6 +129,7 @@ afterAll(() => {
 afterEach(() => {
   mode = 'tail'
   lastRequest = null
+  lastMessage = null
 })
 
 function capture() {
@@ -180,6 +197,7 @@ describe('streamSystemLogs through the sandbox tunnel', () => {
     const message = await failureOf(streamSystemLogs(opts(tunnelUrl(), 'expired-token'), capture().deps))
     expect(message).toContain('HTTP 401')
     expect(message).toContain('credentials')
+    expect(message).toContain('background monitor')
     expect(message).not.toContain('expired-token')
   })
 
@@ -197,6 +215,35 @@ describe('streamSystemLogs through the sandbox tunnel', () => {
     expect(out.join('')).toContain('[worker] first line')
     expect(message).toContain('code 4500: Log stream failed')
     expect(message).toContain('Worker log file is missing')
+  })
+})
+
+describe('streamSystemLogs search', () => {
+  const searching = () => ({ ...opts(tunnelUrl(), GOOD), search: { since: '24h', grep: 'line' } })
+
+  it('sends the search as a message, not in the URL, and prints the matches', async () => {
+    mode = 'search'
+    const { out, err, deps } = capture()
+    await streamSystemLogs(searching(), deps)
+    expect(out.join('')).toBe('[worker] first line\n[worker] second line\n')
+    expect(lastMessage).toEqual({ type: 'search', since: '24h', grep: 'line' })
+    expect(lastRequest?.search).toBe('?component=worker&tailLines=5000&follow=false&search=message')
+    expect(err.join('')).toBe('\x1b[33m[Searching system logs via file]\x1b[0m\n')
+  })
+
+  it('gives the reason a search was refused, once', async () => {
+    mode = 'search-refused'
+    const { err, deps } = capture()
+    expect(await failureOf(streamSystemLogs(searching(), deps))).toBe(
+      'The log search failed: You already have a log search running.'
+    )
+    expect(err.join('')).not.toContain('already')
+  })
+
+  it('fails instead of printing the plain tail of an older server that does not ask for the search', async () => {
+    const { out, deps } = capture()
+    expect(await failureOf(streamSystemLogs(searching(), deps))).toContain('does not support --since')
+    expect(out).toEqual([])
   })
 })
 

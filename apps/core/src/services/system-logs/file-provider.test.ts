@@ -43,3 +43,21 @@ test('reports actionable sanitized file subprocess failure', async () => {
   expect(errors[0].message).toContain('file paths and permissions')
   await import('node:fs/promises').then(({ unlink }) => unlink(path))
 })
+
+test('searches the configured files, prefixed when there are two, and refuses a missing one', async () => {
+  const path = `/tmp/ficus-system-log-${crypto.randomUUID()}.log`
+  await Bun.write(path, '2026-12-25T10:00:00.000Z [a] line\n')
+  const range = { sinceMs: Date.parse('2026-12-25T09:00:00Z'), untilMs: Date.parse('2026-12-25T11:00:00Z') }
+  try {
+    const provider = new FileLogProvider({ api: path, worker: `${path}.missing` })
+    const [source] = await provider.search(['api'], range)
+    expect(source!.prefix).toBe('')
+    const chunks = await (await source!.open(new AbortController().signal)).toArray()
+    expect(Buffer.concat(chunks).toString()).toBe('2026-12-25T10:00:00.000Z [a] line\n')
+    await expect(provider.search(['api', 'worker'], range)).rejects.toMatchObject({ code: 'TARGET_NOT_FOUND' })
+    const both = await new FileLogProvider({ api: path, worker: path }).search(['api', 'worker'], range)
+    expect(both.map((target) => target.prefix)).toEqual(['[api] ', '[worker] '])
+  } finally {
+    await Bun.file(path).delete()
+  }
+})

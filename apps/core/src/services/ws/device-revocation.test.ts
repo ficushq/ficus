@@ -2,6 +2,7 @@ import { describe, expect, mock, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { DeviceConnectionRegistry } from '../auth/device-connection-registry'
 import { withDeviceRevocation } from './device-revocation'
+import { createSystemLogsWebSocketHandlers } from './system-logs'
 
 function fixture(lookup = async (ids: string[]) => new Set(ids)) {
   const deviceTokenId = randomUUID()
@@ -34,6 +35,40 @@ describe('withDeviceRevocation', () => {
     await opening
     f.handlers.onMessage?.({ data: 'active' } as any, f.ws)
     expect(f.delegate.onMessage).toHaveBeenCalledTimes(1)
+  })
+
+  test('a log search asks for its message only once messages are admitted', async () => {
+    const deviceTokenId = randomUUID()
+    const sent: Array<Record<string, unknown>> = []
+    let answer: unknown
+    const ws = {
+      raw: {
+        close: mock(() => {}),
+        send(data: string) {
+          const message = JSON.parse(data)
+          sent.push(message)
+          // The caller answers from another turn of the event loop, like a real connection.
+          if (message.type === 'search-ready') {
+            answer = new Promise<void>((resolve) =>
+              setImmediate(async () => {
+                await handlers.onMessage?.({ data: '{"since":"9d"}' } as any, ws)
+                resolve()
+              })
+            )
+          }
+        },
+      },
+    } as any
+    const handlers = withDeviceRevocation(
+      { identity: { type: 'user', userId: randomUUID() }, deviceTokenId },
+      createSystemLogsWebSocketHandlers({ components: ['api'], tailLines: 1, follow: false, search: 'message' }),
+      new DeviceConnectionRegistry(async (ids) => new Set(ids))
+    )
+    await handlers.onOpen?.({} as any, ws)
+    await answer
+    expect(sent.at(-1)).toMatchObject({ type: 'error', code: 'SEARCH_INVALID' })
+    expect(ws.raw.close).toHaveBeenCalledTimes(1)
+    await handlers.onClose?.({} as any, ws)
   })
 
   test('disposes registration that resolves after the socket already closed', async () => {

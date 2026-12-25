@@ -174,3 +174,5 @@ export * from './workflow-run-brief'
 export * from './public-voice-progress'
 
 export * from './ghcr-pull'
+
+export * from './log-search'

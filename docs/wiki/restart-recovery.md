@@ -510,11 +510,10 @@ Unrelated participants/scopes stay separate, and ambiguous concurrent lineages
 are not rebound. Confirmed successor episodes inherit manager-cycle and owner
 escalation state. Temporary manager-unavailability fallback stays on that record;
 it is not inherited as permanent owner escalation. Replanning (including decision
-steps) retires a wait binding, not its retry allowance.
-Late failures remain durable even if their old attempt cannot open a wait; a
-valid successor must bind the hold before retrying. An exhausted watchdog cycle
-without a current owning attempt emits an idempotent internal diagnostic rather
-than silently disappearing or granting an unrelated attempt authority.
+steps) retires a wait binding, not the retry allowance of an attempt that takes the hold over.
+Late failures remain durable. They count on the open episode of their own run, which a
+successor may take over, or else on the agent's own budget, described under
+[Holds without a current step](#holds-without-a-current-step).
 
 **Who decides, and who is told.** `recoveryRecipients` picks the one decider: the squad
 manager, or the owner once the record is owner-escalated or no manager is eligible.
@@ -529,9 +528,7 @@ the decider and the accepted actions, and it grants no authority. A manager who
 decides gets the Continue / Stop request instead of the notice; an owner agent who is
 also the manager gets one message; the held agent gets none. The notice is keyed by
 recovery, wait and kind of decider, so a later failure on the same hold does not
-repeat it. An unbound hold can be recorded before its wait opens. Both agents are then
-told right away that the wait is not open yet, and once more when it opens, because
-nothing guarantees that the held agent runs again soon. The person who decides gets a
+repeat it. The person who decides gets a
 separate inbox notice linked to the Needs You card. Standalone recoveries have no stream and send only the decision request.
 
 **What a held worker may still do.** The tool wrapper (`services/recovery/runtime.ts`)
@@ -549,51 +546,70 @@ a second hold or change the version that the decider needs.
 `GET /api/workflows/runs/:id` (`ficus workstream flow`) therefore lists
 `recoveryHolds` before the flow state: the wait, the held agent, whether the whole
 stream or one attempt is held, who decides, the accepted actions and the version. The
-field is absent when nothing is held. A hold whose wait is not open yet is listed only
-while its agent has current work in the stream. The waits themselves are in `openWaits`; the flow
+field is absent when nothing is held. A hold without an open wait is listed only while
+its agent has current work in the stream. The waits themselves are in `openWaits`; the flow
 `state` has no waits.
 
-**Unbound stream holds.** A held stream recovery whose captured attempt is no
-longer current (for example a delivery continuation exhausted while the stream
-was completion-ready, after which the delivery pass was superseded or tracked
-rework started a new attempt) still refuses its agent's runs in that stream.
-A current execution of the same lineage adopts it and binds an attempt wait as
-before, but only when its cycle was exhausted (or a request was rejected). A hold
-forced earlier, because no current attempt owned the failure, is never adopted: the
-attempt did not spend that budget, so the refused run opens the whole-stream wait.
-When a run is refused and nothing can adopt the hold,
-`recoveryRetryDelay` exposes it as a whole-stream manual wait (`flowAttemptId`
-null) carrying the same typed `continue` request, routed to the owner once the
-hold is owner-escalated. The stream's waits and Needs You show it, and the owner
-notice names the wait. Late facts recorded by `recordRecoveryFailure` do not
-open this wait on their own; only a refused run or tool call does.
+#### Holds without a current step
 
-A run can also be unbound from the start. When an agent bound to an active flow runs
-without a flow attempt on its execution, or with an attempt that is no longer current,
-the first unexplained failure is held at once: there is no attempt whose budget a retry
-could spend. That record is version 1, `waiting-owner` and owner-escalated. The manager
-is not consulted, so this says nothing about the manager's availability, and no earlier
-escalation is needed to get there.
+Continue can only resume a step that is still current. A stream hold whose step has ended
+therefore has no decision left in it, and nobody is asked for one: Ficus clears it
+(`services/recovery/cleared-holds.ts`). `recoveryAttemptIsCurrent` in
+`services/recovery/ownership.ts` decides whether something still owns a hold.
 
-Because the wait has no attempt, it holds the whole stream, not only the held
-agent: every other participant waits too, including a rework attempt that
-tracked rework just started for another agent, which cannot advance until the
-hold is decided. Its structured payload carries `unbound: true`, so the Needs You
-card and the Action Center prompt offer Stop alone.
+**When.** In the transaction that ends or replaces the owning attempt; when a run or tool
+call would otherwise be refused by such a hold; when a decision arrives for it; and by the
+flow reconciler (every 15 seconds), which also clears what older versions left open,
+including holds that offered Stop alone. The reconciler reads ownership without a lock and locks
+only streams that have something to clear. Needs You leaves such a hold out even before it is
+cleared.
 
-The operator path is the stream's typed input endpoint:
-`POST /api/work-streams/:id/waits/:waitId/input` with
-`{"action":"stop","expectedVersion":N}`, which is what
-`ficus workstream resolve-input <stream> <wait> --content '{"action":"stop","expectedVersion":N}'`
-sends. `expectedVersion` is the wait's current structured version. It goes through
-`decideRecovery`, so the manager or owner authorization, the version check and
-the `recovery_decisions` audit row are unchanged, and the held worker cannot
-settle its own hold. Continue is still refused, because it cannot move the hold
-or its budget to another attempt. Stop on an unbound hold (including one that
-was already stopped before its attempt ended) retires it: the record becomes
-`resolved` with `retired: true`, keeps its counts for successor episodes, and
-its wait closes, so the agent's later runs are admitted. On an attempt-bound
-hold, Stop still keeps the hold. The agent recovery endpoint
+**What happens.** The record becomes `resolved` with `retired: true` and keeps its counts.
+Its wait closes, which removes the card and its push, and unread notices that asked for the
+decision are marked as read. `recovery_decisions` gets a row with action `system-clear`, no
+agent or user, and a `reason`. The squad manager and the stream's owner agent get one
+information notice each (`recovery-hold-cleared`), which asks for nothing. The agent of every
+step that can go on is told once that an earlier operation failed with an unknown outcome and
+to check the state before repeating it. For an idle agent that message is also the wake that
+continues the stream. It respects pauses, other waits and admission, and it is not sent to an
+agent that waits for input or whose last run its provider stopped for safety.
+
+**What is not cleared.** A hold with a current step keeps Continue and Stop, the manager first
+and then the person. An exhausted hold (or a rejected request) that a current attempt of the
+same agent or participant can take over only loses its old card: that attempt adopts it on its
+next run and is held on it, with Continue working, instead of starting on a fresh budget. The
+agent of that attempt gets the message about the earlier failure too, once per hold and attempt,
+which says that the attempt takes the hold over. It wakes an idle agent under the same limits, so
+that the decision is asked for on the new attempt.
+Records of finished or canceled streams stay as they are.
+
+**Failures without a current step.** An agent bound to an active flow can fail in a run that
+carries no flow attempt, or one that has ended. No step's budget is touched. The failure counts
+on the agent's own budget for that operation in that stream (`withoutAttempt`), across all its
+runs. The first two failures hold nobody. A failed run is not retried with its old request;
+if the agent has a current step, that step is woken instead, and its run counts on the step's
+budget. The third failure opens an ordinary hold: on the step the agent has at that moment, or
+on the whole stream when it has none. The manager decides first, then a person, and Continue
+works. Without a step there is nothing to replan, so Stop settles that hold, keeps its counts
+and frees the stream. It clears by itself only when the step it holds ends or the agent is gone.
+
+**Why this cannot loop.** Clearing never answers for a step that is still current, and it
+requires that the owning step ended, which a hold cannot cause: a held agent cannot advance its
+own attempt. The one wake per hold and attempt starts a run on a current step, or on the
+agent's own budget, and each of those ends in a hold that is not cleared after three unexplained
+failures of an operation. A later episode of the same operation inherits the failure count and
+the manager's used cycle, so it goes to a person instead of the manager.
+
+**A decision that comes too late.** Someone can press Continue just as the step ends. The wait
+endpoint answers 409 with code `recovery_cleared` and says that the step has ended and the hold
+is cleared; the web app shows that outside the card and refreshes the card away. Stop succeeds,
+because the result is what was asked for. When the next attempt takes the hold over, nothing is
+decided: Continue and Stop both get a 409 with code `recovery_taken_over`, which says so, no
+decision is recorded, and the question comes back on that attempt.
+
+The operator path for a hold that is still open is the stream's typed input endpoint,
+`POST /api/work-streams/:id/waits/:waitId/input`, which `ficus workstream resolve-input` calls.
+The agent recovery endpoint
 (`POST /api/agents/:id/recoveries/:recoveryId/input`) remains standalone-only:
 for a stream recovery of that agent it answers 409 with code `stream_recovery`,
 the stream and its wait id (null until the wait opens), and `ficus agent
@@ -646,8 +662,7 @@ On the third unexplained loss of the **same normalized command target**, the too
 error includes the server-issued recovery id, current `expectedVersion`, generated
 attempted-action/count/error summary, and the matching flow wait id. Standalone
 errors identify the owning agent. The worker is told who decides this record now and
-which actions that decision accepts, and to end its turn until it is made. An unbound
-hold is never described as accepting Continue. It is not directed to run a recovery
+which actions that decision accepts, and to end its turn until it is made. It is not directed to run a recovery
 resolution command or clear its own hold. An
 already-held retry returns the same kind of actionable reference without executing
 another command. These are references for an authorized manager/owner, not authority
@@ -655,8 +670,7 @@ for the worker to Continue itself. Decisions remain versioned: refresh the nativ
 record if a later outcome or decision changed its version. Do not invent an id,
 request a human diagnostic question, or substitute generic unblock. Continue grants
 one bounded cycle, not permission to replay an unknown external mutation or bypass
-pause, dependency, provider, credential or approval gates. A missing current flow
-binding is reported as a retained hold/diagnostic, not an invented wait. If accounting
+pause, dependency, provider, credential or approval gates. If accounting
 or delivery cannot return the outcome, the tool explicitly says no recovery
 reference is available in that result. A durable record may already exist; inspect
 native recovery state and reconcile the affected state before another attempt.
