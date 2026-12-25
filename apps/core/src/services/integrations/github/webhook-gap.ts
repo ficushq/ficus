@@ -17,6 +17,8 @@ const MAX_LOOKBACK_MS = 7 * 24 * 60 * MINUTE
 /** A resource that cannot be read must not keep the gap open for ever. */
 const MAX_CATCH_UP_MS = 3 * 60 * MINUTE
 
+const startOf = (mark: Date) => mark.getTime() - MARGIN_MS
+
 export interface GitHubWebhookGapStore {
   /** Deliveries were received and stored up to here, as far as is known. */
   load(): Promise<Date | null>
@@ -99,7 +101,7 @@ export class GitHubWebhookGap {
     this.#loading ??= this.store
       .load()
       .then((mark) => {
-        if (mark && (!this.#open || mark < this.#open.since)) this.#start(mark)
+        if (mark && (!this.#open || startOf(mark) < this.#open.since.getTime())) this.#start(mark)
         this.#healthyThrough = mark ?? this.now()
       })
       .catch((error) => {
@@ -111,7 +113,7 @@ export class GitHubWebhookGap {
 
   #start(mark: Date): void {
     const now = this.now().getTime()
-    const since = new Date(Math.max(mark.getTime() - MARGIN_MS, now - MAX_LOOKBACK_MS))
+    const since = new Date(Math.max(startOf(mark), now - MAX_LOOKBACK_MS))
     this.#open = { since, round: ++this.#round, startedAt: now, done: new Set() }
     log.info(`Reading back GitHub activity since ${since.toISOString()}: webhook deliveries may have been missed`)
   }

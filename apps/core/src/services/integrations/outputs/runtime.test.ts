@@ -2,7 +2,7 @@ import { useEnabledIntegrationFixtures } from '../../../test-utils/enabled-integ
 useEnabledIntegrationFixtures('github', 'linear')
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { createHash, randomUUID } from 'node:crypto'
-import { eq, inArray, sql } from 'drizzle-orm'
+import { and, eq, inArray, sql } from 'drizzle-orm'
 import {
   createBlankWorkflow,
   resolveTrackedResources,
@@ -4699,6 +4699,11 @@ describe('events that arrive late', () => {
     await publish(review(43, 439, new Date().toISOString(), false))
     expect(send).toHaveBeenCalledTimes(1)
     expect(String(send.mock.calls[0]![0])).toContain('Finding 439')
+    // The mocked agent leaves no receipt, which would otherwise settle this one.
+    await db
+      .update(integrationOutputDeliveries)
+      .set({ status: 'delivered' })
+      .where(and(eq(integrationOutputDeliveries.workStreamId, id), eq(integrationOutputDeliveries.status, 'queued')))
     send.mockClear()
     await quiet(id)
     await reconcileOutputDeliveries(id)

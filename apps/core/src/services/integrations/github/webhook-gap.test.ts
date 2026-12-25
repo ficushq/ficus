@@ -81,8 +81,11 @@ describe('GitHubWebhookGap', () => {
     const current = gap()
     await current.tick()
     store.down = true
-    for (clock.now = at(1); clock.now < at(8); clock.now = new Date(clock.now.getTime() + 60_000))
+    for (clock.now = at(1); clock.now < at(6); clock.now = new Date(clock.now.getTime() + 60_000))
       await expect(current.tick()).rejects.toThrow('database unavailable')
+    // Noticed even while the database is still away, and still open once it is back.
+    clock.now = at(6)
+    await current.tick()
     store.down = false
     await current.tick()
     expect(await current.current()).toMatchObject({ since: at(-5).toISOString() })

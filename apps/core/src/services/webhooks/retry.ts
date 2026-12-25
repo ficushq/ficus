@@ -125,7 +125,8 @@ async function hasNewerPush(row: typeof webhookEvents.$inferSelect): Promise<boo
         sql`(${webhookEvents.payload}->'repository'->>'full_name') IS NOT NULL`,
         sql`lower(${webhookEvents.payload}->'repository'->>'full_name') = ${repository.full_name.toLowerCase()}`,
         sql`${webhookEvents.payload}->>'ref' = ${ref}`,
-        gt(webhookEvents.createdAt, row.createdAt)
+        // Compared in the database: a JavaScript date drops the microseconds, and the row would follow itself.
+        sql`${webhookEvents.createdAt} > (SELECT created_at FROM webhook_events WHERE id = ${row.id})`
       )
     )
     .orderBy(asc(webhookEvents.createdAt))
