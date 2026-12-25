@@ -39,15 +39,12 @@ import {
   GitHubOutputNotAdmittedError,
 } from '../github/feedback-routing'
 import { gitHubAuthorityTransaction } from '../github/trust-authority-lock'
-import { ciNotificationSchema, settleCiNotification } from '../../work-streams/ci-notifications'
 import { readOutputInbox } from '../github/feedback-pass-read'
 import { completedReviewRequest } from './trigger-receipts'
 import { resolveSquadEventRule } from './event-rule-decisions'
 import { isUntrustedOutputActor, outputAccount } from './authority'
 
 type Event = typeof integrationOutputEvents.$inferSelect
-const record = (value: unknown): Record<string, any> =>
-  value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, any>) : {}
 /** `decisions`: answers from `resolveEventRuleDecisions`; without them a rule with decision conditions never matches. */
 export function eventRuleTrigger(
   metadata: unknown,
@@ -184,7 +181,6 @@ export async function routeDefaultNotifications(
   )
     return done
   let refused = false
-  const data = record(event.fact.data)
   const candidates = await db
     .select({ stream: workStreams, runId: workStreamFlowRuns.workStreamId })
     .from(workStreams)
@@ -198,23 +194,15 @@ export async function routeDefaultNotifications(
     // An inactive/retained subscription still owns routing. Never bypass its wait or pause policy.
     // New flows explicitly opt into integration events; compatibility notices are only for pre-flow streams.
     if (runId) continue
+    // One workflow run is evidence, not news: these agents get one CI notice per commit too.
+    if (event.fact.output === 'pull_request.ci_completed') continue
     const available = await db
       .select()
       .from(agents)
       .where(and(eq(agents.squadId, squadId), inArray(agents.status, [...ADDRESSABLE_AGENT_STATUSES])))
     const recipient = preFlowRecipient(stream, available, squad.managerAgentId)
     if (!recipient) continue
-    if (event.fact.output === 'pull_request.ci_completed') {
-      const input = ciNotificationSchema.safeParse({
-        recipientId: recipient.id,
-        repository: data.repository,
-        ...data.ci,
-        conclusion: data.state,
-        subject: event.fact.subject,
-        content: defaultNotificationContent(event, stream.id),
-      })
-      if (input.success) await settleCiNotification(stream.id, input.data, event)
-    } else if (await send(event, recipient.id, stream.id)) refused = true
+    if (await send(event, recipient.id, stream.id)) refused = true
   }
   const [latest] = await db
     .select({ handled: integrationOutputEvents.triggerSquadIds })

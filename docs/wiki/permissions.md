@@ -47,6 +47,41 @@ behind `system:logs`. The endpoint is read-only: it never starts or requests a
 scan. Managers and consultants also receive the `squad-storage` skill, which is
 gated by this permission.
 
+## Schedules
+
+`schedules:*` permissions cover the schedule itself. What it does needs its own
+permission, so a schedule cannot do what its author may not do directly. `POST`
+and `PATCH /api/schedules` refuse a new or changed action without it:
+
+| Action               | Needs, in the squad where it takes effect                                                                                                                                         |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `create_work_stream` | `workstreams:create`, and access to a named workflow preset                                                                                                                       |
+| `spawn_agent`        | `agents:create`                                                                                                                                                                   |
+| `inbox_message`      | `inbox:write` (`inbox:system` for a system token). A squad agent may only target an agent it could message directly, so another squad's only between managers of connected squads |
+
+An agent may always send itself a reminder. With the bundled roles, squad workers
+can schedule messages to themselves, teammates and their manager; managers,
+consultants and operators can schedule all three actions.
+
+Making a stored action run (trigger, enable, or change its timing) needs the
+action's permission too when the caller is a squad agent, because its role holds
+`schedules:*` for its reminders; the rules on whom it may message are not
+repeated. Otherwise a worker could start work by triggering or retiming its
+manager's schedule. People, agents acting for a person, and system tokens need
+only `schedules:trigger` or `schedules:update`: somebody chose to grant it to
+them, and they cannot change what runs. Renaming, pausing and deleting never
+need more than the `schedules:*` permission.
+
+Enabling a schedule's webhook or regenerating its token counts as writing the
+action, for everyone, because the token's holder can add text to it. The webhook
+call itself has no caller identity: a valid token is enough.
+
+Permissions are checked on these requests, never when a schedule fires. Schedules
+do not record who created them, so existing ones keep running if their creator
+loses the permission, becomes dormant or is removed; disable or delete the
+schedule to stop it. (Schedules aimed at an agent are still disabled when that
+agent goes dormant.)
+
 ## Human-only squad controls
 
 Some squad settings check `squads:update` **and** require a literal, enabled human

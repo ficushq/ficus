@@ -82,6 +82,8 @@ export interface EventPollingResult {
   events: readonly VerifiedIngressEvent[]
   nextCursor: Record<string, unknown>
   suggestedIntervalMs: number
+  /** Nothing is expected to change soon: use the slow cadence even for an active resource. */
+  idle?: boolean
   /**
    * Fallback accounting for adapters that did not reserve through the signal.
    * Values must be finite positive units; malformed values exhaust the tick.

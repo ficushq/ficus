@@ -2,9 +2,9 @@ import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import ts from 'typescript'
-import * as shared from '../index'
+import * as shared from './index'
 
-const root = resolve(import.meta.dir, '../../../..')
+const root = resolve(import.meta.dir, '../../..')
 
 test('the review brief fixture is available through a test-only subpath, not the production barrel', () => {
   expect('workflowReviewBriefFixture' in shared).toBe(false)

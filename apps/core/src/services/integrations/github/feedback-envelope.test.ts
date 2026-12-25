@@ -114,7 +114,7 @@ test('lifecycle safe facts contain no parent, branch, label, sender or title pro
   expect(JSON.stringify(status)).not.toMatch(/SENTINEL|trusted|outside/)
 })
 
-test('CI safe facts use numeric workflow IDs and canonical run links, never workflow/log/branch prose', () => {
+test('CI safe facts name the workflow on one bounded line, with canonical run links and never log or branch prose', () => {
   const event: VerifiedIngressEvent = {
     type: 'workflow_run',
     payload: {
@@ -126,7 +126,7 @@ test('CI safe facts use numeric workflow IDs and canonical run links, never work
         workflow_id: 20,
         run_number: 3,
         run_attempt: 1,
-        name: 'WORKFLOW_SENTINEL',
+        name: `Build\n\nand test ${'x'.repeat(200)}`,
         display_title: 'TITLE_SENTINEL',
         logs_url: 'LOG_SENTINEL',
         html_url: 'https://github.com/attacker/actions/runs/1',
@@ -140,7 +140,9 @@ test('CI safe facts use numeric workflow IDs and canonical run links, never work
   }
   const { content, status } = projection(event)
   expect(content).toBeNull()
-  expect(status!.subject).toContain('Workflow 20')
+  const name = `Build and test ${'x'.repeat(84)}…`
+  expect(status!.subject).toBe(`CI success: acme/project PR 3 · ${name}`)
+  expect(status!.body.split('\n')[0]).toBe(`"${name}" (workflow 20): success.`)
   expect(status!.url).toBe('https://github.com/acme/project/actions/runs/40')
   expect(JSON.stringify(status)).not.toMatch(/SENTINEL|trusted/)
 })

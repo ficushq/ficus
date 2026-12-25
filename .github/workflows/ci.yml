@@ -203,6 +203,27 @@ jobs:
           FICUS_TOOL_CALL_KEY: 11111111-1111-4111-8111-111111111111
         run: bun run test
 
+      # Until December 2026 no lane ran these three packages. Each suite takes
+      # seconds and needs no database, so they share this job's install.
+      - name: Run shared package tests
+        working-directory: packages/shared
+        run: bun run test
+
+      - name: Run client-core package tests
+        working-directory: packages/client-core
+        run: bun run test
+
+      - name: Run client-react package tests
+        working-directory: packages/client-react
+        run: bun run test
+
+      # Also part of the Documentation workflow, which only runs for changes to
+      # docs paths and is not a required check. One of these tests compares a
+      # skill's reference file outside those paths with its docs page.
+      - name: Run documentation tooling tests
+        working-directory: apps/docs
+        run: bun run test
+
       - name: Prove cross-user Node shim immunity
         run: sudo env "PATH=$PATH" bash scripts/setup/bun-node-cross-user.test.sh
 
@@ -459,6 +480,18 @@ jobs:
           }
           if (( status != 0 )); then exit $(( status )); fi
 
+      - name: Run shared Nix cache suite
+        run: |
+          set -o pipefail
+          status=0
+          out=$(bash scripts/machine/nix-cache.test.sh 2>&1) || status=$?
+          printf '%s\n' "${out}"
+          tail -n 1 <<<"${out}" | grep -Eq '^[0-9]+ cache integration checks passed$' || {
+            echo '::error::nix-cache.test.sh ended without its completion line.'
+            exit 1
+          }
+          if (( status != 0 )); then exit $(( status )); fi
+
       # Cache downloaded packages only. Installed module trees are worktree/layout-specific.
       - name: Verify deterministic Pi patch regeneration has no drift
         run: |
@@ -492,7 +525,20 @@ jobs:
         working-directory: .github
 
       - name: Validate subprocess lane membership
-        run: bun test ./subprocess-lane-gate.test.ts
+        run: bun test ./subprocess-lane-gate.test.ts ./subprocess-weight-drift.test.ts
+        working-directory: .github
+
+      # Fails when any test file in the repository belongs to no lane.
+      - name: Validate that every test file has a lane
+        run: bun test ./test-lanes.test.ts
+        working-directory: .github
+
+      - name: Validate native local-setup CI checks
+        run: bun test ./native-local-supervisor-ci.test.ts
+        working-directory: .github
+
+      - name: Validate local Docker and k3d tooling
+        run: bun test ../scripts/docker-gc-launchd.test.ts ../scripts/k3d-dev.test.ts
         working-directory: .github
 
       - name: Validate readable agent text guidance
@@ -552,7 +598,7 @@ jobs:
         working-directory: .github
 
       - name: Validate test lane aggregation
-        run: bun test ./lane-gate.test.ts ./test-runner.test.ts ./test-completion-gate.test.ts ./core-test-plan.test.ts ./ci-notification-state.test.ts ./test-schema-cache.test.ts ./lazy-test-db.test.ts ./test-db-import-graph.test.ts
+        run: bun test ./lane-gate.test.ts ./test-runner.test.ts ./test-completion-gate.test.ts ./core-test-plan.test.ts ./ci-notification-state.test.ts ./test-schema-cache.test.ts ./lazy-test-db.test.ts ./test-db-import-graph.test.ts ./test-db-lifecycle-wiring.test.ts ./test-db-stop-budget.test.ts
         working-directory: .github
 
       - name: Validate output-parsing tests from an agent session
@@ -649,7 +695,7 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Validate brand rendering with patched native libraries
-        run: bun test ./generate.test.ts ./social-preview.test.ts ./app-store.test.ts
+        run: bun test ./generate.test.ts ./social-preview.test.ts ./app-store.test.ts ./published-icons.test.ts
         working-directory: scripts/brand
 
       - name: Report typecheck memory context
@@ -947,6 +993,13 @@ jobs:
       - name: Run farm tests
         run: bun run --cwd apps/farm test
 
+      # The web gate above runs apps/web/src only. Plain `bun test`, because the
+      # DOM order gate's own tests print sample Bun summaries, which the
+      # completion-checked runner would count as a second summary.
+      - name: Run web tooling tests
+        working-directory: apps/web
+        run: bun test ./devAccess.test.ts ./scripts
+
   # Rendered web checks (apps/web/scripts/check-*.ts): real components and stylesheet in headless
   # Chromium with made-up data, no database. A pull request runs the checks whose import graph it
   # touches (apps/web/scripts/rendered-checks.ts), split into up to five shards; the nightly run
@@ -1046,8 +1099,13 @@ jobs:
     #
     # `rendered-checks` joined once it passed 140 of 140 check runs (every check
     # four times) on 27 November 2026; it succeeds when a change needs no check.
+    #
+    # `subprocess-tests` and `local-setup` joined in December 2026: they hold
+    # suites no other lane runs, and a change could merge while they were red.
+    # Neither has a condition, so for them a skip is always a failure. A lane
+    # that may skip by design needs its own verdict job, like `rendered-checks`.
     name: test
-    needs: [test-gates, test-typecheck, test-core, test-web, rendered-checks]
+    needs: [test-gates, test-typecheck, test-core, test-web, rendered-checks, subprocess-tests, local-setup]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:
@@ -1063,11 +1121,11 @@ jobs:
       - name: Require every test lane
         env:
           LANE_RESULTS: ${{ join(needs.*.result, ',') }}
-          LANE_NAMES: test-gates,test-typecheck,test-core,test-web,rendered-checks
+          LANE_NAMES: test-gates,test-typecheck,test-core,test-web,rendered-checks,subprocess-tests,local-setup
         run: bun .github/lane-gate.ts verify-result
 
-  # The required check keeps its original name; a skipped/cancelled shard is
-  # not success. Matrix fail-fast is disabled so every inventory gets diagnostics.
+  # One verdict for the shards, which the required `test` check waits for; a
+  # skipped/cancelled shard is not success. Matrix fail-fast is disabled so every inventory gets diagnostics.
   subprocess-tests:
     if: always()
     needs: [subprocess-shards]
@@ -1393,6 +1451,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
+      # Must stay the first step. Some hosted runners already have a listener of their own on :443
+      # (the image's egress-outbound-proxy.service on 127.0.0.2); the acceptance run leaves out
+      # exactly the sockets recorded here, before the job has started anything.
+      - name: Record the runner's own HTTPS listeners
+        run: |
+          set -euo pipefail
+          sudo ss -Htlnpe 'sport = :443' | tee "$RUNNER_TEMP/https-before.txt"
+
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -1471,7 +1537,7 @@ jobs:
         run: |
           set -o pipefail
           status=0
-          out=$(sudo /usr/local/bin/bun scripts/bigbrain/linux-acceptance.ts "$RUNNER_TEMP/release" "$RUNNER_TEMP/previous-release" "$RUNNER_TEMP/bigbrain-native" 2>&1) || status=$?
+          out=$(sudo /usr/local/bin/bun scripts/bigbrain/linux-acceptance.ts "$RUNNER_TEMP/release" "$RUNNER_TEMP/previous-release" "$RUNNER_TEMP/bigbrain-native" "$RUNNER_TEMP/https-before.txt" 2>&1) || status=$?
           printf '%s\n' "${out}"
           tail -n 1 <<<"${out}" | grep -Eq '^[0-9]+ passed, 0 failed$' || {
             echo '::error::containment acceptance did not end with a clean "N passed, 0 failed" summary.'

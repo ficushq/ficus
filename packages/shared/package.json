@@ -76,7 +76,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "bun test"
+    "test": "bun ../../scripts/test-runner.ts src"
   },
   "dependencies": {
     "amtp-protocol": "^0.2.0",

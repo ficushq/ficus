@@ -18,6 +18,74 @@ step and the package script. The Desktop verification fixtures in
 `apps/cli/src/desktop-verify.test.ts` need `/usr/bin/ditto`, so they skip on
 Linux and run in the macOS portability suite, which fails if they skip there.
 
+The same job runs `bun run test` in `packages/shared`, `packages/client-core`,
+`packages/client-react`, `packages/sandbox-server` and `apps/docs`. The
+[Documentation workflow](../../.github/workflows/docs.yml) also runs the
+`apps/docs` tests, but only for changes to docs paths, and it is not a required
+check.
+
+### What blocks a merge
+
+The ruleset for `main` requires three checks: `lint`, `test` and `CLA Check`.
+`test` runs nothing itself. It waits for the jobs in its `needs` list and fails
+unless each one succeeded: `test / gates`, `test / typecheck`, `test / core`,
+`test / web`, `rendered checks`, `subprocess-tests` and `local-setup`. To make
+another job block a merge, add it to both `needs` and `LANE_NAMES`; the ruleset
+does not change.
+
+A failed, cancelled or skipped job in that list fails `test`. Work that a change
+may skip by design therefore sits behind a job that always reports and decides
+whether the skip was meant, as `rendered checks` does. `subprocess-tests` and
+`local-setup` run on every event, so a skip there is always a failure.
+`.github/lane-gate.test.ts` runs the real verdict steps for each of these cases.
+
+These jobs in `ci.yml` also test something but do not block a merge:
+
+- `macOS portability` and its suite need a macOS runner and run only when the
+  change touches the paths they cover.
+- `Rootless box cgroup containment` and `Managed BigBrain Linux containment` run
+  integration scripts against real system services on a disposable runner, not
+  `*.test.*` files. They have not been added to the required check.
+- `core-typecheck-diagnostics` is a manual memory measurement.
+
+Outside `ci.yml`, the Documentation, Drizzle migration number and Cloudflare
+range workflows run only for the paths they cover. A required check that does
+not report blocks a pull request for good, so they cannot be required as they are.
+
+`subprocess-tests` and `local-setup` joined the required check in December 2026.
+In the 483 CI runs from 8 to 25 December, 331 passed on the first attempt, and
+`test` would have finished no later in any of them: `test / core` or
+`rendered checks` was always the last to finish. On pull requests the median time
+from the start of the run was 1.7 minutes for `local-setup`, 5.9 for
+`subprocess-tests` and 15.4 for `test`.
+
+Failures not caused by the change were rare in the same runs. The subprocess
+shards had 6 in 478 attempts: five network failures (GitHub, Docker Hub or the npm
+registry) and one test whose time limit was too short, since corrected.
+`local-setup` had 7 in 501, all on 15 December and all from one fault in the job
+(it built a change against the dependencies of `main`), fixed that day. After a
+network failure, rerun the failed jobs; `test` reruns with them.
+
+### Every test file has a lane
+
+`.github/test-lanes.test.ts` fails when a test file in the repository
+(`*.test.*`, `*.spec.*`, `*_test.*` or `*_spec.*` for Bun, plus `*.test.sh` and
+`*.test.py`) is run by no job in `ci.yml`. It reads the workflow's commands and
+works out the files each one runs, so there is no list to maintain. A step
+counts only when its failure fails the job: not with `if`, `continue-on-error`
+or `|| true`, and not with a test name pattern. The job must be one the required
+`test` check needs, or one named in `LANES_OUTSIDE_REQUIRED_CHECK` with a reason
+(only the macOS suite).
+
+When it fails, add the file to a step in a job `test` needs. A new file inside a
+package suite, `apps/web/src`, `apps/web/scripts` or `apps/core/src` is picked
+up on its own; one in `.github` or `scripts` has to be named in a step. To see what
+each step covers:
+
+```sh
+bun .github/test-lanes.ts
+```
+
 The [CLA workflow](../../.github/workflows/cla.yml) checks contributor agreements.
 See [CONTRIBUTING.md](../../CONTRIBUTING.md) for the signing process.
 
@@ -172,12 +240,12 @@ failure still fails the job.
 
 ## Real-subprocess lane
 
-`subprocess-tests` remains the required, fail-closed aggregate check. It depends
-on all three `subprocess-shards` matrix jobs (`1`, `2` and `3`); failure,
-cancellation or a skipped matrix blocks it. Matrix fail-fast is disabled so one
-shard cannot hide another's diagnostics. No branch-protection check rename is
-needed, but anything that lists the individual shard jobs by name must include
-`subprocess-shards (3)`.
+`subprocess-tests` is the fail-closed verdict for the three `subprocess-shards`
+matrix jobs (`1`, `2` and `3`): a failed, cancelled or skipped shard fails it.
+The ruleset does not name it. It blocks a merge because the required `test` check
+waits for it (see [What blocks a merge](#what-blocks-a-merge)). Matrix fail-fast is
+disabled so one shard cannot hide another's diagnostics. Anything that lists the
+individual shard jobs by name must include `subprocess-shards (3)`.
 
 The file list in the workflow's **Run real-subprocess tests** step remains the
 canonical subprocess inventory. `scripts/run-core-tests.ts` adds every Core

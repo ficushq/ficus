@@ -30,7 +30,8 @@ export class GitHubPollingProvider implements IntegrationProvider<GitHubPollingC
               { ...connection, configuration },
               await resolveCredential(parsed),
               fetchImpl ?? fetch,
-              signal
+              signal,
+              cursor
             )
           return 'kind' in configuration
             ? issues.poll(parsed as RuntimeConnection<GitHubIssueEventPollingConfig>, cursor, signal)

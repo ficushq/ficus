@@ -5,10 +5,11 @@
  * helper launcher, real accounts/loop mounts/systemd units/cgroups, and attacks executed from
  * inside vault A's own mount namespace, cgroup and UID.
  *
- * Usage (CI): sudo /usr/local/bin/bun scripts/bigbrain/linux-acceptance.ts <release-dir> <previous-release-dir> <native-deps>
+ * Usage (CI): sudo /usr/local/bin/bun scripts/bigbrain/linux-acceptance.ts <release-dir> <previous-release-dir> <native-deps> <https-before>
  * where <release-dir>/bigbrain is the built runtime artifact, <previous-release-dir>/bigbrain an
- * older released runtime the host is first installed with (the upgrade regression), and
- * <native-deps> the pinned upstream source with its locked dependencies (prepare-native-smoke).
+ * older released runtime the host is first installed with (the upgrade regression),
+ * <native-deps> the pinned upstream source with its locked dependencies (prepare-native-smoke), and
+ * <https-before> the HTTPS listeners recorded before the job set anything up (https-listeners.ts).
  */
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
@@ -18,11 +19,19 @@ import {
   MANAGED_BIGBRAIN_UPSTREAM_COMMIT,
   managedBigbrainVaultOrigin,
 } from '@ficus/shared/managed-bigbrain'
+import { HTTPS_LISTENERS_ARGV, judgeHttpsListeners } from './https-listeners'
 
-const [release, previousRelease, nativeDeps] = process.argv.slice(2)
-if (!release || !previousRelease || !nativeDeps || process.getuid?.() !== 0 || process.platform !== 'linux') {
+const [release, previousRelease, nativeDeps, httpsBeforePath] = process.argv.slice(2)
+if (
+  !release ||
+  !previousRelease ||
+  !nativeDeps ||
+  !httpsBeforePath ||
+  process.getuid?.() !== 0 ||
+  process.platform !== 'linux'
+) {
   console.error(
-    'usage: sudo bun scripts/bigbrain/linux-acceptance.ts <release-dir> <previous-release-dir> <native-deps> (Linux, root, disposable VM only)'
+    'usage: sudo bun scripts/bigbrain/linux-acceptance.ts <release-dir> <previous-release-dir> <native-deps> <https-before> (Linux, root, disposable VM only)'
   )
   process.exit(64)
 }
@@ -331,12 +340,49 @@ try {
   // ---------------------------------------------------------------- Caddy holds HTTPS before any vault
   // As in production, where Core's own site keeps 443 bound for as long as Caddy runs, publishing a
   // vault reuses Caddy's listener rather than binding the port afresh (loopback only: CI setup).
-  const https = sh(['/usr/bin/ss', '-Htlnp', 'sport = :443']).stdout.trim().split('\n').filter(Boolean)
+  // A listener the runner had before the job set anything up is not ours: it is left out, by socket
+  // identity, and printed. Everything else on :443 must be Caddy on 127.0.0.1.
+  const httpsBefore = readFileSync(httpsBeforePath, 'utf8')
+  const httpsNow = () => must(HTTPS_LISTENERS_ARGV)
+  const https = judgeHttpsListeners(httpsBefore, httpsNow())
+  for (const line of https.excluded) console.log(`EXCLUDED already listening before this job: ${line}`)
   check(
     'Caddy holds HTTPS on loopback only before any vault exists',
-    https.length > 0 && https.every((line) => line.split(/\s+/)[3] === '127.0.0.1:443' && line.includes('"caddy"')),
-    https.join(' ; ').slice(0, 300)
+    https.ok,
+    `caddy on 127.0.0.1=${https.caddyOnLoopback}; elsewhere: ${https.strays.join(' ; ').slice(0, 600) || 'none'}; excluded: ${https.excluded.length}`
   )
+  const { createServer: createTcpServer } = await import('node:net')
+  // The exclusion, both ways, on real sockets: a listener this run opens fails the check above, passes
+  // only when it is in the recording, and fails again once reopened at the same address.
+  {
+    const listenHttps = async () => {
+      const server = createTcpServer((socket) => socket.destroy())
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(443, '127.77.0.3', () => resolve())
+      })
+      return server
+    }
+    const first = await listenHttps()
+    const recorded = httpsNow()
+    const opened = judgeHttpsListeners(httpsBefore, recorded)
+    const thereFirst = judgeHttpsListeners(recorded, recorded)
+    await new Promise((resolve) => first.close(resolve))
+    const second = await listenHttps()
+    const reopened = judgeHttpsListeners(recorded, httpsNow())
+    await new Promise((resolve) => second.close(resolve))
+    const only = (lines: string[]) => lines.length === 1 && lines[0]!.includes(' 127.77.0.3:443 ')
+    check(
+      'an HTTPS listener opened by this run fails that check',
+      !opened.ok && only(opened.strays),
+      opened.strays.join(' ; ').slice(0, 300)
+    )
+    check(
+      'the same listener passes only when it was there first, and not once it is reopened',
+      thereFirst.ok && thereFirst.excluded.some((line) => only([line])) && !reopened.ok && only(reopened.strays),
+      `there first: ok=${thereFirst.ok}; reopened: ok=${reopened.ok}`
+    )
+  }
   // Regression for the flaky "systemctl reload=operation_failed" vault create: another socket held
   // :443 at this runner's own (non-loopback) address, so Caddy's first wildcard :443 bind failed,
   // and Caddy 2.6.2 then left caddy.service "reloading" for 90s. Hold such a socket while the
@@ -344,7 +390,6 @@ try {
   // runner where something already holds it (EADDRINUSE), the condition is present as it was in
   // the flaky runs, so that passes too and names the holder.
   const { networkInterfaces } = await import('node:os')
-  const { createServer: createTcpServer } = await import('node:net')
   const ownAddress = Object.values(networkInterfaces())
     .flat()
     .find((a) => a?.family === 'IPv4' && !a.internal)?.address
@@ -358,8 +403,13 @@ try {
   const contention = "another socket holds :443 at this runner's own address while vaults are created"
   if (occupied === null) console.log(`SKIP ${contention} — no non-loopback IPv4 address`)
   else if (occupied === 'EADDRINUSE') {
-    const holders = sh(['/usr/bin/ss', '-Htlnp', 'sport = :443']).stdout.trim().split('\n').join(' ; ')
-    check(contention, true, `already held by another process: ${holders.slice(0, 300)}`)
+    // "Another process" must be true: a listener of ours there is a failure, not the condition.
+    const { strays, excluded } = judgeHttpsListeners(httpsBefore, httpsNow())
+    check(
+      contention,
+      strays.length === 0,
+      `already held; before this job: ${excluded.join(' ; ').slice(0, 300) || 'none'}; since: ${strays.join(' ; ').slice(0, 300) || 'none'}`
+    )
   } else check(contention, occupied === 'BOUND', occupied)
 
   // ---------------------------------------------------------------- two vaults

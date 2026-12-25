@@ -280,6 +280,7 @@ describe('schedule flow CLI', () => {
     expect(help).toContain('--interval <15m|2h>')
     expect(help).toContain('--cron')
     expect(help).toContain('a schedule grants no authority')
+    expect(help).toContain('workstreams:create, agents:create or inbox:write')
     expect(help).toContain('never use one to get around a pause or an open wait')
 
     // The reminder example in the help must be a command the CLI accepts as written.

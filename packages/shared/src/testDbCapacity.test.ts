@@ -332,14 +332,22 @@ test('capacity imports respect the Core composite project file boundary', async 
   const config = ts.readConfigFile(configFile, ts.sys.readFile)
   const parsed = ts.parseJsonConfigFileContent(config.config, ts.sys, join(root, 'apps/core'))
   const wrapper = join(root, 'scripts/check-test-db-capacity.ts')
+  const manual = join(root, 'scripts/test-db.ts')
+  const runner = join(root, 'scripts/run-core-tests.ts')
   expect(parsed.fileNames).toContain(wrapper)
-  for (const source of [wrapper, join(root, 'scripts/test-db.ts'), join(root, 'scripts/run-core-tests.ts')]) {
+  expect(parsed.fileNames).toContain(manual)
+  // The boundary binds only files of the Core project. The runner is not one, and must not become one while it imports
+  // the source by path: CI also runs it before `bun install`, when the workspace package does not resolve
+  // (.github/subprocess-lane-gate.test.ts).
+  expect(parsed.fileNames).not.toContain(runner)
+  for (const source of [wrapper, manual, runner]) {
     const imported = ts
       .preProcessFile(readFileSync(source, 'utf8'))
       .importedFiles.find((entry) => entry.fileName.endsWith('/testDbCapacity'))
     expect(imported).toBeDefined()
     const resolved = ts.resolveModuleName(imported!.fileName, source, parsed.options, ts.sys).resolvedModule
     expect(resolved?.resolvedFileName).toEndWith('/testDbCapacity.ts')
-    expect(resolved?.isExternalLibraryImport || parsed.fileNames.includes(resolved!.resolvedFileName)).toBe(true)
+    if (source !== runner)
+      expect(resolved?.isExternalLibraryImport || parsed.fileNames.includes(resolved!.resolvedFileName)).toBe(true)
   }
 })

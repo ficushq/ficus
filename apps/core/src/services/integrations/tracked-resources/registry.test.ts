@@ -89,7 +89,7 @@ test('GitHub tracked links keep their repository/number identity through the sha
   const pullRequest = trackedResourceRegistry.subscriptions({
     tracked: [{ ...issue, kind: 'pull_request', number: 7 }],
   })
-  expect(pullRequest).toHaveLength(8)
+  expect(pullRequest).toHaveLength(9)
   expect(pullRequest[0]!.match).toEqual({
     repository: { value: 'acme/widgets' },
     'pullRequest.number': { value: 7 },

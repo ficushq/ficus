@@ -480,7 +480,8 @@ export class InboxMessage
 
     // Validate agent-to-agent communication rules
     if (fromAgent && toAgent) {
-      await InboxMessage.validateCrossSquadCommunication(fromAgent, toAgent)
+      const refusal = await InboxMessage.agentMessageRefusal(fromAgent, toAgent)
+      if (refusal) throw new Error(refusal)
     }
 
     const safe = {
@@ -609,17 +610,21 @@ export class InboxMessage
   }
 
   /**
-   * Validate cross-squad communication rules between two agents.
+   * The rule that stops one agent from messaging another, or null when it may. Shared with
+   * schedules, which must not reach an agent their author could not message.
    */
-  private static async validateCrossSquadCommunication(fromAgent: Agent, toAgent: Agent): Promise<void> {
+  static async agentMessageRefusal(fromAgent: Agent, toAgent: Agent): Promise<string | null> {
     const isParentToChild = toAgent.parentAgentId === fromAgent.id
     const isChildToParent = fromAgent.parentAgentId === toAgent.id
 
     if (fromAgent.parentAgentId != null && !isChildToParent) {
-      throw new Error('Subagents can only message their parent agent')
+      return 'Subagents can only message their parent agent'
     }
     if (isParentToChild || isChildToParent) {
-      return
+      return null
+    }
+    if (toAgent.parentAgentId != null) {
+      return 'Only a subagent parent may message that subagent'
     }
 
     // Determine if this is cross-squad communication
@@ -633,30 +638,31 @@ export class InboxMessage
       const isManagerToSystemManager =
         fromAgent.agentTypeId === 'manager' && isUserAssistantAgentType(toAgent.agentTypeId)
       if (isSystemManagerToManager || isManagerToSystemManager) {
-        return
+        return null
       }
 
       // Cross-squad communication: both must be managers, squads must be connected
       if (!fromAgent.squadId || !toAgent.squadId) {
-        throw new Error('Both agents must belong to squads to communicate')
+        return 'Both agents must belong to squads to communicate'
       }
       if (fromAgent.agentTypeId !== 'manager') {
-        throw new Error('Only squad managers can send cross-squad messages')
+        return 'Only squad managers can send cross-squad messages'
       }
       if (toAgent.agentTypeId !== 'manager') {
-        throw new Error('Cross-squad messages can only be sent to other squad managers')
+        return 'Cross-squad messages can only be sent to other squad managers'
       }
 
       // Verify squads are connected
       const { Squad } = await import('./Squad')
       const fromSquad = await Squad.find(fromAgent.squadId)
       if (!fromSquad) {
-        throw new Error('Sender squad not found')
+        return 'Sender squad not found'
       }
       if (!(await fromSquad.canCommunicateWith(toAgent.squadId))) {
-        throw new Error('Target squad is not connected to sender squad')
+        return 'Target squad is not connected to sender squad'
       }
     }
+    return null
   }
 
   /**
