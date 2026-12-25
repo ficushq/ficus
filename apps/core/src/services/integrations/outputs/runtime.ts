@@ -8,7 +8,7 @@ import { codeHostingRegistry } from '../code-hosting'
 import { isDeliveryFeedbackSubscription } from '../code-hosting/registry'
 import { isIntegrationEnabled } from '../provider-state'
 import { authorized, isUntrustedOutputActor, outputAccount } from './authority'
-import { and, eq, gte, inArray, isNull, lte, ne, not, desc, sql, or, gt, asc } from 'drizzle-orm'
+import { and, eq, inArray, isNull, lte, ne, not, desc, sql, or, gt, asc } from 'drizzle-orm'
 import {
   integrationValueAt,
   integrationSubscriptionMatches,
@@ -58,8 +58,9 @@ import { recordDeliveryObservation } from '../../work-streams/delivery-pull-requ
 import { createLogger } from '../../../lib/infra/logger'
 import {
   isGitHubOutputAdmitted,
-  prepareGitHubOutput,
   prepareGitHubOutputOutcome,
+  isEarlierGitHubEventDecided,
+  holdUnconfirmedGitHubFeedback,
   githubMatchingEvent,
   lockGitHubOutputAuthority,
   GITHUB_OUTPUT_SUPPRESSED,
@@ -73,6 +74,8 @@ import {
   withGitHubCandidate,
   inGitHubCandidate,
   GITHUB_PASS_READ_LIMIT,
+  githubBodiesLeft,
+  githubPassUsedUp,
   reserveGitHubLookahead,
 } from '../github/feedback-pass'
 import { CHECKS_OUTPUT } from '../github/feedback-status'
@@ -85,8 +88,18 @@ import { getSecretStore } from '../../secrets/store'
 
 import { isInferredCIObservation, isWorkflowRunEvidence, currentOutputRecipients } from './routing-audience'
 import { routeDeliveryApproval } from './approval-routing'
-import { deliverLateOutputs, lateDeliveryHeld } from './late-delivery'
-import { isOvertakenGitHubEvent } from '../github/overtaken'
+import {
+  deferEarlierEvent,
+  isOwedEarlierEvent,
+  EARLIER_EVENT_PATIENCE,
+  listEarlierEvents,
+  recordEarlierEvents,
+  reportWaitingEarlierEvent,
+  settleEarlierEvent,
+  type EarlierEvent,
+} from './earlier-events'
+import { deliveredTogether, deliverLateOutputs, lateDeliveryHeld } from './late-delivery'
+import { isOvertakenGitHubEvent, isStateNotice, observedChange } from '../github/overtaken'
 export { outputRecipients } from './routing-audience'
 
 const log = createLogger('integration-outputs')
@@ -321,19 +334,10 @@ export async function publishIntegrationOutput(
   } catch (error) {
     triggerError = error
   }
-  // Before routing settles the event: streams built on a pull request's branch hear about its new
-  // head whether or not that pull request's own flow follows code-host changes.
-  if (!event.matchedAt && event.fact.output === 'pull_request.updated') {
-    try {
-      const { recordDependencyHeadFromEvent } = await import('../../work-streams/dependency-stacking')
-      await recordDependencyHeadFromEvent(event, (squadId) =>
-        authorized(db, event.integration, event.authority, squadId)
-      )
-    } catch (error) {
-      log.warn(`Failed to record a new branch head from event ${event.id}:`, error)
-    }
-  }
+  triggerError ??= await recordNewDependencyHead(event)
   const bound = await matchOutputEvent(event)
+  // The first ones at once; the worker routes the rest, and whatever fails here.
+  for (const id of bound) await routeEarlierOutputs(id)
   const deliveries = await db
     .select({ id: integrationOutputDeliveries.workStreamId })
     .from(integrationOutputDeliveries)
@@ -354,6 +358,39 @@ export async function publishIntegrationOutput(
     throw triggerError
   }
   return event.id
+}
+
+/**
+ * Before routing settles the event: streams built on a pull request's branch hear about its new
+ * head whether or not that pull request's own flow follows code-host changes. Returns the error when
+ * that failed: routing goes on, but the event stays unsettled so that a retry records the head.
+ */
+async function recordNewDependencyHead(event: Event): Promise<unknown> {
+  const head = (event.fact.data.pullRequest as { headSha?: unknown } | undefined)?.headSha
+  if (event.matchedAt || event.fact.output !== 'pull_request.updated' || typeof head !== 'string') return
+  try {
+    // A retry can run after the next push was handled; it must not put the older head back.
+    const [later] = await db
+      .select({ id: integrationOutputEvents.id })
+      .from(integrationOutputEvents)
+      .where(
+        and(
+          eq(integrationOutputEvents.integration, event.integration),
+          sql`${integrationOutputEvents.fact}->>'resourceKey' = ${event.fact.resourceKey}`,
+          sql`${integrationOutputEvents.fact}->>'output' = 'pull_request.updated'`,
+          sql`${integrationOutputEvents.authority} = ${JSON.stringify(event.authority)}::jsonb`,
+          sql`${integrationOutputEvents.fact}->'data'->'pullRequest'->>'headSha' <> ${head}`,
+          gt(integrationOutputEvents.createdAt, event.createdAt)
+        )
+      )
+      .limit(1)
+    if (later) return
+    const { recordDependencyHeadFromEvent } = await import('../../work-streams/dependency-stacking')
+    await recordDependencyHeadFromEvent(event, (squadId) => authorized(db, event.integration, event.authority, squadId))
+  } catch (error) {
+    log.warn(`Failed to record a new branch head from event ${event.id}:`, error)
+    return error
+  }
 }
 
 function adapterShouldRefine(integration: string, current: IntegrationOutputFact, incoming: IntegrationOutputFact) {
@@ -379,55 +416,87 @@ async function matchOutputEvent(event: Event): Promise<string[]> {
           await lockGitHubOutputAuthority(tx, event)
           return isGitHubOutputAdmitted(tx, event)
         }
-      : undefined
+      : undefined,
+    // Feedback on the pull request that arrived before it was bound (for example a comment delivered
+    // ahead of the opened event) was not routed then. Recorded with the binding: a retry finds the
+    // stream bound already, so nothing else would say that these events are still owed to it.
+    (tx, workStreamId) => recordEarlierEvents(tx, event, workStreamId)
   )
   if (await shouldNotifyEvent(db, event)) await routeOutputEvent(event)
   else await recordSkippedOutputDeliveries(event)
-  // Feedback on the pull request that arrived before it was bound (for example a comment
-  // delivered ahead of the opened event) was not routed then; route it to the newly bound stream.
-  for (const id of bound) await routeEarlierResourceEvents(event, id)
   return bound
 }
 
-async function routeEarlierResourceEvents(event: Event, workStreamId: string) {
-  return withGitHubOutputPass(() => routeEarlierResourceEventsInPass(event, workStreamId))
-}
-async function routeEarlierResourceEventsInPass(event: Event, workStreamId: string) {
-  const [run] = await db
-    .select({ createdAt: workStreamFlowRuns.createdAt })
-    .from(workStreamFlowRuns)
-    .where(eq(workStreamFlowRuns.workStreamId, workStreamId))
-  if (!run) return
-  const limit = event.integration === 'github' ? reserveGitHubLookahead(25) : 100
-  if (!limit) return
-  const earlier = await db
-    .select({ id: integrationOutputEvents.id })
-    .from(integrationOutputEvents)
-    .where(
-      and(
-        eq(integrationOutputEvents.integration, event.integration),
-        sql`${integrationOutputEvents.fact}->>'resourceKey' = ${event.fact.resourceKey}`,
-        ne(integrationOutputEvents.id, event.id),
-        gte(integrationOutputEvents.createdAt, run.createdAt),
-        lte(integrationOutputEvents.createdAt, event.createdAt)
-      )
-    )
-    .orderBy(integrationOutputEvents.createdAt)
-    .limit(limit)
-  for (const { id } of earlier) {
-    const process = async () => {
-      const prior = await readOutputCandidate(db, id)
-      if (!prior) return
-      const admitted = await prepareGitHubOutput(prior)
-      if (admitted && (await shouldNotifyEvent(db, admitted))) await routeOutputEvent(admitted, [workStreamId])
+/** Most earlier events one call routes, so that one busy pull request leaves room for everything else. */
+const EARLIER_EVENTS_PER_PASS = 8
+
+/**
+ * Route recorded earlier events to the streams that were bound after them: those of `workStreamId`, or
+ * the next ones of every stream. What a pass has no room for keeps its record for the next one; what
+ * cannot be decided yet is tried again later, and does not hold up the events after it.
+ */
+export async function routeEarlierOutputs(workStreamId?: string) {
+  return withGitHubOutputPass(async () => {
+    for (const row of await listEarlierEvents(EARLIER_EVENTS_PER_PASS, workStreamId)) {
+      const outcome = await withGitHubCandidate(() => routeEarlierOutput(row), 'no-room' as const)
+      if (outcome === 'no-room') return
+      if (outcome === 'done') await settleEarlierEvent(row)
+      else await postponeEarlierOutput(row)
     }
-    if (event.integration === 'github') await withGitHubCandidate(process, undefined)
-    else await process()
+  })
+}
+
+/**
+ * What a person wrote is never dropped: after hours without an answer it is held for a person where the
+ * author filter is on, and tried again every hour where it is off. A notice about state is given up.
+ */
+async function postponeEarlierOutput(row: EarlierEvent): Promise<void> {
+  const event = row.attempts + 1 >= EARLIER_EVENT_PATIENCE ? await readOutputEvent(db, row.eventId) : undefined
+  if (!event) return deferEarlierEvent(row)
+  if (isStateNotice(observedChange(event.fact))) {
+    log.warn(`Gave up routing earlier event ${row.eventId} to work stream ${row.workStreamId}`)
+    return settleEarlierEvent(row)
+  }
+  try {
+    // Told first: once it is held, a retry finds nothing left to do.
+    await reportWaitingEarlierEvent(row, event.fact.url)
+    if (await holdUnconfirmedGitHubFeedback(event)) return settleEarlierEvent(row)
+  } catch (error) {
+    log.warn(`Earlier event ${row.eventId} could not be held for review yet`, error)
+  }
+  await deferEarlierEvent(row)
+}
+
+async function routeEarlierOutput(row: EarlierEvent): Promise<'done' | 'later' | 'no-room'> {
+  // Any refusal may only mean that the pass is used up. That says nothing about the event.
+  const refused = () => (githubPassUsedUp() ? 'no-room' : 'later')
+  try {
+    const [stream] = await db
+      .select({ status: workStreams.status })
+      .from(workStreams)
+      .where(eq(workStreams.id, row.workStreamId))
+    if (!stream || !['active', 'queued'].includes(stream.status)) return 'done'
+    const event = await readOutputCandidate(db, row.eventId)
+    if (!event) return refused()
+    // It was settled when nothing followed the pull request. Now something does, so it is checked again.
+    const outcome = await prepareGitHubOutputOutcome(event, { owed: true })
+    if (outcome.kind === 'settle') return 'done'
+    if (outcome.kind === 'defer') {
+      if (githubPassUsedUp()) return 'no-room'
+      return (await isEarlierGitHubEventDecided(event)) ? 'done' : 'later'
+    }
+    if (!(await shouldNotifyEvent(db, outcome.event))) return 'done'
+    return (await routeOutputEvent(outcome.event, [row.workStreamId])) ? 'done' : refused()
+  } catch (error) {
+    log.warn(`Earlier event ${row.eventId} was not routed to ${row.workStreamId} yet`, error)
+    return refused()
   }
 }
 
-async function routeOutputEvent(event: Event, only?: string[]) {
-  if (!(await isGitHubOutputAdmitted(db, event))) return
+/** False when the event's admission had lapsed for some stream, which was then not considered. */
+async function routeOutputEvent(event: Event, only?: string[]): Promise<boolean> {
+  if (!(await isGitHubOutputAdmitted(db, event))) return false
+  let admitted = true
   const matching = await githubMatchingEvent(db, event)
   const created = await db
     .select({ id: integrationOutputTriggerRuns.workStreamId })
@@ -463,7 +532,7 @@ async function routeOutputEvent(event: Event, only?: string[]) {
     const arrivals: Array<import('../../work-streams/arrivals').ArrivalsChanged | null> = []
     const result = await outputAuthorityTransaction(event.integration, async (tx) => {
       if (event.integration === 'github') await lockGitHubOutputAuthority(tx, event)
-      if (!(await isGitHubOutputAdmitted(tx, event))) return false
+      if (!(await isGitHubOutputAdmitted(tx, event))) return (admitted = false)
       const [stream] = await tx.select().from(workStreams).where(eq(workStreams.id, id)).for('update')
       if (
         !stream ||
@@ -489,6 +558,7 @@ async function routeOutputEvent(event: Event, only?: string[]) {
             workStreamId: id,
             subscriptionId: subscription.id,
             subscription,
+            backlog: !!only || (await isOwedEarlierEvent(tx, event, id)),
             ...(evidence ? { status: 'superseded' as const, reason: WORKFLOW_RUN_REASON } : {}),
           })
           .onConflictDoNothing()
@@ -531,13 +601,13 @@ async function routeOutputEvent(event: Event, only?: string[]) {
     // A new original intent may join this pass only AFTER commit and within its global row cap.
     // Otherwise it remains pending for the next fair selection, never accepted with stale evidence.
     const cohort = githubOutputPass()?.deliveries
-    // A late one is held for the rest of its backlog instead.
-    if (event.integration === 'github' && cohort && !event.fact.late && reserveGitHubEvent(event.id)) {
+    // A late or an earlier one is held for the rest of its backlog instead.
+    if (event.integration === 'github' && cohort && !event.fact.late && !only && reserveGitHubEvent(event.id)) {
       let count = [...cohort.values()].reduce((total, rows) => total + rows.length, 0)
       for (const deliveryId of committedIntents) {
         if (count >= 25) break
         const rows = cohort.get(id) ?? []
-        rows.push({ eventId: event.id, deliveryId })
+        rows.push({ eventId: event.id, deliveryId, together: false })
         cohort.set(id, rows)
         count++
       }
@@ -556,6 +626,7 @@ async function routeOutputEvent(event: Event, only?: string[]) {
       await wakeDeliveryParticipantIfReady(result.workStreamId)
     }
   }
+  return admitted
 }
 
 /**
@@ -713,6 +784,18 @@ export async function reconcileOutputDeliveries(workStreamId: string) {
   return withGitHubOutputPass(() => reconcileOutputDeliveriesInPass(workStreamId))
 }
 
+/**
+ * For callers whose own change has committed: a failed delivery pass must not make them report that
+ * change as failed. The deliveries stay pending, and the worker's next tick runs the pass again.
+ */
+export async function reconcileOutputDeliveriesSafely(workStreamId: string): Promise<void> {
+  try {
+    await reconcileOutputDeliveries(workStreamId)
+  } catch (error) {
+    log.warn(`Event delivery deferred for ${workStreamId}`, error)
+  }
+}
+
 /** A delivery's inbox row for one recipient, prepared but not yet accepted. */
 export type PreparedOutputDelivery = { deliveryId: string; agentId: string; inboxId: string }
 
@@ -737,6 +820,7 @@ async function reconcileOutputDeliveriesInPass(workStreamId: string, prepared?: 
           eventId: integrationOutputEvents.id,
           deliveryId: integrationOutputDeliveries.id,
           integration: integrationOutputEvents.integration,
+          together: deliveredTogether(),
         })
         .from(integrationOutputDeliveries)
         .innerJoin(integrationOutputEvents, eq(integrationOutputEvents.id, integrationOutputDeliveries.eventId))
@@ -757,18 +841,35 @@ async function reconcileOutputDeliveriesInPass(workStreamId: string, prepared?: 
   const selected = cohort?.get(workStreamId) ?? []
   cohort?.delete(workStreamId)
   const late: PreparedOutputDelivery[] = []
+  // Those delivered together keep their order: when there is no room for one, the ones after it wait too.
+  let noRoom = false
   for (const row of [...selected.map((row) => ({ ...row, integration: 'github' })), ...queried]) {
+    if (row.together && noRoom) continue
     const process = async () => {
       const event = await readOutputCandidate(db, row.eventId)
-      if (event)
-        await reconcileOutputDeliveryCandidates(
+      const considered =
+        !!event &&
+        (await reconcileOutputDeliveryCandidates(
           workStreamId,
           [{ event, deliveryId: row.deliveryId }],
-          prepared ?? (event.fact.late ? late : undefined)
-        )
+          prepared ?? (row.together ? late : undefined)
+        ))
+      if (!considered) noRoom = true
     }
-    if (row.integration === 'github') await withGitHubCandidate(process, undefined)
-    else await process()
+    if (row.integration !== 'github') {
+      await process()
+      continue
+    }
+    try {
+      await withGitHubCandidate(process, undefined)
+    } catch (error) {
+      // Too many deliveries for one pass is no failure: the rest stay pending for the next one.
+      if (githubBodiesLeft() > 0) throw error
+      log.debug(
+        `Event delivery for ${workStreamId} continues in the next pass: ${error instanceof Error ? error.message : error}`
+      )
+      break
+    }
   }
   await deliverLateOutputs(workStreamId, late)
 }
@@ -778,7 +879,7 @@ async function reconcileOutputDeliveryCandidates(
   candidates: Array<{ event: Event; deliveryId: string }>,
   /** When given, collect the rows to accept here instead of accepting each on its own. */
   prepared?: PreparedOutputDelivery[]
-) {
+): Promise<boolean> {
   const renewal = await renewKnownGitHubOutputs(
     candidates.filter(({ event }) => event.integration === 'github').map(({ event }) => event.id)
   )
@@ -786,7 +887,7 @@ async function reconcileOutputDeliveryCandidates(
   // touching these rows would repeatedly bury the tail behind the same eight native reads.
   const deferred = new Set(renewal.deferred)
   candidates = candidates.filter(({ event }) => !deferred.has(event.id))
-  if (!candidates.length) return
+  if (!candidates.length) return false
   const afterCommit: Array<() => void> = []
   const wake = new Map<string, { deliveryId: string; target: Delivery['targets'][number] }>()
   let superseded = false
@@ -1043,6 +1144,7 @@ async function reconcileOutputDeliveryCandidates(
     if (prepared) prepared.push({ deliveryId, agentId: target.agentId, inboxId: target.inboxId })
     else await acceptOutputDelivery(deliveryId, target)
   }
+  return true
 }
 
 /**
@@ -1349,13 +1451,25 @@ async function reconcileUnmatchedOutputsInPass() {
         .orderBy(asc(integrationOutputEvents.id))
         .limit(limit)
     : []
+  const before = unmatchedCursor
   if (limit) unmatchedCursor = github.at(-1)?.id
   const other = await query()
     .where(and(ne(integrationOutputEvents.integration, 'github'), isNull(integrationOutputEvents.matchedAt)))
     .orderBy(asc(integrationOutputEvents.id))
     .limit(25)
   const events = [...github, ...other]
+  let reached = before
+  let full = false
   for (const { id, integration } of events) {
+    if (integration === 'github') {
+      // Go on from here next time, so that a few costly events do not always use up the turn of the rest.
+      if (!full && githubBodiesLeft() < 3) {
+        full = true
+        unmatchedCursor = reached
+      }
+      if (full) continue
+      reached = id
+    }
     const process = async () => {
       const source = await readOutputEvent(db, id)
       if (!source) return
@@ -1366,7 +1480,9 @@ async function reconcileUnmatchedOutputsInPass() {
         if (outcome.kind !== 'ready') return
         const event = outcome.event
         await applyOutputTriggers(event)
+        const headError = await recordNewDependencyHead(event)
         for (const id of await matchOutputEvent(event)) await reconcileOutputDeliveries(id)
+        if (headError) throw headError
         await finalizeOutputRouting(event)
       } catch {
         await db
@@ -1895,6 +2011,7 @@ export async function prepareOutputDeliveryPass() {
       eventId: integrationOutputEvents.id,
       deliveryId: integrationOutputDeliveries.id,
       workStreamId: integrationOutputDeliveries.workStreamId,
+      together: deliveredTogether(),
     })
     .from(integrationOutputDeliveries)
     .innerJoin(integrationOutputEvents, eq(integrationOutputEvents.id, integrationOutputDeliveries.eventId))
@@ -1907,10 +2024,10 @@ export async function prepareOutputDeliveryPass() {
     )
     .orderBy(integrationOutputDeliveries.updatedAt, integrationOutputDeliveries.id)
     .limit(limit)
-  for (const { workStreamId, eventId, deliveryId } of rows) {
+  for (const { workStreamId, eventId, deliveryId, together } of rows) {
     if (!reserveGitHubEvent(eventId)) continue
     const group = pass.deliveries.get(workStreamId) ?? []
-    group.push({ eventId, deliveryId })
+    group.push({ eventId, deliveryId, together })
     pass.deliveries.set(workStreamId, group)
   }
 }

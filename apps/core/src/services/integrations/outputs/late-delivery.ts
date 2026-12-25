@@ -2,6 +2,9 @@
  * Events that arrived late come in bunches: everything an outage or an upgrade held back. They are held
  * until no more arrive for the same work stream (or recipient) and then delivered together, so a backlog
  * wakes an agent a few times at most instead of once per event.
+ *
+ * The earlier events of a pull request that was just bound to a stream (`backlog` deliveries, see
+ * earlier-events.ts) are delivered together in the same way, once all of them have been routed.
  */
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import { chatSendReceipts, db, inbox, integrationOutputDeliveries, integrationOutputEvents } from '../../../db'
@@ -13,8 +16,22 @@ const LONGEST_HOLD = sql`interval '5 minutes'`
 /** One turn's worth of events. The rest follows in the next pass. */
 const MAX_BATCH_CHARS = 60_000
 
+/** Whether a delivery travels with others in one turn. For a query over deliveries joined with their events. */
+export const deliveredTogether = () =>
+  sql<boolean>`(${integrationOutputEvents.fact}->'late' IS NOT NULL OR ${integrationOutputDeliveries.backlog})`
+
 /** For a query over deliveries joined with their events. */
-export const lateDeliveryHeld = () => sql`(${integrationOutputEvents.fact}->'late' IS NOT NULL
+export const lateDeliveryHeld = () => sql`(${lateEventHeld()} OR ${backlogHeld()})`
+
+/** Until every earlier event had its first try. One that has to be tried again does not hold up the rest. */
+const backlogHeld = () => sql`(${integrationOutputDeliveries.backlog}
+  AND EXISTS (SELECT 1 FROM integration_output_earlier_events owed
+    WHERE owed.work_stream_id = ${integrationOutputDeliveries.workStreamId} AND owed.next_attempt_at IS NULL)
+  AND NOT EXISTS (SELECT 1 FROM integration_output_deliveries waiting
+    WHERE waiting.work_stream_id = ${integrationOutputDeliveries.workStreamId}
+      AND waiting.status IN ('pending', 'queued') AND waiting.backlog AND waiting.created_at < now() - ${LONGEST_HOLD}))`
+
+const lateEventHeld = () => sql`(${integrationOutputEvents.fact}->'late' IS NOT NULL
   AND EXISTS (SELECT 1 FROM integration_output_deliveries recent
     JOIN integration_output_events recent_event ON recent_event.id = recent.event_id
     WHERE recent.work_stream_id = ${integrationOutputDeliveries.workStreamId}
