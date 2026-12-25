@@ -137,6 +137,41 @@ describe('StreamEventCollector', () => {
     collector = new StreamEventCollector(buffer as any)
   })
 
+  describe('takeMessage', () => {
+    it('starts the next message fresh while tool events keep updating the taken blocks', () => {
+      collector.handleEvent(toolcallStart(0, 'tc-1', 'bash'))
+      const taken = collector.takeMessage([{ id: 'tc-1', name: 'bash', arguments: {} }])
+      collector.handleEvent(toolExecutionStart('tc-1', 'bash', { command: 'ls' }))
+      collector.reset()
+      collector.handleEvent(textDelta('next'))
+      collector.handleEvent(toolExecutionEnd('tc-1', 'output', false))
+
+      expect(taken).toHaveLength(1)
+      expect(taken[0]).toMatchObject({ toolCall: { args: '{"command":"ls"}', result: 'output' } })
+      expect(collector.flush()).toMatchObject({ response: 'next', metadata: { content: [{ type: 'text' }] } })
+      expect(buffer.events.filter((e: any) => e.type === 'tool_start')).toHaveLength(1)
+    })
+
+    it('does not extend a taken thinking block', () => {
+      collector.handleEvent(thinkingDelta('one'))
+      const taken = collector.takeMessage([])
+      collector.handleEvent(thinkingDelta('two'))
+
+      expect(taken).toMatchObject([{ type: 'thinking', content: 'one' }])
+      expect(collector.flush()!.metadata!.content).toMatchObject([{ type: 'thinking', content: 'two' }])
+    })
+
+    it('gives a call that never streamed a block, and announces it when it runs', () => {
+      const taken = collector.takeMessage([{ id: 'tc-1', name: 'bash', arguments: { command: 'ls' } }])
+      collector.handleEvent(toolExecutionStart('tc-1', 'bash', { command: 'ls' }))
+      collector.handleEvent(toolExecutionEnd('tc-1', 'output', false))
+
+      expect(taken).toMatchObject([{ toolCall: { toolCallId: 'tc-1', args: '{"command":"ls"}', result: 'output' } }])
+      expect(collector.flush()).toBeNull()
+      expect(buffer.events.filter((e: any) => e.type === 'tool_start')).toHaveLength(1)
+    })
+  })
+
   describe('thinking events', () => {
     it('accumulates thinking deltas into a single block', () => {
       collector.handleEvent(thinkingDelta('Hello '))

@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'bun:test'
-import { and, eq, inArray } from 'drizzle-orm'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'bun:test'
+import type { MessageMetadata } from '@ficus/shared'
+import { and, asc, eq, inArray } from 'drizzle-orm'
 import { SessionMessagePersistence, type SessionMessagePersistenceDeps } from './session-message-persistence'
 import { StreamBuffer } from '../../services/streaming/buffer'
 import { StreamEventCollector } from '../../services/streaming/events'
@@ -612,6 +613,263 @@ describe('SessionMessagePersistence persisted events', () => {
     expect(recorded[0].metadata.source).toBe('compaction')
     expect(recorded[0].metadata).not.toHaveProperty('executionId')
     expect(recorded[0].metadata).not.toHaveProperty('streamGroupId')
+  })
+})
+
+describe('SessionMessagePersistence when the chain lags behind the stream', () => {
+  const typeId = `lagging-chain-${crypto.randomUUID()}`
+  let agent: Agent
+
+  beforeAll(async () => {
+    await AgentType.create({
+      id: typeId,
+      model: 'anthropic:claude-sonnet-4-5',
+      name: 'Lagging chain fixture',
+      systemPrompt: 'Test.',
+    })
+  })
+  beforeEach(async () => {
+    agent = await Agent.create({ agentTypeId: typeId })
+  })
+  afterEach(async () => {
+    await db.delete(messages).where(eq(messages.agentId, agent.id))
+    await db.delete(agents).where(eq(agents.id, agent.id))
+  })
+  afterAll(async () => {
+    await db.delete(agentTypes).where(eq(agentTypes.id, typeId))
+  })
+
+  /** Drives the collector and the chain in the order the runner's subscription does. */
+  function makeRun() {
+    const p = new TestPersistence(
+      makeDeps({
+        agent: {
+          id: agent.id,
+          recordMessage: (input: any) => agent.recordMessage(input),
+          confirmSessionDelivery: async () => [],
+          update: async () => ({}),
+        } as any,
+      })
+    )
+    const buffer = new StreamBuffer()
+    const collector = new StreamEventCollector(buffer, () => p.currentStreamGroupId)
+    p.attach({ collector, buffer, captureUsage: () => ({ inputTokens: 1, outputTokens: 2 }) as any })
+
+    const update = (assistantMessageEvent: any) =>
+      collector.handleEvent({ type: 'message_update', assistantMessageEvent } as any)
+    const persisted = (message: any) => p.enqueuePersistedEvent(persistedEvent(message))
+    return {
+      p,
+      collector,
+      /** Block the chain until the returned function is called. */
+      stall(): () => void {
+        const gate = Promise.withResolvers<void>()
+        p.push(() => gate.promise)
+        return gate.resolve
+      },
+      thinking: (delta: string) => update({ type: 'thinking_delta', delta }),
+      text: (delta: string) => update({ type: 'text_delta', delta }),
+      callStart: (contentIndex: number, id: string, name: string) =>
+        update({
+          type: 'toolcall_start',
+          contentIndex,
+          partial: { content: { [contentIndex]: { type: 'toolCall', id, name } } },
+        }),
+      callDelta: (contentIndex: number, delta: string) => update({ type: 'toolcall_delta', contentIndex, delta }),
+      callEnd: (contentIndex: number, args: unknown) =>
+        update({ type: 'toolcall_end', contentIndex, toolCall: { arguments: args } }),
+      assistant: (calls: Array<{ id: string; name: string; arguments: unknown }>, stopReason = 'toolUse') =>
+        persisted({ role: 'assistant', stopReason, content: calls.map((call) => ({ type: 'toolCall', ...call })) }),
+      user: (text: string) => persisted({ role: 'user', content: [{ type: 'text', text }] }),
+      runTool(id: string, name: string, args: unknown, result: string) {
+        collector.handleEvent({ type: 'tool_execution_start', toolCallId: id, toolName: name, args } as any)
+        collector.handleEvent({ type: 'tool_execution_end', toolCallId: id, result, isError: false } as any)
+      },
+      toolResult: (id: string) => persisted({ role: 'toolResult', toolCallId: id, content: 'done' }),
+    }
+  }
+
+  /** Saved rows in order, with each block reduced to what a reader sees. */
+  async function savedRows() {
+    const rows = await db.select().from(messages).where(eq(messages.agentId, agent.id)).orderBy(asc(messages.createdAt))
+    return rows.map((row) => ({
+      content: row.content,
+      blocks: ((row.metadata as MessageMetadata | null)?.content ?? []).map((block) => {
+        if (block.type !== 'tool_use') return [block.type, block.content]
+        const { toolCallId, args, result, isError } = block.toolCall
+        return [toolCallId, args, result, isError]
+      }),
+    }))
+  }
+
+  const first = { id: 'tc-first', name: 'bash', arguments: { command: 'ls' } }
+  const patch = { id: 'tc-patch', name: 'memory_patch', arguments: { path: 'a.md' } }
+  const bash = { id: 'tc-bash', name: 'squad_bash', arguments: { command: 'git status' } }
+
+  /** Message one: text and a tool call, saved, with its tool finished. */
+  async function firstMessage(run: ReturnType<typeof makeRun>) {
+    run.text('Looking')
+    run.callStart(1, first.id, first.name)
+    run.callEnd(1, first.arguments)
+    run.assistant([first])
+    await run.p.waitForAll()
+    run.runTool(first.id, first.name, first.arguments, 'files')
+  }
+  const firstRow = {
+    content: 'Looking',
+    blocks: [
+      ['text', 'Looking'],
+      ['tc-first', '{"command":"ls"}', 'files', false],
+    ],
+  }
+
+  it('keeps a tool call the next message is streaming out of the previous row', async () => {
+    const run = makeRun()
+    await firstMessage(run)
+
+    const release = run.stall()
+    run.toolResult(first.id)
+    run.thinking('Next')
+    run.callStart(1, bash.id, bash.name)
+    run.callDelta(1, '{"command":"git')
+    const updated: string[] = []
+    const unsubscribe = eventEmitter.on('message.updated', (event) => updated.push(event.messageId))
+    try {
+      release()
+      await run.p.waitForAll()
+    } finally {
+      unsubscribe()
+    }
+    expect(await savedRows()).toEqual([firstRow])
+    expect(updated).toEqual([run.p.lastAssistant()!.messageId!])
+
+    run.callDelta(1, ' status"}')
+    run.callEnd(1, bash.arguments)
+    run.callStart(2, patch.id, patch.name)
+    run.callEnd(2, patch.arguments)
+    run.assistant([bash, patch])
+    run.runTool(bash.id, bash.name, bash.arguments, 'clean')
+    run.runTool(patch.id, patch.name, patch.arguments, 'patched')
+    run.toolResult(bash.id)
+    run.toolResult(patch.id)
+    await run.p.waitForAll()
+
+    expect(await savedRows()).toEqual([
+      firstRow,
+      {
+        content: '',
+        blocks: [
+          ['thinking', 'Next'],
+          ['tc-bash', '{"command":"git status"}', 'clean', false],
+          ['tc-patch', '{"path":"a.md"}', 'patched', false],
+        ],
+      },
+    ])
+  })
+
+  it('saves two whole messages correctly when the chain only runs after both', async () => {
+    const run = makeRun()
+    const release = run.stall()
+    run.text('Looking')
+    run.callStart(1, first.id, first.name)
+    run.callEnd(1, first.arguments)
+    run.assistant([first])
+    run.runTool(first.id, first.name, first.arguments, 'files')
+    run.toolResult(first.id)
+    run.thinking('Hmm')
+    run.text('All done')
+    run.assistant([], 'stop')
+    release()
+    await run.p.waitForAll()
+
+    expect(await savedRows()).toEqual([
+      firstRow,
+      {
+        content: 'All done',
+        blocks: [
+          ['thinking', 'Hmm'],
+          ['text', 'All done'],
+        ],
+      },
+    ])
+  })
+
+  it('keeps thinking and text the next message streamed before the tool result was saved', async () => {
+    const run = makeRun()
+    await firstMessage(run)
+
+    const release = run.stall()
+    run.toolResult(first.id)
+    run.thinking('Hmm')
+    run.text('All ')
+    release()
+    await run.p.waitForAll()
+    expect(await savedRows()).toEqual([firstRow])
+
+    run.text('done')
+    run.assistant([], 'stop')
+    await run.p.waitForAll()
+    expect((await savedRows())[1]).toEqual({
+      content: 'All done',
+      blocks: [
+        ['thinking', 'Hmm'],
+        ['text', 'All done'],
+      ],
+    })
+  })
+
+  it('keeps the start of a reply that streams before its user message is handled', async () => {
+    const run = makeRun()
+    const release = run.stall()
+    run.user('steer')
+    run.text('On ')
+    release()
+    await run.p.waitForAll()
+    run.text('it')
+    run.assistant([], 'stop')
+    await run.p.waitForAll()
+
+    expect(await savedRows()).toEqual([{ content: 'On it', blocks: [['text', 'On it']] }])
+  })
+
+  it('keeps a retried message whole when the retry ends right after it', async () => {
+    const run = makeRun()
+    run.text('Looking')
+    run.callStart(1, first.id, first.name)
+    run.callEnd(1, first.arguments)
+    run.assistant([first])
+    // The runner resets the collector on auto_retry_end, in the same tick as the persisted event.
+    run.collector.reset()
+    run.runTool(first.id, first.name, first.arguments, 'files')
+    run.toolResult(first.id)
+    await run.p.waitForAll()
+
+    expect(await savedRows()).toEqual([firstRow])
+  })
+
+  it('saves only unfinished calls as aborted when their message is not saved yet', async () => {
+    const run = makeRun()
+    const release = run.stall()
+    run.callStart(0, patch.id, patch.name)
+    run.callEnd(0, patch.arguments)
+    run.callStart(1, bash.id, bash.name)
+    run.callEnd(1, bash.arguments)
+    run.assistant([patch, bash])
+    run.runTool(patch.id, patch.name, patch.arguments, 'patched')
+    run.toolResult(patch.id)
+    const aborted = run.p.markActiveToolAborted()
+    release()
+    await aborted
+
+    expect(await savedRows()).toEqual([
+      {
+        content: '',
+        blocks: [
+          ['tc-patch', '{"path":"a.md"}', 'patched', false],
+          ['tc-bash', '{"command":"git status"}', 'Command aborted', true],
+        ],
+      },
+    ])
   })
 })
 

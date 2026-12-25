@@ -9,6 +9,28 @@ function generateBlockId(): string {
   return `block-${Date.now()}-${++blockIdCounter}`
 }
 
+export interface CollectedContent {
+  response: string
+  metadata: MessageMetadata | undefined
+}
+
+/**
+ * Message response and metadata for a list of blocks.
+ *
+ * @returns null if there's nothing to save
+ */
+export function collectedContent(blocks: ContentBlock[]): CollectedContent | null {
+  if (blocks.length === 0) return null
+  return { response: responseText(blocks), metadata: { content: [...blocks] } }
+}
+
+function responseText(blocks: ContentBlock[]): string {
+  return blocks
+    .filter((b): b is ContentBlock & { type: 'text' } => b.type === 'text')
+    .map((b) => b.content)
+    .join('')
+}
+
 /**
  * Collects and transforms Pi SDK events into StreamEvents for clients.
  *
@@ -16,7 +38,10 @@ function generateBlockId(): string {
  * (thinking, text, tool_use) for message persistence.
  */
 export class StreamEventCollector {
+  /** Blocks of the message that is streaming now. */
   private blocks: ContentBlock[] = []
+  /** Blocks of the last message handed over by {@link takeMessage}; its tools report into them. */
+  private takenBlocks: ContentBlock[] = []
   private currentBlock: ContentBlock | null = null
   private thinkingStartedAt: number | null = null
   /** Maps Pi SDK contentIndex → toolCallId for streamed tool call dedup */
@@ -159,27 +184,28 @@ export class StreamEventCollector {
     if (event.type === 'tool_execution_start') {
       this.maybeFinalizeCurrentBlock()
 
-      if (this.announcedToolCalls.has(event.toolCallId)) {
-        // Already announced via streaming — just update args to final form
-        const block = this.findToolBlock(event.toolCallId)
-        if (block?.type === 'tool_use') block.toolCall.args = JSON.stringify(event.args)
-        return false
-      }
+      const args = JSON.stringify(event.args)
+      const block = this.findToolBlock(event.toolCallId)
+      if (block?.type === 'tool_use') block.toolCall.args = args
+      // Already announced via streaming — only the args needed their final form
+      if (this.announcedToolCalls.has(event.toolCallId)) return false
 
-      // Tool not announced via streaming — create block now
-      const tc: MessageToolCall = {
-        toolCallId: event.toolCallId,
-        toolName: event.toolName,
-        args: JSON.stringify(event.args),
-        result: '',
-        isError: false,
+      // Tool not announced via streaming — announce it now, with a block if its message has none
+      if (!block) {
+        const tc: MessageToolCall = {
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          args,
+          result: '',
+          isError: false,
+        }
+        this.blocks.push({ type: 'tool_use', id: event.toolCallId, toolCall: tc })
       }
-      this.blocks.push({ type: 'tool_use', id: event.toolCallId, toolCall: tc })
       this.buffer.push({
         type: 'tool_start',
         toolCallId: event.toolCallId,
         toolName: event.toolName,
-        args: tc.args,
+        args,
         streamGroupId: this.getStreamGroupId(),
       })
       return false
@@ -292,25 +318,40 @@ export class StreamEventCollector {
    *
    * @returns null if there's nothing to save
    */
-  snapshot(): { response: string; metadata: MessageMetadata | undefined } | null {
-    const response = this.getResponseText()
-    const metadata: MessageMetadata | undefined = this.blocks.length > 0 ? { content: [...this.blocks] } : undefined
+  snapshot(): CollectedContent | null {
+    return collectedContent(this.blocks)
+  }
 
-    if (!response && !metadata) {
-      return null
+  /**
+   * Hand over the finished message's blocks and start collecting the next one.
+   * Must run synchronously with the event that ends the message: anything later
+   * may already include blocks of the message after it. The message's tools run
+   * after this, so their events keep updating the returned blocks.
+   *
+   * @param toolCalls the finished message's calls; any that never streamed get a block here
+   */
+  takeMessage(toolCalls: Array<{ id: string; name: string; arguments: unknown }>): ContentBlock[] {
+    this.maybeFinalizeCurrentBlock()
+    const taken = this.blocks
+    for (const { id, name, arguments: args } of toolCalls) {
+      if (taken.some((block) => block.type === 'tool_use' && block.id === id)) continue
+      const toolCall = { toolCallId: id, toolName: name, args: JSON.stringify(args ?? {}), result: '', isError: false }
+      taken.push({ type: 'tool_use', id, toolCall })
     }
-
-    return { response, metadata }
+    const announced = this.announcedToolCalls
+    this.reset()
+    this.announcedToolCalls = announced
+    this.takenBlocks = taken
+    return taken
   }
 
   /**
    * Flush the collected response and metadata, then reset state.
-   * Called when a user message_end arrives (steer/follow-up boundary)
-   * and at agent_end (final response).
+   * Called when the run settles, to detect content no message was persisted for.
    *
    * @returns null if there's nothing to save
    */
-  flush(): { response: string; metadata: MessageMetadata | undefined } | null {
+  flush(): CollectedContent | null {
     this.maybeFinalizeCurrentBlock()
     const snapshot = this.snapshot()
     this.reset()
@@ -318,8 +359,9 @@ export class StreamEventCollector {
   }
 
   /**
-   * Reset collector state for the next turn/response.
-   * Called after flush() or when compaction retries.
+   * Discard the message that is streaming now, for the next turn/response.
+   * Called after flush() or when compaction retries. A message already taken
+   * with takeMessage() is unaffected: its tools may still be running.
    */
   reset(): void {
     this.blocks = []
@@ -334,7 +376,8 @@ export class StreamEventCollector {
   // --- Private helpers ---
 
   private findToolBlock(toolCallId: string): ContentBlock | undefined {
-    return this.blocks.find((b) => b.type === 'tool_use' && b.id === toolCallId)
+    const matches = (b: ContentBlock) => b.type === 'tool_use' && b.id === toolCallId
+    return this.blocks.find(matches) ?? this.takenBlocks.find(matches)
   }
 
   /**
@@ -364,18 +407,8 @@ export class StreamEventCollector {
     }
   }
 
-  /**
-   * Extract plain text from collected blocks.
-   */
   private textBlockEnded(): void {
-    const text = this.getResponseText()
+    const text = responseText(this.blocks)
     if (/\S/.test(text)) this.onTextBlockEnd?.(text)
-  }
-
-  private getResponseText(): string {
-    return this.blocks
-      .filter((b): b is ContentBlock & { type: 'text' } => b.type === 'text')
-      .map((b) => b.content)
-      .join('')
   }
 }

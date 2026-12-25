@@ -1,8 +1,8 @@
 import { randomUUID } from 'crypto'
-import type { SessionUsage, MessageMetadata } from '@ficus/shared'
+import type { ContentBlock, SessionUsage, MessageMetadata } from '@ficus/shared'
 import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent'
 import type { StreamBuffer } from '../../services/streaming/buffer'
-import type { StreamEventCollector } from '../../services/streaming/events'
+import { collectedContent, type StreamEventCollector } from '../../services/streaming/events'
 import type { Agent } from '../Agent'
 import { createLogger } from '../../lib/infra/logger'
 import { withoutDelta } from '../../services/execution/usage-delta'
@@ -17,6 +17,15 @@ import { messageEventData } from '../message-event'
 const log = createLogger('runner')
 
 type PersistedMessageEvent = Extract<AgentSessionEvent, { type: 'session_message_persisted' }>
+
+/** The saved assistant row whose tools are still running. */
+interface ActiveToolMessage {
+  messageId: string
+  pendingToolCallIds: Set<string>
+  /** The row's own blocks, updated live by its tools' events. */
+  blocks: ContentBlock[]
+  streamGroupId: string
+}
 
 export interface SessionMessagePersistenceDeps {
   executionId: string
@@ -38,6 +47,10 @@ export interface SessionMessagePersistenceBindings {
  * the single serialized promise chain all persistence work runs through
  * (out-of-order DB writes are the failure mode this exists to prevent).
  *
+ * The chain can lag behind the live stream, so a chained task must never read
+ * or reset the collector: by then it may hold the next message. Each message's
+ * blocks are taken from it synchronously, in `enqueuePersistedEvent`.
+ *
  * Constructed with the runner (the collector's stream-group closure reads
  * `currentStreamGroupId`), bound to the live session pieces via `attach()`
  * at the top of `run()`.
@@ -52,7 +65,7 @@ export class SessionMessagePersistence {
   private bindings: SessionMessagePersistenceBindings | undefined
   private lastPersistedAssistantState:
     { response: string; metadata: MessageMetadata | undefined; messageId: string | undefined } | undefined
-  private activeToolMessage: { messageId: string; pendingToolCallIds: Set<string> } | undefined
+  private activeToolMessage: ActiveToolMessage | undefined
   /** Set by a compaction that did not end the group: the next output starts a new one. */
   private rotateBeforeNextOutput = false
 
@@ -151,7 +164,14 @@ export class SessionMessagePersistence {
 
   /** Chain a persisted-session-message event through the serialized queue. */
   enqueuePersistedEvent(event: PersistedMessageEvent): void {
-    this.enqueue(() => this.handleSessionMessagePersisted(event))
+    const { message } = event
+    let blocks: ContentBlock[] = []
+    if (message.role === 'assistant') {
+      blocks = this.bound.collector.takeMessage(this.getPersistedToolCalls(message))
+    } else if (message.role === 'user') {
+      this.bound.collector.reset()
+    }
+    this.enqueue(() => this.handleSessionMessagePersisted(event, blocks))
   }
 
   /** The last assistant row written this run (updated by tool-result patches too). */
@@ -186,11 +206,10 @@ export class SessionMessagePersistence {
     return sessionUsage
   }
 
-  private async handleSessionMessagePersisted(event: PersistedMessageEvent): Promise<void> {
+  private async handleSessionMessagePersisted(event: PersistedMessageEvent, blocks: ContentBlock[]): Promise<void> {
     const { message } = event
     if (message.role === 'user') {
       this.bound.buffer.push({ type: 'flush_agent' })
-      this.bound.collector.reset()
       this.userEntryId = event.entryId
       this.streamGroupCounter = 0
       this.rotateBeforeNextOutput = false
@@ -206,7 +225,7 @@ export class SessionMessagePersistence {
     }
 
     if (message.role === 'assistant') {
-      await this.persistAssistantMessage(message)
+      await this.persistAssistantMessage(message, blocks)
       await this.persistSessionUsage('assistant message persisted')
       return
     }
@@ -217,20 +236,23 @@ export class SessionMessagePersistence {
     }
   }
 
-  private async persistAssistantMessage(message: PersistedMessageEvent['message']): Promise<void> {
-    const toolCallIds = this.getPersistedToolCallIds(message)
-    const collected = toolCallIds.length > 0 ? this.bound.collector.snapshot() : this.bound.collector.flush()
-    const flushed = collected ?? this.persistedAssistantFromMessage(message)
+  private async persistAssistantMessage(
+    message: PersistedMessageEvent['message'],
+    blocks: ContentBlock[]
+  ): Promise<void> {
+    const toolCallIds = this.getPersistedToolCalls(message).map((call) => call.id)
+    const flushed = collectedContent(blocks) ?? this.persistedAssistantFromMessage(message)
     if (!flushed) return
 
     const aborted = 'stopReason' in message && message.stopReason === 'aborted'
     const flushedMetadata = aborted
       ? this.markToolCallsAbortedInMetadata(flushed.metadata, new Set(toolCallIds))
       : flushed.metadata
+    const streamGroupId = this.currentStreamGroupId
     const metadata: MessageMetadata = {
       ...(flushedMetadata ?? {}),
       executionId: this.deps.executionId,
-      streamGroupId: this.currentStreamGroupId,
+      streamGroupId,
     }
     const saved = await this.deps.agent.recordMessage({
       role: 'assistant',
@@ -241,9 +263,7 @@ export class SessionMessagePersistence {
     this.recordTurnRowId(saved.id)
 
     if (toolCallIds.length > 0 && !aborted) {
-      this.activeToolMessage = { messageId: saved.id, pendingToolCallIds: new Set(toolCallIds) }
-    } else if (aborted) {
-      this.bound.collector.reset()
+      this.activeToolMessage = { messageId: saved.id, pendingToolCallIds: new Set(toolCallIds), blocks, streamGroupId }
     }
   }
 
@@ -251,58 +271,33 @@ export class SessionMessagePersistence {
     const active = this.activeToolMessage
     if (!active?.pendingToolCallIds.has(toolCallId)) return
 
-    const snapshot = this.bound.collector.snapshot()
-    if (snapshot) {
-      const updated = await this.updateActiveToolMessage(snapshot.response, snapshot.metadata)
-      if (updated) {
-        eventEmitter.emit(
-          'message.updated',
-          messageEventData({
-            id: active.messageId,
-            agentId: this.deps.agent.id,
-            metadata: {
-              ...(snapshot.metadata ?? {}),
-              executionId: this.deps.executionId,
-              streamGroupId: this.currentStreamGroupId,
-            },
-          })
-        )
-      }
-    }
+    const content = collectedContent(active.blocks)
+    if (content) await this.updateToolMessage(active, content.response, content.metadata)
 
     active.pendingToolCallIds.delete(toolCallId)
-    if (active.pendingToolCallIds.size === 0) {
-      this.bound.collector.reset()
-      this.activeToolMessage = undefined
-    }
+    if (active.pendingToolCallIds.size === 0) this.activeToolMessage = undefined
   }
 
-  async markActiveToolAborted(reason = 'Command aborted'): Promise<void> {
+  /**
+   * Save calls that never got a result as aborted. Runs on the chain, after the
+   * rows and results already queued, so a lagging save cannot miss the abort.
+   * Rejects if the save fails.
+   */
+  markActiveToolAborted(reason = 'Command aborted'): Promise<void> {
+    const run = this.chain.then(() => this.abortActiveToolMessage(reason))
+    this.chain = run.catch(() => {})
+    return run
+  }
+
+  private async abortActiveToolMessage(reason: string): Promise<void> {
     const active = this.activeToolMessage
     if (!active || active.pendingToolCallIds.size === 0) return
 
-    const snapshot = this.bound.collector.snapshot()
-    if (!snapshot?.metadata?.content) return
+    const content = collectedContent(active.blocks)
+    if (!content) return
 
-    const metadata = this.markToolCallsAbortedInMetadata(snapshot.metadata, active.pendingToolCallIds, reason)
-
-    const updated = await this.updateActiveToolMessage(snapshot.response, metadata)
-    if (updated) {
-      eventEmitter.emit(
-        'message.updated',
-        messageEventData({
-          id: active.messageId,
-          agentId: this.deps.agent.id,
-          metadata: {
-            ...metadata,
-            executionId: this.deps.executionId,
-            streamGroupId: this.currentStreamGroupId,
-          },
-        })
-      )
-    }
-
-    this.bound.collector.reset()
+    const metadata = this.markToolCallsAbortedInMetadata(content.metadata, active.pendingToolCallIds, reason)
+    await this.updateToolMessage(active, content.response, metadata)
     this.activeToolMessage = undefined
   }
 
@@ -329,37 +324,37 @@ export class SessionMessagePersistence {
     }
   }
 
-  private async updateActiveToolMessage(
+  /** Rewrite the active row and announce it. A row that is gone or not ours is left alone. */
+  private async updateToolMessage(
+    active: ActiveToolMessage,
     response: string,
-    metadataWithoutStreamGroup: MessageMetadata | undefined
-  ): Promise<boolean> {
-    const active = this.activeToolMessage
-    if (!active) return false
-
+    content: MessageMetadata | undefined
+  ): Promise<void> {
     const metadata: MessageMetadata = {
-      ...(metadataWithoutStreamGroup ?? {}),
+      ...(content ?? {}),
       executionId: this.deps.executionId,
-      streamGroupId: this.currentStreamGroupId,
+      streamGroupId: active.streamGroupId,
     }
     const updated = await db
       .update(messages)
       .set({ content: response, metadata })
       .where(and(eq(messages.id, active.messageId), eq(messages.agentId, this.deps.agent.id)))
       .returning({ id: messages.id })
-    if (updated.length === 0) return false
+    if (updated.length === 0) return
 
-    this.lastPersistedAssistantState = {
-      response,
-      metadata,
-      messageId: active.messageId,
-    }
-    return true
+    this.lastPersistedAssistantState = { response, metadata, messageId: active.messageId }
+    eventEmitter.emit(
+      'message.updated',
+      messageEventData({ id: active.messageId, agentId: this.deps.agent.id, metadata })
+    )
   }
 
-  private getPersistedToolCallIds(message: PersistedMessageEvent['message']): string[] {
+  private getPersistedToolCalls(
+    message: PersistedMessageEvent['message']
+  ): Array<{ id: string; name: string; arguments: unknown }> {
     const content = 'content' in message ? message.content : undefined
     if (!Array.isArray(content)) return []
-    return content.flatMap((block) => (block?.type === 'toolCall' && typeof block.id === 'string' ? [block.id] : []))
+    return content.flatMap((block) => (block?.type === 'toolCall' && typeof block.id === 'string' ? [block] : []))
   }
 
   private persistedAssistantFromMessage(
