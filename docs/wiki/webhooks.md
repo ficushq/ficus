@@ -194,7 +194,7 @@ GitHub gives up on a delivery after one attempt, so Ficus recovers what it misse
 - every pull request a live work stream follows: comments, reviews, dismissals, closing, merging and a new head;
 - once per repository the squads follow: pull requests that were opened, review requests that still stand, and comments on issues.
 
-Only repositories whose webhooks reach this instance directly are read, once per gap, within the poller's budget of 40 requests per 30 seconds. A pull request costs about five requests and a repository about four. The mark only moves on when everything was read, so a crash in the middle starts over. A gap reaches at most seven days back, and reading stops after three hours if something stays unreadable. Events that a delivery did bring are recognized by their content and dropped.
+Only repositories whose webhooks reach this instance directly are read, once per gap, within the poller's budget of 40 requests per 30 seconds. A pull request costs about five requests and a repository about four. The mark only moves on when everything was read, so a crash in the middle starts over. What was already read is remembered only in the API process, which both receives webhooks and runs the poller; running a second API process would need that state to be shared. A gap reaches at most seven days back, and reading stops after three hours if something stays unreadable. Events that a delivery did bring are recognized by their content and dropped.
 
 Not read back: pushes, Dependabot alerts, labels and assignments on pull requests, deleted comments, and a pull request that was reopened. Issue assignments, labels and state are polled at all times (see [Automatic GitHub watches](#automatic-github-watches)).
 

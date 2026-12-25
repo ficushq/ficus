@@ -3,8 +3,8 @@
  * until no more arrive for the same work stream (or recipient) and then delivered together, so a backlog
  * wakes an agent a few times at most instead of once per event.
  */
-import { inArray, sql } from 'drizzle-orm'
-import { db, inbox, integrationOutputDeliveries, integrationOutputEvents } from '../../../db'
+import { and, eq, inArray, sql } from 'drizzle-orm'
+import { chatSendReceipts, db, inbox, integrationOutputDeliveries, integrationOutputEvents } from '../../../db'
 
 /** Delivered once nothing late has arrived for this long... */
 const QUIET = sql`interval '60 seconds'`
@@ -43,6 +43,19 @@ export function fitOneTurn<T>(items: readonly T[], length: (item: T) => number):
     return index > 0 && total > MAX_BATCH_CHARS
   })
   return end < 0 ? [...items] : items.slice(0, end)
+}
+
+/**
+ * Which of these sends already have a receipt. A batch accepts one for every item and fails as a whole
+ * when one exists, so such an item is settled by its own delivery instead.
+ */
+export async function sendsWithReceipt(agentId: string, clientIds: readonly string[]): Promise<Set<string>> {
+  if (!clientIds.length) return new Set()
+  const rows = await db
+    .select({ clientId: chatSendReceipts.clientId })
+    .from(chatSendReceipts)
+    .where(and(eq(chatSendReceipts.agentId, agentId), inArray(chatSendReceipts.clientId, [...clientIds])))
+  return new Set(rows.map((row) => row.clientId))
 }
 
 /** Deliver a stream's late events with one turn per recipient. What is left out stays queued. */

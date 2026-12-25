@@ -21,6 +21,7 @@ import {
   githubOutputProofs,
   setDatabaseQueryObserverForTest,
   chatSendReceipts,
+  messages,
   integrationConnections,
   integrationConnectionAssignments,
   integrationAuditEvents,
@@ -4975,4 +4976,100 @@ describe('delivery readiness with the author filter ON', () => {
       }
     }
   )
+})
+
+describe('notices that arrived late together', () => {
+  type Fixture = Awaited<ReturnType<typeof fixture>>
+  async function publishLate(h: Fixture, ids: number[]) {
+    await db.update(squads).set({ githubAuthorFilter: false }).where(eq(squads.id, h.squadId))
+    for (const id of ids) {
+      const [fact] = githubOutputAdapter.normalize({
+        type: 'issue_comment',
+        githubObservation: { kind: 'webhook', late: true },
+        payload: {
+          action: 'created',
+          repository: { id: 10, full_name: 'acme/project' },
+          issue: { id: 20, number: 3, title: 'Parent', body: '', pull_request: {} },
+          comment: {
+            ...h.native,
+            id,
+            body: `Late comment ${id}`,
+            html_url: `https://github.com/acme/project/pull/3#issuecomment-${id}`,
+          },
+        },
+      })
+      await publishIntegrationOutput('github', fact!, h.authority)
+    }
+    // No more have arrived for a while.
+    await db
+      .update(inbox)
+      .set({ createdAt: new Date(Date.now() - 120_000) })
+      .where(eq(inbox.recipientId, h.managerId))
+    return db.select().from(inbox).where(eq(inbox.recipientId, h.managerId))
+  }
+  const sent = (h: Fixture) =>
+    db
+      .select()
+      .from(messages)
+      .where(and(eq(messages.agentId, h.managerId), eq(messages.role, 'human')))
+
+  test('wake a dormant agent once, and only when they are wake-eligible', async () => {
+    const h = await fixture()
+    const send = Agent.prototype.sendMessage as unknown as ReturnType<typeof spyOn>
+    try {
+      const notices = await publishLate(h, [41, 42])
+      expect(notices).toHaveLength(2)
+      // A person's words always reach somebody: the notices ask to wake their recipient.
+      expect(notices.every((notice) => notice.metadata?.wakeEligible === true)).toBe(true)
+      await db.update(agents).set({ status: 'dormant' }).where(eq(agents.id, h.managerId))
+      const eligible = (value: boolean) =>
+        db
+          .update(inbox)
+          .set({ metadata: sql`${inbox.metadata} || ${JSON.stringify({ wakeEligible: value })}::jsonb` })
+          .where(eq(inbox.recipientId, h.managerId))
+      await eligible(false)
+      await deliverInboxMessagesToAgent(h.managerId)
+      expect(send).not.toHaveBeenCalled()
+      await eligible(true)
+      await deliverInboxMessagesToAgent(h.managerId)
+      expect(send).toHaveBeenCalledTimes(1)
+      expect(String(send.mock.calls[0]![0])).toContain('Late comment 41')
+      expect(String(send.mock.calls[0]![0])).toContain('Late comment 42')
+    } finally {
+      await h.close()
+    }
+  })
+
+  test('are delivered although some were accepted before', async () => {
+    const h = await fixture()
+    try {
+      h.useRealSend()
+      const [accepted] = await publishLate(h, [51])
+      await deliverInboxMessagesToAgent(h.managerId)
+      expect(await sent(h)).toHaveLength(1)
+      // The process stopped after the agent accepted it, before the notice was marked.
+      await db.update(inbox).set({ deliveredAt: null }).where(eq(inbox.id, accepted!.id))
+      const notices = await publishLate(h, [52, 53, 54])
+      // This one was accepted too, and then cleared from the agent's queue: a receipt without a message.
+      const cleared = notices.find((notice) => notice.content.includes('Late comment 52'))!
+      await db.insert(chatSendReceipts).values({
+        agentId: h.managerId,
+        clientId: `github-feedback:${cleared.metadata!.integrationEventId}:${cleared.id}`,
+        requestHash: 'cleared',
+        state: 'accepted',
+        acceptedAt: new Date(),
+      })
+      await deliverInboxMessagesToAgent(h.managerId)
+      const after = await db.select().from(inbox).where(eq(inbox.recipientId, h.managerId))
+      for (const id of [51, 53, 54])
+        expect(after.find((notice) => notice.content.includes(`Late comment ${id}`))!.deliveredAt).not.toBeNull()
+      const texts = (await sent(h)).map((message) => JSON.stringify(message.content))
+      expect(texts.filter((text) => text.includes('Late comment 51'))).toHaveLength(1)
+      const together = texts.filter((text) => text.includes('Late comment 53'))
+      expect(together).toHaveLength(1)
+      expect(together[0]).toContain('Late comment 54')
+    } finally {
+      await h.close()
+    }
+  })
 })

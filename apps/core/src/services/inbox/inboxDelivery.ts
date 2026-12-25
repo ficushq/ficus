@@ -8,10 +8,11 @@ import {
   type DeliveryMode,
   type QuestionAnswerCardData,
 } from '@ficus/shared'
+import { createLogger } from '../../lib/infra/logger'
 import { githubOutputPass, withGitHubOutputPass, withGitHubCandidate } from '../integrations/github/feedback-pass'
 import { readOutputCandidate, readOutputInbox } from '../integrations/github/feedback-pass-read'
 import { selectGitHubInboxPage } from '../integrations/github/feedback-inbox'
-import { fitOneTurn } from '../integrations/outputs/late-delivery'
+import { fitOneTurn, sendsWithReceipt } from '../integrations/outputs/late-delivery'
 import { Agent, ReceiptAliasTakenError } from '../../entities/Agent'
 import type { PreparedOutputDelivery } from '../integrations/outputs/runtime'
 import {
@@ -26,6 +27,8 @@ import {
   InboxMessage,
   isInboxMessageWakeEligible,
 } from '../../entities/InboxMessage'
+
+const log = createLogger('inbox-delivery')
 
 /**
  * `githubMessageIds` names GitHub notices the caller just persisted for this agent. They join the
@@ -504,17 +507,32 @@ async function acceptLateGitHubNotifications(agent: Agent, late: Array<{ message
   if (!first) return
   if (late.length === 1) return acceptGitHubNotification(agent, first.message, first.eventId)
   if (agent.status === 'terminated') return
-  const { isCurrentFlowMessage } = await import('../workflows/execution')
-  const current: typeof late = []
-  for (const item of late) if (await isCurrentFlowMessage(item.message)) current.push(item)
-  const batch = fitOneTurn(current, (item) => item.message.content.length)
-  await deliverInboxBatch(
-    agent,
-    'steer',
-    batch.map((item) => item.message),
-    'steer',
-    new Map(batch.map((item) => [item.message.id, `github-feedback:${item.eventId}:${item.message.id}`]))
-  )
+  const sendId = (item: (typeof late)[number]) => `github-feedback:${item.eventId}:${item.message.id}`
+  try {
+    const started = await sendsWithReceipt(agent.id, late.map(sendId))
+    const { isCurrentFlowMessage } = await import('../workflows/execution')
+    const current: typeof late = []
+    for (const item of late) {
+      if (started.has(sendId(item))) await acceptGitHubNotification(agent, item.message, item.eventId)
+      else if (await isCurrentFlowMessage(item.message)) current.push(item)
+    }
+    // As for every other delivery: a dormant agent is woken only by wake-eligible mail.
+    if (agent.status === 'dormant' && !current.some((item) => isInboxMessageWakeEligible(item.message))) return
+    const batch = fitOneTurn(current, (item) => item.message.content.length)
+    const result = await deliverInboxBatch(
+      agent,
+      'steer',
+      batch.map((item) => item.message),
+      'steer',
+      new Map(batch.map((item) => [item.message.id, sendId(item)]))
+    )
+    if (result === 'delivered') return
+  } catch (error) {
+    log.warn(`Late GitHub notices for agent ${agent.id} were not delivered together`, error)
+  }
+  // Still pending. As in the single delivery, one that lost its authority must not hold up the others.
+  const { withholdRevokedGitHubFeedback } = await import('../integrations/github/feedback-renewal')
+  for (const { eventId } of late) await withholdRevokedGitHubFeedback(eventId)
 }
 
 async function acceptGitHubNotification(agent: Agent, message: InboxMessage, eventId: string): Promise<void> {
