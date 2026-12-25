@@ -169,7 +169,7 @@ test('tracked issues get their own connection-scoped subscriptions alongside PRs
   const codeHost = { integration: 'github', repository: 'owner/repo', changeRequest: { number: 99 } }
   const both = registry.subscriptions(flow, { github, codeHost, tracked })
   expect(both).toHaveLength(13)
-  expect(new Set(both.map((sub) => sub.id)).size).toBe(12)
+  expect(new Set(both.map((sub) => sub.id)).size).toBe(13)
   expect(both.filter((sub) => sub.source.output.startsWith('issue.'))).toEqual(issues)
   flow.completion.followChanges = false
   expect(registry.subscriptions(flow, { github, codeHost, tracked })).toEqual([])
