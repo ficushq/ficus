@@ -209,7 +209,8 @@ export function validateMacosWorkflow(workflow: Workflow): string[] {
   if (classifier?.outputs?.run_macos !== '${{ steps.classify.outputs.run_macos }}')
     errors.push('classifier output is missing')
   const classifierCheckout = classifier?.steps?.find((step) => step.uses?.startsWith('actions/checkout@'))
-  if (classifierCheckout?.with?.['fetch-depth'] !== 0) errors.push('classifier checkout must fetch full history')
+  // changedPaths fetches the history its diff needs, with retries (checkout.test.ts).
+  if (!classifierCheckout || classifierCheckout.with) errors.push('classifier checkout must take one commit')
   if (
     !classifier?.steps?.some((step) => step.uses === 'oven-sh/setup-bun@v2' && step.with?.['bun-version'] === '1.4.2')
   )
@@ -319,7 +320,10 @@ describe('workflow mutation contract', () => {
     ['delete merge_group', (w) => delete w.on!.merge_group],
     ['add pull_request.paths', (w) => (w.on!.pull_request.paths = ['apps/core/**'])],
     ['give contents write permission', (w) => (w.permissions!.contents = 'write')],
-    ['remove classifier full-history checkout', (w) => delete w.jobs!['macos-paths'].steps![0].with],
+    [
+      'download the whole repository to classify',
+      (w) => (w.jobs!['macos-paths'].steps![0].with = { 'fetch-depth': 0 }),
+    ],
     ['make schedule depend on a false diff output', (w) => (w.jobs!['macos-portability-suite'].if = '${{ false }}')],
     ['add a second macos-15 job', (w) => (w.jobs!.duplicate = { 'runs-on': 'macos-15' })],
     [
