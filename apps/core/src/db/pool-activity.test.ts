@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { eq, sql } from 'drizzle-orm'
 import { db, withDedicatedDbTransaction } from './index'
-import { createPostgresConnection, getConnectionString } from './connection'
+import { createPostgresConnection, createResilientClient, getConnectionString } from './connection'
 import {
   logNestedPoolUse,
   type NestedPoolUse,
@@ -197,6 +197,58 @@ describe('what the pool is doing', () => {
     >[0]
     const transaction = withPoolActivity(failing, activity).begin(async () => undefined)
     await expect(transaction).rejects.toThrow('lost')
+  })
+})
+
+describe('replacing a full pool that has a silent connection', () => {
+  test('serves new work at once, and lets running and waiting work of the old pool finish', async () => {
+    const activity = new PoolActivity()
+    const client = createResilientClient({
+      build: () => createPostgresConnection(getConnectionString(), { max: 2, onnotice: () => {} }),
+      activity,
+      intervalMs: 100,
+      probeTimeoutMs: 120,
+      failuresBeforeSwap: 2,
+      scheduleInterval: () => ({}),
+      clearScheduledInterval: () => {},
+    })
+    const probe = () => (client as unknown as { __probeOnce(): Promise<void> }).__probeOnce()
+    const pool = drizzle(withPoolActivity(client, activity))
+    const gate = Promise.withResolvers<void>()
+    const held = Promise.withResolvers<void>()
+    try {
+      // One connection says nothing, the other one keeps answering.
+      const silent = pool.transaction(async (tx) => {
+        await tx.execute(sql`select 1`)
+        held.resolve()
+        await gate.promise
+        return tx.execute<{ one: number }>(sql`select 1 as one`)
+      })
+      let working = true
+      const busy = pool.transaction(async (tx) => {
+        while (working) await tx.execute(sql`select pg_sleep(0.005)`)
+        return 'finished'
+      })
+      await held.promise
+      const waiting = pool.execute<{ two: number }>(sql`select 2 as two`)
+      while (!activity.hasSilentConnection(200)) await Bun.sleep(10)
+      expect(activity.silentForMs()).toBeLessThan(100)
+      await probe()
+      await probe()
+
+      // Both old connections are still taken, so only a new pool can answer this.
+      const fresh = await pool.execute<{ three: number }>(sql`select 3 as three`)
+      expect(fresh[0]!.three).toBe(3)
+      expect(activity.describe()).toContain('(previous pool)')
+      working = false
+      gate.resolve()
+      expect(await busy).toBe('finished')
+      expect((await silent)[0]!.one).toBe(1)
+      expect((await waiting)[0]!.two).toBe(2)
+    } finally {
+      gate.resolve()
+      await client.end({ timeout: 0 })
+    }
   })
 })
 

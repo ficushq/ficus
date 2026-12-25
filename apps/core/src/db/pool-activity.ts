@@ -270,7 +270,7 @@ function callers(stack: string): string[] {
 /** `claimNext (services/queue.ts:12)`: who opened a transaction, with its caller when known. */
 function openedBy(opened: Error | undefined): string {
   const places = callers(opened?.stack ?? '')
-    .filter((frame) => !/node_modules|\bnative\b|<anonymous>$/.test(frame))
+    .filter((frame) => !/node_modules|\bnative\b|\(unknown\b|<anonymous>$/.test(frame))
     .slice(0, 2)
     .map((frame) =>
       frame
