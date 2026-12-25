@@ -1202,7 +1202,7 @@ describe('actionable squad demand', () => {
         },
       })
     }
-    // Times as text: toMatchObject does not compare the value of a Date.
+    // Times as text.
     const snapshot = async () =>
       JSON.parse(JSON.stringify((await getSquadDemandSnapshots({ now: NOW })).get(targetSquadId)))
     const since = at(550).toISOString()
