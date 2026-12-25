@@ -56,7 +56,7 @@ test('a new code hosting adapter supplies delivery evidence and events without c
     registry.subscriptions(flow, {
       codeHost: { ...metadata.codeHost, integration: 'github', repository: 'owner/repo' },
     })
-  ).toHaveLength(8)
+  ).toHaveLength(9)
   expect(flow).toEqual(before)
   flow.completion.changeEventsTo = { step: flow.entry }
   for (const codeHost of [
@@ -104,7 +104,15 @@ test('GitHub merged and closed always reach the delivery owner; other PR and iss
     const prefix = pr === 7 ? 'github:delivery' : 'github:tracked'
     expect(explicit[`${prefix}:pull_request.merged:${pr}`]).toBe('delivery-owner')
     expect(explicit[`${prefix}:pull_request.closed:${pr}`]).toBe('delivery-owner')
-    for (const event of ['updated', 'review_requested', 'reviewed', 'comment', 'review_comment', 'ci_completed'])
+    for (const event of [
+      'updated',
+      'review_requested',
+      'reviewed',
+      'comment',
+      'review_comment',
+      'ci_completed',
+      'checks_reported',
+    ])
       expect(explicit[`${prefix}:pull_request.${event}:${pr}`]).toEqual(step)
   }
   // Issue-tracker events keep following the flow's change-event target.
@@ -124,7 +132,7 @@ test('explicit unsupported or invalid bindings never fall back to legacy GitHub;
   const flow = createBlankWorkflow()
   expect(registry.subscriptions(flow, { github })).toEqual([])
   flow.completion.followChanges = true
-  expect(registry.subscriptions(flow, { github })).toHaveLength(8)
+  expect(registry.subscriptions(flow, { github })).toHaveLength(9)
   for (const codeHost of [
     null,
     {},
@@ -160,7 +168,7 @@ test('tracked issues get their own connection-scoped subscriptions alongside PRs
   }
   const codeHost = { integration: 'github', repository: 'owner/repo', changeRequest: { number: 99 } }
   const both = registry.subscriptions(flow, { github, codeHost, tracked })
-  expect(both).toHaveLength(12)
+  expect(both).toHaveLength(13)
   expect(new Set(both.map((sub) => sub.id)).size).toBe(12)
   expect(both.filter((sub) => sub.source.output.startsWith('issue.'))).toEqual(issues)
   flow.completion.followChanges = false
@@ -336,10 +344,10 @@ test('tracked resources fan out with stable identity-hashed ids and never duplic
   }
   const subs = registry.subscriptions(flow, metadata)
   const ids = subs.map((s) => s.id)
-  expect(ids.filter((id) => id.startsWith('code-host-'))).toHaveLength(8)
+  expect(ids.filter((id) => id.startsWith('code-host-'))).toHaveLength(9)
   // The delivery PR is also listed in `tracked`; it keeps its reserved ids instead of fanning out again.
-  expect(ids.filter((id) => id.startsWith('tracked-'))).toHaveLength(16)
-  expect(ids).toHaveLength(24)
+  expect(ids.filter((id) => id.startsWith('tracked-'))).toHaveLength(17)
+  expect(ids).toHaveLength(26)
   expect(new Set(ids).size).toBe(ids.length)
   for (const sub of subs) expect(integrationSubscriptionSchema.safeParse(sub).success).toBe(true)
   const isIssueSeven = (s: (typeof subs)[number]) => {
