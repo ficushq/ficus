@@ -397,6 +397,29 @@ describe('Execution.transitionTo', () => {
       expect(testAgent.questionData).toBeNull()
     })
 
+    it('failed: a note that cannot be written is logged and the failure still settles', async () => {
+      const execution = await testAgent.queueExecution({ message: 'fail-lost-note' })
+      await execution.start()
+      const recordMessage = spyOn(Agent.prototype, 'recordMessage').mockRejectedValue(new Error('note write refused'))
+      const errorLog = spyOn(console, 'error').mockImplementation(() => {})
+
+      try {
+        await execution.transitionTo({ kind: 'failed', error: 'Something went wrong' })
+
+        expect(recordMessage).toHaveBeenCalledTimes(1)
+        expect(errorLog.mock.calls.flat().join(' ')).toContain(
+          `Could not note the failure of execution ${execution.id}: note write refused`
+        )
+      } finally {
+        recordMessage.mockRestore()
+        errorLog.mockRestore()
+      }
+
+      expect(execution.status).toBe('failed')
+      await testAgent.reload()
+      expect(testAgent.status).toBe('idle')
+    })
+
     it('failed (rate limit): agent waiting-input with rate_limit question, message recorded before agent.waiting-input', async () => {
       const execution = await testAgent.queueExecution({ message: 'fail-rate-limit' })
       await execution.start()
