@@ -2338,9 +2338,13 @@ describe('work-streams routes', () => {
     })
 
     it('bounds large queued pages, cursors, and full-row annotation work', async () => {
+      // Enough rows that an unbounded page, cursor or annotation pass breaks every bound below, and that the
+      // order snapshot is written in more than one 500-row insert. Keep it small: without planner statistics
+      // (a fresh test database) the pending-arrivals count costs the square of the queue length.
+      const queueLength = 600
       const createdAt = new Date('2026-01-01T00:00:00.000Z')
       await db.insert(workStreams).values(
-        Array.from({ length: 3200 }, (_, index) => ({
+        Array.from({ length: queueLength }, (_, index) => ({
           squadId: testSquadId,
           title: `${testPrefix} large queue ${String(index).padStart(4, '0')}`,
           status: 'queued' as const,
@@ -2361,7 +2365,7 @@ describe('work-streams routes', () => {
         const page = JSON.parse(body)
         expect(response.status).toBe(200)
         expect(page.items).toHaveLength(25)
-        expect(page.totalCount).toBe(3200)
+        expect(page.totalCount).toBe(queueLength)
         expect(page.hasMore).toBe(true)
         expect(page.nextCursor.length).toBeLessThan(1024)
         expect(body.length).toBeLessThan(100_000)
