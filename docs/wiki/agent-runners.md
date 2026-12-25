@@ -47,7 +47,7 @@ run()
 The subscribed event handler covers:
 
 - **`message_update`** — on first assistant output, confirms pending human messages and marks images "used"
-- **`session_message_persisted`** — persists assistant/user/toolResult messages and session usage to the DB
+- **`session_message_persisted`** — persists assistant/user/toolResult messages and session usage to the DB. The message's blocks are taken from the collector synchronously with the event; the DB writes run later on a serialized chain and never read or reset the collector, which may already hold the next message
 - **`auto_retry_end` / `compaction_start` / `compaction_end`** — resets the stream collector across SDK-managed retries/compaction; checks transitional stop state if compaction aborted
 - **`agent_settled`** — final settlement: awaits all pending message persists, then calls `handleAgentEnd()`, which calls the subclass's `onComplete()` (or `onError()` on failure)
 
