@@ -560,7 +560,8 @@ therefore has no decision left in it, and nobody is asked for one: Ficus clears 
 **When.** In the transaction that ends or replaces the owning attempt; when a run or tool
 call would otherwise be refused by such a hold; when a decision arrives for it; and by the
 flow reconciler (every 15 seconds), which also clears what older versions left open,
-including holds that offered Stop alone. Needs You leaves such a hold out even before it is
+including holds that offered Stop alone. The reconciler reads ownership without a lock and locks
+only streams that have something to clear. Needs You leaves such a hold out even before it is
 cleared.
 
 **What happens.** The record becomes `resolved` with `retired: true` and keeps its counts.
@@ -576,7 +577,10 @@ agent that waits for input or whose last run its provider stopped for safety.
 **What is not cleared.** A hold with a current step keeps Continue and Stop, the manager first
 and then the person. An exhausted hold (or a rejected request) that a current attempt of the
 same agent or participant can take over only loses its old card: that attempt adopts it on its
-next run and is held on it, with Continue working, instead of starting on a fresh budget.
+next run and is held on it, with Continue working, instead of starting on a fresh budget. The
+agent of that attempt gets the message about the earlier failure too, once per hold and attempt,
+which says that the attempt takes the hold over. It wakes an idle agent under the same limits, so
+that the decision is asked for on the new attempt.
 Records of finished or canceled streams stay as they are.
 
 **Failures without a current step.** An agent bound to an active flow can fail in a run that
@@ -599,7 +603,9 @@ the manager's used cycle, so it goes to a person instead of the manager.
 **A decision that comes too late.** Someone can press Continue just as the step ends. The wait
 endpoint answers 409 with code `recovery_cleared` and says that the step has ended and the hold
 is cleared; the web app shows that outside the card and refreshes the card away. Stop succeeds,
-because the result is what was asked for.
+because the result is what was asked for. When the next attempt takes the hold over, nothing is
+decided: Continue and Stop both get a 409 with code `recovery_taken_over`, which says so, no
+decision is recorded, and the question comes back on that attempt.
 
 The operator path for a hold that is still open is the stream's typed input endpoint,
 `POST /api/work-streams/:id/waits/:waitId/input`, which `ficus workstream resolve-input` calls.

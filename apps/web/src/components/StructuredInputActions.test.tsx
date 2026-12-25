@@ -4,7 +4,7 @@ import type { WorkStreamWait } from '@ficus/shared'
 import { acquireDomHarness } from '../test/domHarness'
 import { RecoveryClearedNotice } from './RecoveryClearedNotice'
 import { StructuredInputActions } from './StructuredInputActions'
-import { RECOVERY_CLEARED_TEXT } from '../lib/recoveryClearedNotice'
+import { RECOVERY_CLEARED_TEXT, RECOVERY_TAKEN_OVER_TEXT } from '../lib/recoveryClearedNotice'
 import { queryKeys } from '../queryKeys'
 
 const provideWait = {
@@ -67,12 +67,15 @@ const recoveryWait = {
 } as unknown as WorkStreamWait
 
 describe('a recovery decision that meets an ended step', () => {
-  test('explains it outside the card and refreshes the card away', async () => {
+  test.each([
+    ['Continue', 'recovery_cleared', RECOVERY_CLEARED_TEXT],
+    ['Stop', 'recovery_taken_over', RECOVERY_TAKEN_OVER_TEXT],
+  ])('explains it outside the card and refreshes the card away (%s, %s)', async (label, code, text) => {
     const dom = await acquireDomHarness({ url: 'http://localhost/', api: {} })
     const rendered = dom.createRoot()
     const originalFetch = globalThis.fetch
     globalThis.fetch = (async () =>
-      new dom.window.Response(JSON.stringify({ error: 'Cleared', code: 'recovery_cleared' }), {
+      new dom.window.Response(JSON.stringify({ error: 'Ended', code }), {
         status: 409,
         headers: { 'content-type': 'application/json' },
       })) as unknown as typeof fetch
@@ -87,13 +90,13 @@ describe('a recovery decision that meets an ended step', () => {
     )
     try {
       await dom.act(async () => rendered.root.render(page(true)))
-      const button = [...document.querySelectorAll('button')].find((entry) => entry.textContent === 'Continue')!
+      const button = [...document.querySelectorAll('button')].find((entry) => entry.textContent === label)!
       await dom.act(async () => button.click())
       expect(client.getQueryState(queryKeys.actions.pending())!.isInvalidated).toBe(true)
       await dom.act(async () => rendered.root.render(page(false)))
-      expect(document.querySelector('[role=status]')!.textContent).toBe(RECOVERY_CLEARED_TEXT)
+      expect(document.querySelector('[role=status]')!.textContent).toBe(text)
       await dom.act(async () => (document.querySelector('[aria-label=Dismiss]') as HTMLButtonElement).click())
-      expect(document.body.textContent).not.toContain(RECOVERY_CLEARED_TEXT)
+      expect(document.body.textContent).not.toContain(text)
     } finally {
       globalThis.fetch = originalFetch
       await dom.cleanup()
