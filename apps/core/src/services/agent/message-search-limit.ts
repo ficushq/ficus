@@ -56,6 +56,7 @@ interface Waiter {
   person: boolean
   scope: QueryCancellationScope | undefined
   start: () => void
+  refuse: () => void
 }
 
 function limitKey(identity: Identity): string {
@@ -114,6 +115,7 @@ export class MessageSearchLimiter {
   }
 
   #waitForTurn(key: string, person: boolean): Promise<void> {
+    this.#dropAbandoned()
     if (this.#waiting.filter((waiter) => waiter.key === key).length >= this.#limits.waitingPerIdentity)
       return Promise.reject(new MessageSearchBusyError())
     return new Promise((resolve, reject) => {
@@ -125,21 +127,28 @@ export class MessageSearchLimiter {
           clearTimeout(timer)
           resolve()
         },
+        refuse: () => {
+          clearTimeout(timer)
+          this.#waiting = this.#waiting.filter((other) => other !== waiter)
+          reject(new MessageSearchBusyError())
+        },
       }
-      const timer = setTimeout(() => {
-        this.#waiting = this.#waiting.filter((other) => other !== waiter)
-        reject(new MessageSearchBusyError())
-      }, this.#limits.maxWaitMs)
+      const timer = setTimeout(waiter.refuse, this.#limits.maxWaitMs)
       this.#waiting.push(waiter)
     })
   }
 
+  /** A caller that hung up while waiting gives up its place in line. */
+  #dropAbandoned(): void {
+    for (const waiter of this.#waiting) if (waiter.scope?.state === 'abandoned') waiter.refuse()
+  }
+
   /** Start waiting searches in arrival order, passing over identities that have no room. */
   #startWaiting(): void {
+    this.#dropAbandoned()
     const still: Waiter[] = []
     for (const waiter of this.#waiting) {
-      // The caller hung up while waiting: leave it to its timer instead of giving it a turn.
-      if (waiter.scope?.state === 'abandoned' || !this.#hasRoom(waiter.key, waiter.person)) {
+      if (!this.#hasRoom(waiter.key, waiter.person)) {
         still.push(waiter)
         continue
       }

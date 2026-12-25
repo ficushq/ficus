@@ -338,12 +338,22 @@ async function searchMessages(target: SearchTarget, input: MessageSearchQuery, b
         pending.shift()
         scanned = true
       } catch (error) {
+        if (!isStatementTimeout(error)) throw error
         const inTime = performance.now() - startedAt < budgetMs
-        // Out of time, but with something to show for it: the check above ends the search here.
-        if (isStatementTimeout(error) && !inTime && scanned) continue
-        const smaller = isStatementTimeout(error) && inTime ? await shrink(slice) : null
-        if (!smaller) throw error
-        pending.splice(0, 1, ...smaller)
+        const smaller = inTime
+          ? await shrink(slice).catch((failure: unknown) => {
+              if (isStatementTimeout(failure)) return null
+              throw failure
+            })
+          : null
+        if (smaller) {
+          pending.splice(0, 1, ...smaller)
+        } else {
+          if (!scanned || !slice.to) throw error
+          // The slices already searched are worth answering with; the cursor retries this one.
+          searchedBackTo = slice.to
+          break
+        }
       }
     }
   } catch (error) {

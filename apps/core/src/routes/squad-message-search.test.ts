@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
-import { eq, inArray, sql } from 'drizzle-orm'
+import { eq, inArray, notInArray, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import type { AgentStatus, MessageSearchQuery, SquadMessageSearchResponse } from '@ficus/shared'
 import { agentsRouter } from './agents'
@@ -8,7 +8,7 @@ import { identityMiddleware } from '../middleware/identity'
 import { AgentType } from '../entities/AgentType'
 import { Squad } from '../entities/Squad'
 import { Agent } from '../entities/Agent'
-import { agentTokens, agentTypes, agents, db, messages, squads } from '../db'
+import { agentTokens, agentTypes, agents, db, messages, roles, setDatabaseQueryObserverForTest, squads } from '../db'
 import { MessageSearchTimeoutError, searchAgentMessages, searchSquadMessages } from '../services/agent/message-search'
 import { RoleSync } from '../services/config-sync/role-sync'
 import {
@@ -35,6 +35,8 @@ let owner: TestUser
 let squad: Squad
 let otherSquad: Squad
 const byName = new Map<string, Agent>()
+/** Other files expect the shared database without the default roles this one seeds. */
+let rolesBefore: string[] = []
 
 async function createAgent(name: string, input: Partial<Parameters<typeof Agent.create>[0]>) {
   const agent = await Agent.create({ agentTypeId, squadId: squad.id, metadata: { name }, ...input })
@@ -60,6 +62,7 @@ const query = (input: Partial<MessageSearchQuery> & { q: string }): MessageSearc
 })
 
 beforeAll(async () => {
+  rolesBefore = (await db.select({ id: roles.id }).from(roles)).map((role) => role.id)
   await new RoleSync().sync()
   admin = await createTestAdmin({ prefix })
   owner = await createTestUser({ prefix })
@@ -122,6 +125,7 @@ afterAll(async () => {
   await db.delete(agentTypes).where(eq(agentTypes.id, agentTypeId))
   await db.delete(squads).where(inArray(squads.id, [squad.id, otherSquad.id]))
   await cleanupTestRbac(prefix)
+  await db.delete(roles).where(notInArray(roles.id, rolesBefore))
 })
 
 describe('GET /api/squads/:id/messages/search', () => {
@@ -272,6 +276,35 @@ describe('a search is bounded', () => {
     } while (cursor)
     expect(emptyPages).toBeGreaterThan(0)
     expect(texts).toEqual([8, 7, 6, 5, 4, 3, 2, 1, 0].map((i) => `paged ${i}`))
+  })
+
+  it('answers with what it found when a later slice, and cutting it smaller, time out', async () => {
+    let scans = 0
+    let failing = false
+    setDatabaseQueryObserverForTest((statement) => {
+      const cutting = statement.includes('row_number()')
+      if (!cutting && statement.includes('ilike')) failing = ++scans > 1
+      if (failing && (cutting || statement.includes('ilike')))
+        throw Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' })
+    })
+    let first: Awaited<ReturnType<typeof searchSquadMessages>>
+    try {
+      first = await searchSquadMessages(squad.id, query({ q: 'paged', in: 'text', role: 'human' }), viewer, {
+        sliceRows: 10,
+      })
+    } finally {
+      setDatabaseQueryObserverForTest(undefined)
+    }
+    expect(failing).toBe(true)
+    expect(first.searchedBackTo).toBeString()
+    const rest = await searchSquadMessages(
+      squad.id,
+      query({ q: 'paged', in: 'text', role: 'human', cursor: first.nextCursor! }),
+      viewer
+    )
+    expect([...first.results, ...rest.results].map((hit) => hit.snippet.text)).toEqual(
+      [8, 6, 4, 2, 0].map((i) => `paged ${i}`)
+    )
   })
 
   it('gives up with a timeout error, soon after its budget, when the database does not answer', async () => {
