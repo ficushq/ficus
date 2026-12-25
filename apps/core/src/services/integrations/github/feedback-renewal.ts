@@ -109,7 +109,7 @@ export async function withholdRevokedGitHubFeedback(eventId: string) {
       event.eventKey === revision.id &&
       event.sourceKey === `github-feedback:${revision.squadId}:${revision.id}` &&
       event.authority.squadId === revision.squadId &&
-      !(await hasAcceptedGitHubFeedbackReceipts(event.id)) &&
+      !(await hasAcceptedGitHubFeedbackReceipts(event.id, tx)) &&
       (await settleStaleGitHubParentText(tx, revision))
     ) {
       changedSquadId = revision.squadId
@@ -123,7 +123,7 @@ export async function withholdRevokedGitHubFeedback(eventId: string) {
       event.sourceKey !== `github-feedback:${revision.squadId}:${revision.id}` ||
       event.authority.squadId !== revision.squadId ||
       (await isTrustedGitHubFeedbackContent(tx, revision.squadId, revision)) ||
-      (await hasAcceptedGitHubFeedbackReceipts(event.id))
+      (await hasAcceptedGitHubFeedbackReceipts(event.id, tx))
     )
       return
     // Only the parent text's author lost trust: the factual message replaces it (see release).
