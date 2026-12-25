@@ -610,23 +610,66 @@ tmux_scopes() {
     done <"$scope/cgroup.procs"
   done 2>/dev/null
 }
-# As Core starts one. On a busy machine the launcher starts its helpers before
-# Core's command has moved it back out of tmux's scope; this VM is mostly too
-# quick for that, so the command pauses once just before that move.
-start_monitor() {
-  local launch before='    # Out of the creating command'
+scoped() { tmux_scopes | grep -- "$1" >/dev/null; } # COMMAND_PATTERN
+# Polls until the command succeeds. The check after it reports what is missing.
+wait_until() { # COMMAND...
+  for _ in $(seq 1 300); do
+    if "$@" >/dev/null 2>&1; then return 0; fi
+    sleep 0.1
+  done
+}
+# The same in a box's script, and there: until this process is in a tmux scope.
+BOX_WAIT='for _ in $(seq 1 300); do'
+UNTIL_IN_SCOPE="$BOX_WAIT if grep -q /tmux-spawn- /proc/self/cgroup; then break; fi; sleep 0.1; done"
+# As Core starts one, with the order of two things forced. tmux forks the
+# launcher and then has the user manager move it into a scope, while the launcher
+# starts its helpers. What it starts before the move stays in the server's unit,
+# what it starts after it stays in the scope, and either lasts as long as the
+# monitor. Left to itself it is one or the other, by the load of the VM.
+#   scope: the launcher starts its helpers once it is in the scope, and Core's
+#          command moves it back out once they have started.
+#   unit:  the user manager is stopped until the helpers have started.
+start_monitor() { # scope|unit
+  local launch line dir="/home/$BOX/${MONITOR_DIR_NAME#@HOME@/}" started until_started edits in_scope=''
+  local forks='set -m' forked='  watchdog=$!' create='  if out=$("$FICUS_TMUX" -L ficus new-session' back='    # Out of the creating command'
   launch="$(monitor_command launch.sh)"
-  check 'fixture: the launch command has the place to pause at' "$(grep -c "^$before" <<<"$launch")" 1
-  in_server "$(sed "s/^$before/    sleep 1\n&/" <<<"$launch")" >/dev/null
-  if ! tmux_scopes | grep '/monitors/.*/run\.sh' >/dev/null; then
-    echo 'CHECK FAILED: the monitor left no process in a tmux scope' >&2
-    { tmux_scopes; userctl list-units --no-pager --type=scope; userctl show-environment | grep -E '^(DBUS|XDG_RUNTIME)'; cat "/home/$BOX/${MONITOR_DIR_NAME#@HOME@/}/logs/current.log"; } >&2 || true
+  for line in "$forks" "$forked" "$create" "$back"; do
+    check "fixture: the launch command has one line to change at: $line" \
+      "$(awk -v line="$line" 'index($0, line) == 1 { n++ } END { print n + 0 }' <<<"$launch")" 1
+  done
+  started="$dir/ci-helpers-started"
+  rm -f "$started"
+  until_started="$BOX_WAIT if [ -e $started ]; then break; fi; sleep 0.1; done"
+  edits="s|^  watchdog=\\\$!\$|&; : >$started|"
+  case "$1" in
+    scope) edits="$edits
+s|^set -m\$|$UNTIL_IN_SCOPE\n&|
+s|^$back|    $until_started\n&|" ;;
+    unit) edits="$edits
+s|^  if out=.*FICUS_TMUX.* new-session|  kill -STOP $(manager_pid); { $until_started; kill -CONT $(manager_pid); } >/dev/null 2>\&1 \&\n&|" ;;
+  esac
+  in_server "$(sed "$edits" <<<"$launch")" >/dev/null
+  check 'fixture: the monitor has started its helpers' "$([ -e "$started" ] && echo started)" started
+  if scoped '/monitors/.*/run\.sh'; then in_scope=scope; fi
+  if [ "${in_scope:-unit}" != "$1" ]; then
+    echo "CHECK FAILED: the monitor's helpers are not in the $1" >&2
+    { tmux_scopes; userctl list-units --no-pager --type=scope; userctl show-environment | grep -E '^(DBUS|XDG_RUNTIME)'; cat "$dir/logs/current.log"; } >&2 || true
     return 1
   fi
   check 'the monitor runs' "$(probe_monitor)" ''
 }
+more_ticks() { [ "$(grep -c tick "$1/logs/current.log")" -gt "$2" ]; } # MONITOR_DIR COUNT
 restart_server() { userctl restart ficus-sandbox-server.service; } # as Core does after each provision
 manager_pid() { systemctl show -p MainPID --value "user@$uid.service"; }
+# As a box from before private directories.
+share_tmp_again() {
+  rm -f "/etc/systemd/system/user@$uid.service.d/50-ficus-box-tmp.conf"
+  systemctl daemon-reload
+  timeout --kill-after=5s 60s systemctl stop "user@$uid.service"
+  timeout --kill-after=5s 60s systemctl start "user@$uid.service"
+  check 'fixture: the box is on the shared /tmp' \
+    "$([ "/proc/$(manager_pid)/root/tmp" -ef /tmp ] && echo shared)" shared
+}
 assert_tmux_scopes() {
   local dropin="/home/$BOX/.config/systemd/user/ficus-sandbox-server.service.d" monitor manager server out survivor kept ticks
   monitor="/home/$BOX/${MONITOR_DIR_NAME#@HOME@/}"
@@ -636,16 +679,13 @@ assert_tmux_scopes() {
   # that, this box's tmux does not reach the box's bus and makes no scopes.
   printf '%s\n' '[Service]' "Environment=XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" \
     'ExecStartPre=' 'ExecStart=' 'ExecStart=/usr/bin/python3 %h/ci-server.py' | as_box tee "$dropin/ci.conf" >/dev/null
-  # A box from before private directories.
-  rm -f "/etc/systemd/system/user@$uid.service.d/50-ficus-box-tmp.conf"
-  systemctl daemon-reload
-  timeout --kill-after=5s 60s systemctl stop "user@$uid.service"
-  timeout --kill-after=5s 60s systemctl start "user@$uid.service"
+  share_tmp_again
   manager="$(manager_pid)"
   restart_server
 
-  in_server "cd && tmux -vv -L probe new-session -d 'sleep 902'; sleep 1"
-  if ! tmux_scopes | grep 'sleep 902' >/dev/null; then
+  in_server "cd && tmux -vv -L probe new-session -d 'sleep 902'"
+  wait_until scoped 'sleep 902'
+  if ! scoped 'sleep 902'; then
     echo 'CHECK FAILED: fixture: this tmux puts no pane into a scope' >&2
     {
       in_server 'type -a tmux; env | grep -E "^(DBUS_SESSION_BUS_ADDRESS|XDG_RUNTIME_DIR)="; busctl --user --no-pager list | head -n 5' || true
@@ -658,8 +698,11 @@ assert_tmux_scopes() {
 
   # A process a person started in tmux that survives its tmux server, as it
   # survives a reprovision: the box waits for it, and for nothing else.
-  start_monitor
-  in_server "tmux -L person new-session -d \"bash -c 'sleep 1; setsid sleep 900 & sleep 1'\"; sleep 3"
+  start_monitor scope
+  printf '%s\n' "$UNTIL_IN_SCOPE" 'nohup setsid --fork sleep 900 </dev/null >/dev/null 2>&1' |
+    as_box tee "/home/$BOX/ci-server/person" >/dev/null
+  in_server 'tmux -L person new-session -d "bash ~/ci-server/person"'
+  wait_until pgrep -u "$uid" -xf 'sleep 900'
   survivor="$(pgrep -u "$uid" -xf 'sleep 900')"
   check 'fixture: the survivor is in a tmux scope' "$(tmux_scopes | grep -c 'sleep 900')" 1
   out="$(provision)"
@@ -673,7 +716,7 @@ assert_tmux_scopes() {
   check 'the stopped monitor is a loss, not an exit' "$(probe_monitor)" __MONITOR_PROCESS_GONE__
 
   # Beside a container the box waits in any case, so its monitor is left alone.
-  start_monitor
+  start_monitor scope
   in_server "tmux new-session -d 'sleep 901'"
   server="$(userctl show -p MainPID --value ficus-sandbox-server.service)"
   userctl start docker.service
@@ -702,11 +745,25 @@ assert_tmux_scopes() {
   # What the supervisor does for a monitor that restarts on loss. Which side of
   # the scope its helpers land on does not matter here.
   in_server "$(monitor_command launch.sh)" >/dev/null
-  sleep 3
+  wait_until more_ticks "$monitor" "$ticks"
   check 'the relaunched monitor runs' "$(probe_monitor)" ''
   check 'relaunched, it goes on in the same log' \
-    "$([ "$(grep -c tick "$monitor/logs/current.log")" -gt "$ticks" ] && echo more)" more
+    "$(more_ticks "$monitor" "$ticks" && echo more)" more
   check 'and writes to the private /tmp' "$([ -e "/var/lib/ficus/box-tmp/$BOX/tmp/ficus-ci-monitor" ] && echo private)" private
+
+  # The other side: helpers in the server's unit end with it too, and leave no
+  # scope to ask about.
+  share_tmp_again
+  manager="$(manager_pid)"
+  restart_server
+  start_monitor unit
+  out="$(provision)"
+  printf '%s\n' "$out"
+  check 'a box whose monitor left nothing in a scope gets its private /tmp' "$(tmp_state "$out")" private
+  check 'from a new manager too' "$([ "$(manager_pid)" != "$manager" ] && echo new)" new
+  restart_server
+  check 'that monitor ended as a loss too' \
+    "$(probe_monitor) $([ -e "$monitor/exitCode" ] && echo exited)" '__MONITOR_PROCESS_GONE__ '
 
   userctl stop ficus-sandbox-server.service
   rm -f /tmp/ficus-ci-monitor
