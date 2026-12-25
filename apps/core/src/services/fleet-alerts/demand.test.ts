@@ -3,7 +3,7 @@ import { ensureLegacyWorkStreamFixtureSchema, legacyWorkStreams } from '../../te
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { createBlankWorkflow, createWorkflowRun, resolveWorkflow, type WorkflowStep } from '@ficus/shared'
 import { eq, inArray, sql } from 'drizzle-orm'
-import { db } from '../../db'
+import { db, setDatabaseQueryObserverForTest } from '../../db'
 import {
   agents,
   agentQuestions,
@@ -1262,6 +1262,22 @@ describe('actionable squad demand', () => {
       await addRunningCall({ runStartedAt: at(20) })
       expect((await snapshot()).count).toBe(0)
     })
+  })
+
+  // Postgres estimates these long statements in the millions once the database holds a little data, and
+  // compiling them took 5.8 s per snapshot for 1 ms of reading.
+  test('reads the snapshot and its stream clocks without JIT compilation', async () => {
+    await addWorkStream({ agentIds: [liveTargetAgentId], createdAt: at(40) })
+    const queries: string[] = []
+    setDatabaseQueryObserverForTest((query) => queries.push(query.trim()))
+    try {
+      expect((await getSquadDemandSnapshots({ now: NOW })).get(targetSquadId)?.count).toBe(1)
+    } finally {
+      setDatabaseQueryObserverForTest(undefined)
+    }
+    const long = queries.flatMap((query, index) => (query.startsWith('WITH ') ? [index] : []))
+    expect(long).toHaveLength(2)
+    expect(long.map((index) => queries[index - 1])).toEqual(['SET LOCAL jit = off', 'SET LOCAL jit = off'])
   })
 
   test('suppresses all squad demand while the instance is maintenance-paused', async () => {
