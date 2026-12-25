@@ -76,7 +76,7 @@ export async function resolveStructuredInput(
   }
   if (candidate.closedAt)
     throw candidate.structured.request.kind === 'continue'
-      ? closedRecoveryWaitError(candidate)
+      ? await closedRecoveryWaitError(db, candidate)
       : new Error('Input wait is already closed')
   if (candidate.structured.request.kind === 'continue') {
     await decideRecovery(candidate.structured.request.recoveryId, decision, actor, { id: waitId, workStreamId })
