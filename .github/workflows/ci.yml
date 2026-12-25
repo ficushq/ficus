@@ -1099,8 +1099,13 @@ jobs:
     #
     # `rendered-checks` joined once it passed 140 of 140 check runs (every check
     # four times) on 27 November 2026; it succeeds when a change needs no check.
+    #
+    # `subprocess-tests` and `local-setup` joined in December 2026: they hold
+    # suites no other lane runs, and a change could merge while they were red.
+    # Neither has a condition, so for them a skip is always a failure. A lane
+    # that may skip by design needs its own verdict job, like `rendered-checks`.
     name: test
-    needs: [test-gates, test-typecheck, test-core, test-web, rendered-checks]
+    needs: [test-gates, test-typecheck, test-core, test-web, rendered-checks, subprocess-tests, local-setup]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:
@@ -1116,11 +1121,11 @@ jobs:
       - name: Require every test lane
         env:
           LANE_RESULTS: ${{ join(needs.*.result, ',') }}
-          LANE_NAMES: test-gates,test-typecheck,test-core,test-web,rendered-checks
+          LANE_NAMES: test-gates,test-typecheck,test-core,test-web,rendered-checks,subprocess-tests,local-setup
         run: bun .github/lane-gate.ts verify-result
 
-  # The required check keeps its original name; a skipped/cancelled shard is
-  # not success. Matrix fail-fast is disabled so every inventory gets diagnostics.
+  # One verdict for the shards, which the required `test` check waits for; a
+  # skipped/cancelled shard is not success. Matrix fail-fast is disabled so every inventory gets diagnostics.
   subprocess-tests:
     if: always()
     needs: [subprocess-shards]
