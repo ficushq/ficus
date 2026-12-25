@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { flushSync } from 'react-dom'
 import type { AgentQuestion } from '@ficus/shared'
 import { acquireDomHarness } from '../test/domHarness'
+import { untilSettled } from '../test/untilRendered'
 import { queryKeys } from '../queryKeys'
 import { AgentQuestionCard } from './AgentQuestionCard'
 import { forwardedAnswerText } from '../lib/forwardedAnswer'
@@ -54,12 +55,11 @@ test('AgentQuestionCard dismisses an open question and invalidates authoritative
     )
     expect(dismiss).toBeTruthy()
     expect(dismiss?.getAttribute('aria-label')).toBe('Dismiss without answering')
-    await dom.act(async () => {
-      dismiss?.click()
-      await new Promise((resolve) => setTimeout(resolve, 20))
+    await dom.act(async () => dismiss?.click())
+    await untilSettled(dom, () => {
+      expect(invalidated.some((key) => key[0] === 'agentQuestions')).toBe(true)
+      expect(invalidated.some((key) => key[0] === 'actions')).toBe(true)
     })
-    expect(invalidated.some((key) => key[0] === 'agentQuestions')).toBe(true)
-    expect(invalidated.some((key) => key[0] === 'actions')).toBe(true)
   } finally {
     globalThis.fetch = originalFetch
     await dom.cleanup()
@@ -96,12 +96,10 @@ test('AgentQuestionCard reconciles a stale dismissal conflict as no longer pendi
     const dismiss = [...dom.window.document.querySelectorAll('button')].find(
       (button) => button.textContent === 'Dismiss'
     )
-    await dom.act(async () => {
-      dismiss?.click()
-      await new Promise((resolve) => setTimeout(resolve, 20))
-    })
-
-    expect(dom.window.document.querySelector('[role="alert"]')?.textContent).toBe('This action is no longer pending.')
+    await dom.act(async () => dismiss?.click())
+    await untilSettled(dom, () =>
+      expect(dom.window.document.querySelector('[role="alert"]')?.textContent).toBe('This action is no longer pending.')
+    )
     expect(queryClient.getQueryData(queryKeys.actions.pending())).toEqual([pendingAction])
     expect(invalidated.some((key) => key[0] === 'agentQuestions')).toBe(true)
     expect(invalidated.some((key) => key[0] === 'actions')).toBe(true)
@@ -139,12 +137,10 @@ test('AgentQuestionCard retains a genuine dismissal failure for retry', async ()
     const dismiss = [...dom.window.document.querySelectorAll('button')].find(
       (button) => button.textContent === 'Dismiss'
     )
-    await dom.act(async () => {
-      dismiss?.click()
-      await new Promise((resolve) => setTimeout(resolve, 20))
-    })
-
-    expect(dom.window.document.querySelector('[role="alert"]')?.textContent).toContain('Temporarily unavailable')
+    await dom.act(async () => dismiss?.click())
+    await untilSettled(dom, () =>
+      expect(dom.window.document.querySelector('[role="alert"]')?.textContent).toContain('Temporarily unavailable')
+    )
     expect([...dom.window.document.querySelectorAll('button')].some((button) => button.textContent === 'Dismiss')).toBe(
       true
     )
@@ -278,12 +274,8 @@ test('AgentQuestionCard keeps a failed answer visible without invalidating succe
     const submit = [...dom.window.document.querySelectorAll('button')].find(
       (button) => button.textContent === 'Submit Answer'
     )
-    await dom.act(async () => {
-      submit?.click()
-      await new Promise((resolve) => setTimeout(resolve, 20))
-    })
-
-    expect(dom.window.document.body.textContent).toContain('Answer denied')
+    await dom.act(async () => submit?.click())
+    await untilSettled(dom, () => expect(dom.window.document.body.textContent).toContain('Answer denied'))
     expect(dom.window.document.body.textContent).toContain('Proceed?')
     expect(onAnswerError).toHaveBeenCalledTimes(1)
     expect(onAnswered).not.toHaveBeenCalled()
@@ -311,11 +303,10 @@ test('AgentQuestionCard sanitizes a non-Error answer rejection', async () => {
     const submit = [...dom.window.document.querySelectorAll('button')].find(
       (button) => button.textContent === 'Submit Answer'
     )
-    await dom.act(async () => {
-      submit?.click()
-      await new Promise((resolve) => setTimeout(resolve, 20))
-    })
-    expect(dom.window.document.querySelector('[role="alert"]')?.textContent).toBe('Action failed. Try again.')
+    await dom.act(async () => submit?.click())
+    await untilSettled(dom, () =>
+      expect(dom.window.document.querySelector('[role="alert"]')?.textContent).toBe('Action failed. Try again.')
+    )
     expect(dom.window.document.body.textContent).not.toContain('unsafe')
   } finally {
     globalThis.fetch = originalFetch
@@ -334,12 +325,13 @@ test('AgentQuestionCard runs the primary success effect from the hook pipeline',
         headers: { 'Content-Type': 'application/json' },
       })
   ) as unknown as typeof fetch
+  const queryClient = new QueryClient()
   const onAnswered = mock(async () => {})
   const secondaryAnswered = mock(async () => {})
   try {
     await dom.act(async () =>
       rendered.root.render(
-        <QueryClientProvider client={new QueryClient()}>
+        <QueryClientProvider client={queryClient}>
           <AgentQuestionCard
             question={question}
             onAnswered={onAnswered}
@@ -351,11 +343,11 @@ test('AgentQuestionCard runs the primary success effect from the hook pipeline',
     const primary = [...dom.window.document.querySelectorAll('button')].find(
       (button) => button.textContent === 'Confirm'
     )
-    await dom.act(async () => {
-      primary?.click()
-      await new Promise((resolve) => setTimeout(resolve, 20))
+    await dom.act(async () => primary?.click())
+    await untilSettled(dom, () => {
+      expect(onAnswered).toHaveBeenCalledTimes(1)
+      expect(queryClient.isMutating()).toBe(0)
     })
-    expect(onAnswered).toHaveBeenCalledTimes(1)
     expect(secondaryAnswered).not.toHaveBeenCalled()
   } finally {
     globalThis.fetch = originalFetch
@@ -398,12 +390,12 @@ test('AgentQuestionCard completes the selected secondary effect after pending-ac
     const secondaryButton = [...dom.window.document.querySelectorAll('button')].find(
       (button) => button.textContent === 'Confirm + go'
     )
-    await dom.act(async () => {
-      secondaryButton?.click()
-      await new Promise((resolve) => setTimeout(resolve, 40))
+    await dom.act(async () => secondaryButton?.click())
+    await untilSettled(dom, () => {
+      expect(dom.window.document.body.textContent).toContain('Action removed')
+      expect(secondary).toHaveBeenCalledTimes(1)
+      expect(queryClient.isMutating()).toBe(0)
     })
-    expect(dom.window.document.body.textContent).toContain('Action removed')
-    expect(secondary).toHaveBeenCalledTimes(1)
     expect(primary).not.toHaveBeenCalled()
   } finally {
     globalThis.fetch = originalFetch

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { StrictMode } from 'react'
 import { acquireDomHarness } from '../test/domHarness'
+import { untilSettled } from '../test/untilRendered'
 import { onboardingQueryKeys, queryKeys, agentSlotHoldQueryKeys, agentSlotWaitQueryKeys } from '../queryKeys'
 
 /**
@@ -395,7 +396,7 @@ describe('QueryInvalidator', () => {
     // refetched every agent on the instance plus the Action Center list.
     await dom.act(async () => {
       root.render(
-        <QueryInvalidator dependencies={{ queryClient: fakeQueryClient, subscribe, statusTickWindowMs: 600 }} />
+        <QueryInvalidator dependencies={{ queryClient: fakeQueryClient, subscribe, statusTickWindowMs: 1_200 }} />
       )
     })
     const countFor = (queryKey: readonly unknown[]) =>
@@ -418,17 +419,16 @@ describe('QueryInvalidator', () => {
         tick(event)
       })
     }
+    // The agent's own queries are not held back.
+    await untilSettled(dom, () => expect(countFor(queryKeys.agents.detail('agent-1'))).toBe(4))
     expect(countFor(queryKeys.agents.summariesPrefix())).toBe(1)
     expect(countFor(queryKeys.actions.all)).toBe(1)
-    // The agent's own queries are not held back.
-    expect(countFor(queryKeys.agents.detail('agent-1'))).toBe(4)
 
     // The last tick still lands, on the trailing edge.
-    await dom.act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 700))
+    await untilSettled(dom, () => {
+      expect(countFor(queryKeys.agents.summariesPrefix())).toBe(2)
+      expect(countFor(queryKeys.actions.all)).toBe(2)
     })
-    expect(countFor(queryKeys.agents.summariesPrefix())).toBe(2)
-    expect(countFor(queryKeys.actions.all)).toBe(2)
   })
 
   test('an agent waiting on a person, appearing or ending is never held back by the tick window', async () => {
@@ -451,14 +451,14 @@ describe('QueryInvalidator', () => {
         send(event)
       })
       expected += 1
-      expect(countFor(queryKeys.agents.summariesPrefix())).toBe(event === 'agent.waiting-input' ? 2 : expected)
+      await untilSettled(dom, () => expect(countFor(queryKeys.agents.summariesPrefix())).toBe(expected))
     }
     // Questions keep their own immediate path.
     await dom.act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 170))
       send('agent-question.created')
     })
-    expect(countFor(queryKeys.actions.all)).toBeGreaterThanOrEqual(5)
+    await untilSettled(dom, () => expect(countFor(queryKeys.actions.all)).toBeGreaterThanOrEqual(5))
   })
 
   test('a local deployment update refreshes that squad deployments and box status, not every squad query', async () => {

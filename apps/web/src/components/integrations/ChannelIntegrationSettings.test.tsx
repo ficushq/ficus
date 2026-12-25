@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent } from '@testing-library/dom'
 import { acquireDomHarness } from '../../test/domHarness'
+import { untilSettled } from '../../test/untilRendered'
 import { PermissionsProvider } from '../../hooks/usePermissions'
 import { integrationQueryKeys } from '../../queryKeys'
 import { queries } from '../../queryOptions'
@@ -134,14 +135,13 @@ test('hosted with no managed connection shows Add to Slack and starts managed au
 
   const assign = spyOn(window.location, 'assign').mockImplementation(() => {})
   try {
-    await harness.act(async () => {
-      fireEvent.click(button)
-      await new Promise((resolve) => setTimeout(resolve, 0))
-    })
+    await harness.act(async () => fireEvent.click(button))
+    await untilSettled(harness, () =>
+      expect(assign).toHaveBeenCalledWith('https://slack.com/oauth/v2/authorize?client_id=abc')
+    )
 
     expect(started?.url).toContain('/providers/slack/authorization/start')
     expect(started?.body).toEqual({ returnTo: '/settings' })
-    expect(assign).toHaveBeenCalledWith('https://slack.com/oauth/v2/authorize?client_id=abc')
     expect(window.sessionStorage.getItem('ficusOAuthProviderHint')).toBe('slack')
   } finally {
     assign.mockRestore()
