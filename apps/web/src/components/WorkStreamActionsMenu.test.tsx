@@ -3,6 +3,7 @@ import { expect, spyOn, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { WorkStream } from '@ficus/shared'
 import { acquireDomHarness } from '../test/domHarness'
+import { untilSettled } from '../test/untilRendered'
 import { webkitTap } from '../test/webkitTap'
 import { queryKeys } from '../queryKeys'
 import { client } from '../api/clientInstance'
@@ -153,21 +154,19 @@ test('notification changes preserve the other kind and reset the stream override
       dom.window.document.body.querySelector<HTMLInputElement>('[aria-label="Progress: Show"]')!.click()
     )
     expect(subscribe).toHaveBeenCalledWith(stream.id, { decisions: 'notify', progress: 'show' })
-    await dom.act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 10))
-    })
-    expect(dom.window.document.body.querySelector<HTMLInputElement>('[aria-label="Progress: Show"]')!.checked).toBe(
-      true
+    await untilSettled(dom, () =>
+      expect(dom.window.document.body.querySelector<HTMLInputElement>('[aria-label="Progress: Show"]')!.checked).toBe(
+        true
+      )
     )
     subscribe.mockRejectedValueOnce(new Error('Offline'))
     await dom.act(async () =>
       dom.window.document.body.querySelector<HTMLInputElement>('[aria-label="Decisions: Show"]')!.click()
     )
-    await dom.act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 10))
-    })
-    expect(dom.window.document.body.querySelector('[role="alert"]')!.textContent).toContain(
-      'Could not update attention'
+    await untilSettled(dom, () =>
+      expect(dom.window.document.body.querySelector('[role="alert"]')?.textContent).toContain(
+        'Could not update attention'
+      )
     )
     expect(dom.window.document.body.querySelector('details')!.open).toBe(true)
     expect(dom.window.document.body.querySelector<HTMLInputElement>('[aria-label="Decisions: Notify"]')!.checked).toBe(
@@ -179,10 +178,7 @@ test('notification changes preserve the other kind and reset the stream override
     expect(Boolean(resetButton)).toBe(true)
     await dom.act(async () => resetButton.click())
     expect(reset).toHaveBeenCalledWith(stream.id)
-    await dom.act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 10))
-    })
-    expect(dom.window.document.body.textContent).toContain('Inherits from squad')
+    await untilSettled(dom, () => expect(dom.window.document.body.textContent).toContain('Inherits from squad'))
     expect(dom.window.document.body.textContent).not.toContain('Reset to squad')
   } finally {
     get.mockRestore()

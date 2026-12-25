@@ -6,6 +6,7 @@ import { queryKeys } from '../queryKeys'
 import type { Agent, Squad, WorkStream, WorkStreamMetrics, WorkStreamWait } from '@ficus/shared'
 import { apiUnavailable } from '../test/apiMock'
 import { acquireDomHarness, withDomOwnership } from '../test/domHarness'
+import { untilSettled } from '../test/untilRendered'
 import { afterAnimationFrames } from '../test/animationFrames'
 import { workStreamReads } from '../test/workStreamApi'
 import { PermissionsProvider } from '../hooks/usePermissions'
@@ -1630,17 +1631,16 @@ describe('squad WorkStreamList dependency navigation', () => {
             </QueryClientProvider>
           )
         )
-        await dom.act(async () => Bun.sleep(20))
+        const dependencyButton = () =>
+          dom.window.document.querySelector<HTMLButtonElement>(`[aria-label="Open dependency ${title}"]`)
+        await untilSettled(dom, () => expect(dependencyButton() === null).toBe(false))
         expect(fetchCalls.filter((url) => url.endsWith(`/api/workstreams/${terminalDependency.id}`))).toHaveLength(1)
-        const dependencyButton = dom.window.document.querySelector<HTMLButtonElement>(
-          `[aria-label="Open dependency ${title}"]`
-        )
-        expect(dependencyButton).not.toBeNull()
-        await dom.act(async () => dependencyButton!.click())
-        await dom.act(async () => Bun.sleep(10))
-        const modalTitles = [...dom.window.document.querySelectorAll('h3')].map((heading) => heading.textContent)
-        expect(modalTitles).toContain(title)
-        expect(modalTitles).not.toContain('Active parent')
+        await dom.act(async () => dependencyButton()!.click())
+        await untilSettled(dom, () => {
+          const modalTitles = [...dom.window.document.querySelectorAll('h3')].map((heading) => heading.textContent)
+          expect(modalTitles).toContain(title)
+          expect(modalTitles).not.toContain('Active parent')
+        })
       } finally {
         globalThis.fetch = originalFetch
         await dom.cleanup()
