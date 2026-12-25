@@ -53,7 +53,7 @@ describe('streaming bash args', () => {
   it('fills in the header summary while streaming', () => {
     expect(summaryHtml('bash', partial, true)).toContain('cd /repo &amp;&amp; echo')
     expect(summaryHtml('squad_bash', partial, true)).toContain('cd /repo &amp;&amp; echo')
-    // A finished call with incomplete JSON keeps today's behavior: no summary.
+    // Neither running nor cut off: incomplete JSON gets no summary.
     expect(summaryHtml('bash', partial, false)).toBe('')
   })
 
@@ -77,7 +77,7 @@ describe('streaming bash args', () => {
     expect(summaryHtml('bash', '', true)).toBe('')
   })
 
-  it('a completed call with invalid JSON still falls back to the raw args', () => {
+  it('a successful call with invalid JSON still falls back to the raw args', () => {
     expect(argsHtml('bash', partial, false)).toContain(rawFallback(partial))
   })
 })
@@ -273,6 +273,117 @@ describe('other opted-in renderers', () => {
     expect(summaryHtml('delegate_task', '{"request":"Which sch', true, siteAssistantToolRenderers)).toContain(
       'Which sch'
     )
+  })
+})
+
+describe('settled calls whose args were cut off', () => {
+  function cutOffHtml(toolName: string, args: string, renderers: ToolRenderers = agentToolRenderers) {
+    return renderToStaticMarkup(
+      <MemoryRouter>
+        <ToolArgsView renderers={renderers} toolName={toolName} args={args} cutOff />
+      </MemoryRouter>
+    )
+  }
+  function cutOffSummary(toolName: string, args: string, renderers: ToolRenderers = agentToolRenderers) {
+    return renderToStaticMarkup(<ToolSummary renderers={renderers} toolName={toolName} args={args} cutOff />)
+  }
+
+  it('shows a cut-off squad_bash command as while streaming, in the args and the summary', () => {
+    const args = '{"command": "set -e; cd /repo\\necho \\"hi\\"\\nls -la'
+    expect(cutOffHtml('squad_bash', args)).toContain('$ </span>set -e; cd /repo\necho &quot;hi&quot;\nls -la</div>')
+    expect(cutOffHtml('squad_bash', args)).toBe(argsHtml('squad_bash', args, true))
+    expect(cutOffSummary('squad_bash', args)).toContain('set -e; cd /repo')
+  })
+
+  it('shows the fields that arrived for a tool without its own renderer', () => {
+    const html = cutOffHtml('webfetch', '{"url":"https://example.com","prompt":"first line\\nsecond')
+    expect(html).toContain('>url</div>')
+    expect(html).toContain('first line\nsecond')
+    // A field whose value never started is left out instead of showing as empty.
+    for (const args of ['{"url":"https://example.com","prompt":"', '{"url":"https://example.com","prompt":']) {
+      expect(cutOffHtml('webfetch', args)).toContain('https://example.com')
+      expect(cutOffHtml('webfetch', args)).not.toContain('>prompt</div>')
+    }
+  })
+
+  it('keeps the raw text and no summary when nothing can be read', () => {
+    const cases: Array<[string, string]> = [
+      ['squad_bash', 'not json'],
+      ['squad_bash', '{'],
+      ['squad_bash', '{"comm'],
+      ['squad_bash', '{"command":"'],
+      ['squad_bash', '{"command":"\\u00'],
+      ['webfetch', '{"ur'],
+      ['ask_human', '{"questions":['],
+      ['dispatch', '{"subagents":[{'],
+    ]
+    for (const [toolName, args] of cases) {
+      expect(cutOffHtml(toolName, args)).toContain(`>${rawFallback(args)}</pre>`)
+      expect(cutOffSummary(toolName, args)).toBe('')
+    }
+  })
+
+  it('keeps the raw text of malformed args instead of dropping what follows the mistake', () => {
+    for (const args of ['{"command":"echo "hi" there"}', '{"command":"ls"} trailing', '{"command":"a"}{"command":"b']) {
+      expect(cutOffHtml('squad_bash', args)).toContain(rawFallback(args))
+      expect(cutOffSummary('squad_bash', args)).toBe('')
+    }
+    // Brackets and escaped quotes inside a string are only text.
+    expect(cutOffHtml('squad_bash', '{"command":"echo \\"}]\\" }')).toContain('echo &quot;}]&quot; }</div>')
+  })
+
+  it('renders complete args exactly as for a successful call', () => {
+    const cases: Array<[string, unknown]> = [
+      ['squad_bash', { command: 'ls\npwd' }],
+      ['ask_human', { questions: [{ id: 'q', question: 'Why?' }] }],
+      ['dispatch', { subagents: [{ label: 'A', instructions: 'Go' }] }],
+      ['notify_contact', { message: 'Hello' }],
+      ['webfetch', { url: 'https://example.com', prompt: '' }],
+    ]
+    for (const [toolName, value] of cases) {
+      const args = JSON.stringify(value)
+      expect(cutOffHtml(toolName, args)).toBe(argsHtml(toolName, args, false))
+      expect(cutOffSummary(toolName, args)).toBe(summaryHtml(toolName, args, false))
+    }
+    // The defaults of a complete call are still shown.
+    expect(cutOffHtml('ask_human', JSON.stringify(cases[1][1]))).toContain('>text</span>')
+    expect(cutOffHtml('dispatch', JSON.stringify(cases[2][1]))).toContain('Standard tier (default)')
+    expect(cutOffHtml('notify_contact', JSON.stringify(cases[3][1]))).toContain('>info</span>')
+  })
+
+  it('does not show defaults the call never sent', () => {
+    const ask = cutOffHtml('ask_human', '{"questions":[{"id":"q","question":"Whi')
+    expect(ask).toContain('Whi')
+    expect(ask).not.toContain('>text</span>')
+
+    const dispatch = cutOffHtml('dispatch', '{"subagents":[{"label":"Research","instructions":"Look')
+    expect(dispatch).toContain('Research')
+    expect(dispatch).not.toContain('Standard tier')
+
+    const notify = cutOffHtml('notify_contact', '{"message":"Deploy is blo')
+    expect(notify).toContain('Deploy is blo')
+    expect(notify).not.toContain('>info</span>')
+
+    expect(cutOffHtml('write', '{"content":"line')).not.toContain('unknown')
+    expect(cutOffSummary('ask_human', '{"blocking":true,"questions":[')).toBe('')
+  })
+
+  it('shows an edit side only when the call sent it', () => {
+    const start = '{"path":"/repo/a.ts","edits":[{"oldText":"before","newText":"'
+    for (const args of [start, `${start}\\`]) {
+      expect(cutOffHtml('edit', args)).toContain('before')
+      expect(cutOffHtml('edit', args)).not.toContain('>New</div>')
+    }
+    expect(cutOffHtml('edit', `${start}af`)).toContain('>af</pre>')
+    // An empty replacement that was sent in full is a deletion.
+    expect(cutOffHtml('edit', `${start}"`)).toContain('>New</div>')
+  })
+
+  it('leaves renderers without streamingArgs on the raw fallback', () => {
+    const args = '{"path":"/squads/ab'
+    expect(cutOffHtml('navigate', args)).toContain(rawFallback(args))
+    expect(cutOffHtml('navigate', args)).not.toContain('href')
+    expect(cutOffSummary('navigate', args)).toBe('')
   })
 })
 

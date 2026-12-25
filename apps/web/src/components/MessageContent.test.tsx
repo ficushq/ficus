@@ -3,7 +3,8 @@ import { siteAssistantToolRenderers } from '../lib/tool-renderers'
 import { SingleToolCallSection } from './MessageContent'
 import { describe, expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
-import type { MessageMetadata, QuestionAnswerCardData } from '@ficus/shared'
+import type { MessageMetadata, MessageToolCall, QuestionAnswerCardData } from '@ficus/shared'
+import { acquireDomHarness } from '../test/domHarness'
 
 const { AssistantMessageContent, HumanMessageContent } = await import('./MessageContent')
 
@@ -376,6 +377,48 @@ test('persisted tool rows use the active Assistant or editor renderer', () => {
     </ToolRenderersContext.Provider>
   )
   expect(html).toContain('Editor proposal')
+})
+
+describe('saved tool calls with cut-off args', () => {
+  const args = '{"command": "set -e; cd /repo\\nls -la'
+
+  async function renderExpanded(toolCall: Partial<MessageToolCall>) {
+    const dom = await acquireDomHarness({ url: 'http://localhost/chat' })
+    const { root } = dom.createRoot()
+    const call = { toolCallId: 'cut', toolName: 'squad_bash', args, isError: false, ...toolCall }
+    await dom.act(async () => root.render(<SingleToolCallSection toolCall={call} />))
+    const row = dom.window.document.querySelector<HTMLElement>('[data-tool-call-row="cut"]')!
+    await dom.act(async () => row.click())
+    return { dom, row: row.textContent ?? '', body: dom.window.document.body.textContent ?? '' }
+  }
+
+  test('an aborted or errored call shows the command that arrived, and stays marked as an error', async () => {
+    for (const [toolCall, output] of [
+      [{}, 'Command aborted'],
+      [{ isError: true, result: 'Operation aborted' }, 'Operation aborted'],
+    ] as const) {
+      const { dom, row, body } = await renderExpanded(toolCall)
+      try {
+        expect(row).toContain('set -e; cd /repo')
+        expect(row).toContain('ERROR')
+        expect(body).toContain('$ set -e; cd /repo\nls -la')
+        expect(body).not.toContain('{"command"')
+        expect(body).toContain(output)
+      } finally {
+        await dom.cleanup()
+      }
+    }
+  })
+
+  test('a successful call with incomplete args keeps the raw text', async () => {
+    const { dom, row, body } = await renderExpanded({ result: 'ok' })
+    try {
+      expect(row).not.toContain('set -e')
+      expect(body).toContain(args)
+    } finally {
+      await dom.cleanup()
+    }
+  })
 })
 
 describe('tool result firewall badge', () => {

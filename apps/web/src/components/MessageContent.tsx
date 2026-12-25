@@ -777,7 +777,7 @@ export function SingleToolCallSection({
           </span>
         )}
         <span className="font-medium shrink-0">{toolCall.toolName}</span>
-        <ToolSummary renderers={toolRenderers} toolName={toolCall.toolName} args={toolCall.args} />
+        <ToolSummary renderers={toolRenderers} toolName={toolCall.toolName} args={toolCall.args} cutOff={isError} />
         {firewall && <ToolFirewallBadge flag={firewall} />}
         {isError && (
           <span className="text-status-danger-500 dark:text-status-danger-400 text-[10px] font-medium shrink-0">
@@ -797,7 +797,12 @@ export function SingleToolCallSection({
       {expanded && (
         <div className="mt-1 ml-1.5 border-l-2 border-th-border pl-3 py-0.5 space-y-1">
           {toolCall.args && (
-            <ToolArgsView renderers={toolRenderers} toolName={toolCall.toolName} args={toolCall.args} />
+            <ToolArgsView
+              renderers={toolRenderers}
+              toolName={toolCall.toolName}
+              args={toolCall.args}
+              cutOff={isError}
+            />
           )}
           {result && (
             <ToolResultView

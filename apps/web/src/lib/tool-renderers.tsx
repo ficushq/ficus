@@ -15,19 +15,20 @@ import { ToolImageStrip } from '../components/ToolImageStrip'
 // --- Types ---
 
 export interface ToolRenderer {
-  summary: (args: Record<string, any>) => string
   /**
-   * `partial` is set when `args` is a best-effort parse of arguments that are still streaming in
-   * (only for renderers that opt in with `streamingArgs`).
+   * `partial` (here and on `ArgsView`) is set when `args` is a best-effort parse of incomplete arguments:
+   * still streaming in, or cut off for good (only for renderers that opt in with `streamingArgs`).
    */
+  summary: (args: Record<string, any>, partial?: boolean) => string
   ArgsView: FC<{ args: Record<string, any>; partial?: boolean }>
   ResultView: FC<{ result: string; isError: boolean; autoScroll?: boolean }>
   /** Pure bookkeeping (e.g. marking a message read): chat transcripts leave the call out entirely. */
   hidden?: boolean
   /**
-   * While the call is in progress and its JSON arguments are still incomplete, `summary` and `ArgsView`
-   * receive a partial parse instead of the raw fallback. They must then tolerate missing fields, cut-off
-   * strings and half-built array entries (e.g. `{}` or an option without its `value`).
+   * While the call is in progress, or after it was cut off, incomplete JSON arguments reach `summary` and
+   * `ArgsView` as a partial parse instead of the raw fallback. They must then tolerate missing fields, cut-off
+   * strings and half-built array entries (e.g. `{}` or an option without its `value`), and must not show a
+   * default for a missing field: the call may never have sent it.
    */
   streamingArgs?: boolean
 }
@@ -121,24 +122,69 @@ function parsePartialArgs(args: string): Record<string, any> | null {
   return isPlainObject(value) ? value : null
 }
 
+/**
+ * The part of cut-off JSON worth reading, or null when the text does not simply stop early. JSON that closes
+ * and is still invalid is malformed: a partial parse would silently drop everything after the mistake.
+ * A string that was opened but has no content yet is left out, so it does not read as an empty value.
+ */
+function cutOffJson(text: string): string | null {
+  let depth = 0
+  let stringStart = -1
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i]
+    if (stringStart >= 0) {
+      if (char === '\\') i++
+      else if (char === '"') stringStart = -1
+    } else if (char === '"') stringStart = i
+    else if (char === '{' || char === '[') depth++
+    else if ((char === '}' || char === ']') && --depth <= 0) return null
+  }
+  if (depth === 0) return null
+  const opensEmptyString = stringStart >= 0 && /^(\\(u[0-9a-f]{0,3})?)?$/i.test(text.slice(stringStart + 1))
+  return opensEmptyString ? text.slice(0, stringStart) : text
+}
+
+/** Whether anything was read at all: some value other than empty strings, objects and arrays. */
+function hasReadableValue(value: unknown): boolean {
+  if (typeof value === 'object' && value !== null) return Object.values(value).some(hasReadableValue)
+  return value !== ''
+}
+
+/** Why a call's arguments may be incomplete: they are still arriving, or the call ended before they did. */
+type PartialArgsMode = 'streaming' | 'cut-off'
+
 interface DecodedArgs {
   args: Record<string, any>
-  /** The arguments are incomplete (still streaming) and were read with the partial parser. */
+  /** The arguments are incomplete (still streaming, or cut off) and were read with the partial parser. */
   partial: boolean
 }
 
-/** Strict JSON first; the partial parser only when the caller allows it and the JSON is not complete yet. */
-function decodeArgs(args: string | undefined, allowPartial: boolean): DecodedArgs | null {
+/** Strict JSON first; the partial parser only when the caller allows it and the JSON is not complete. */
+function decodeArgs(args: string | undefined, partialMode: PartialArgsMode | null): DecodedArgs | null {
   if (!args) return null
   const strict = tryParseArgs(args)
   if (strict) return { args: strict, partial: false }
-  if (!allowPartial) return null
-  const partial = parsePartialArgs(args)
-  return partial ? { args: partial, partial: true } : null
+  if (!partialMode) return null
+  const text = partialMode === 'cut-off' ? cutOffJson(args) : args
+  const partial = text === null ? null : parsePartialArgs(text)
+  if (!partial) return null
+  // Nothing more will arrive for a cut-off call, so the raw text says more than an empty view.
+  if (partialMode === 'cut-off' && !hasReadableValue(partial)) return null
+  return { args: partial, partial: true }
 }
 
-function useDecodedArgs(args: string | undefined, allowPartial: boolean): DecodedArgs | null {
-  return useMemo(() => decodeArgs(args, allowPartial), [args, allowPartial])
+function useDecodedArgs(args: string | undefined, partialMode: PartialArgsMode | null): DecodedArgs | null {
+  return useMemo(() => decodeArgs(args, partialMode), [args, partialMode])
+}
+
+/** Renderers opt in to partial arguments with `streamingArgs`; tools without one get the generic view. */
+function partialArgsMode(
+  renderer: ToolRenderer | undefined,
+  inProgress: boolean | undefined,
+  cutOff: boolean | undefined
+): PartialArgsMode | null {
+  if (renderer && !renderer.streamingArgs) return null
+  return inProgress ? 'streaming' : cutOff ? 'cut-off' : null
 }
 
 function parseObject(text: string): Record<string, any> | undefined {
@@ -493,8 +539,9 @@ const humanWaitStatus = webStatus('humanWait')
 
 const askHumanRenderer: ToolRenderer = {
   streamingArgs: true,
-  summary: (args) => {
+  summary: (args, partial) => {
     const count = Array.isArray(args.questions) ? args.questions.length : 0
+    if (partial && count === 0) return ''
     return `${count} question${count !== 1 ? 's' : ''}`
   },
   ArgsView: ({ args, partial }) => {
@@ -538,7 +585,9 @@ const askHumanRenderer: ToolRenderer = {
                         {str(q.id)}
                       </code>
                     )}
-                    <span className="text-[10px] text-muted">{str(q.type) || 'text'}</span>
+                    {(str(q.type) || !partial) && (
+                      <span className="text-[10px] text-muted">{str(q.type) || 'text'}</span>
+                    )}
                     {q.optional === true && <span className="text-[10px] text-muted italic">optional</span>}
                   </div>
                   <p className="text-sm text-primary mt-1">{str(q.question)}</p>
@@ -660,7 +709,7 @@ const notifyContactRenderer: ToolRenderer = {
     const prefix = args.urgency === 'action_needed' ? 'action needed: ' : args.urgency === 'warning' ? 'warning: ' : ''
     return `${prefix}${truncate(str(args.message), 50)}`
   },
-  ArgsView: ({ args }) => {
+  ArgsView: ({ args, partial }) => {
     const urgencyColors: Record<string, string> = {
       info: 'bg-status-progress-50 dark:bg-status-progress-900/30 text-status-progress-700 dark:text-status-progress-300',
       warning: 'bg-status-review-50 dark:bg-status-review-900/30 text-status-review-700 dark:text-status-review-300',
@@ -671,9 +720,13 @@ const notifyContactRenderer: ToolRenderer = {
     const colorClass = urgencyColors[urgency] ?? urgencyColors.info
     return (
       <div className="space-y-1">
-        <div className="flex items-center gap-2">
-          <span className={clsx('px-1.5 py-0.5 rounded text-[10px] font-medium', colorClass)}>{urgency || 'info'}</span>
-        </div>
+        {(urgency || !partial) && (
+          <div className="flex items-center gap-2">
+            <span className={clsx('px-1.5 py-0.5 rounded text-[10px] font-medium', colorClass)}>
+              {urgency || 'info'}
+            </span>
+          </div>
+        )}
         <div className="text-[11px] text-primary">{str(args.message)}</div>
         {str(args.question) && (
           <div className={clsx('flex items-start gap-1 text-[11px] italic', humanWaitStatus.textClass)}>
@@ -828,16 +881,18 @@ function specLabel(spec: { label?: unknown }, index: number): string {
   return str(spec.label).trim() || `subagent ${index + 1}`
 }
 
-function dispatchModelMode(spec: { model?: unknown; inheritModel?: unknown }): string {
+function dispatchModelMode(spec: { model?: unknown; inheritModel?: unknown }, partial?: boolean): string {
   if (spec.inheritModel === true) return 'Inherited parent chain'
   if (str(spec.model).trim()) return 'Explicit model'
+  if (partial) return ''
   return 'Standard tier (default)'
 }
 
 const dispatchRenderer: ToolRenderer = {
   streamingArgs: true,
-  summary: (args) => {
+  summary: (args, partial) => {
     const count = Array.isArray(args.subagents) ? args.subagents.length : 0
+    if (partial && count === 0) return ''
     return `${count} subagent${count === 1 ? '' : 's'}`
   },
   ArgsView: ({ args, partial }) => {
@@ -856,7 +911,7 @@ const dispatchRenderer: ToolRenderer = {
           <div key={i} className="border border-default rounded-md p-2 space-y-1">
             <div className="flex items-center gap-2 flex-wrap">
               <span className="text-[12px] font-medium text-primary">{specLabel(spec, i)}</span>
-              <span className="text-[10px] text-muted">{dispatchModelMode(spec)}</span>
+              <span className="text-[10px] text-muted">{dispatchModelMode(spec, partial)}</span>
               {str(spec.model) && <code className="text-[10px] text-muted">{str(spec.model)}</code>}
               {str(spec.agentType) && spec.agentType !== 'subagent' && (
                 <code className="bg-code-bg text-code-text px-1 py-0.5 rounded text-[10px]">{str(spec.agentType)}</code>
@@ -1043,17 +1098,20 @@ export function ToolSummary({
   args,
   renderers,
   inProgress,
+  cutOff,
 }: {
   toolName: string
   args?: string
   renderers: ToolRenderers
   /** The call is still in progress: renderers with `streamingArgs` summarize partially streamed arguments. */
   inProgress?: boolean
+  /** The call ended without succeeding, so its arguments may have been cut off: summarize what arrived. */
+  cutOff?: boolean
 }) {
   const renderer = renderers[toolName]
-  const decoded = useDecodedArgs(args, Boolean(inProgress && renderer?.streamingArgs))
+  const decoded = useDecodedArgs(args, partialArgsMode(renderer, inProgress, cutOff))
   if (!renderer || !decoded) return null
-  const summary = renderer.summary(decoded.args)
+  const summary = renderer.summary(decoded.args, decoded.partial)
   if (!summary) return null
   return (
     <span className="text-muted font-normal truncate ml-1" title={summary}>
@@ -1067,6 +1125,7 @@ export function ToolArgsView({
   args,
   renderers,
   follow,
+  cutOff,
 }: {
   toolName: string
   args: string
@@ -1076,11 +1135,15 @@ export function ToolArgsView({
    * bottom, and let renderers with `streamingArgs` (and the generic view) show partially streamed arguments.
    */
   follow?: boolean
+  /**
+   * The call ended without succeeding, so its arguments may have been cut off: show what arrived the same way
+   * as while streaming, but settled (no auto-scroll).
+   */
+  cutOff?: boolean
 }) {
   const renderer = renderers[toolName]
   const following = follow ?? false
-  // Tools without a renderer get the generic view, which handles partial arguments like an opted-in renderer.
-  const decoded = useDecodedArgs(args, following && (renderer ? renderer.streamingArgs === true : true))
+  const decoded = useDecodedArgs(args, partialArgsMode(renderer, following, cutOff))
 
   if (renderer && decoded) {
     return (
@@ -1103,7 +1166,7 @@ export function ToolArgsView({
     )
   }
 
-  // Last resort: the raw arguments (not parseable at all yet, or an unflagged renderer still streaming).
+  // Last resort: the raw arguments (not parseable at all, or incomplete with an unflagged renderer).
   return (
     <FollowScrollBox
       as="pre"

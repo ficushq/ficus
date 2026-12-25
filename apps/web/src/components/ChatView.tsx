@@ -3992,6 +3992,7 @@ function StreamingToolCallItem({
             toolName={toolCall.toolName}
             args={toolCall.args}
             inProgress={inProgress}
+            cutOff={isError}
           />
           {firewall && <ToolFirewallBadge flag={firewall} />}
           {isError && (
@@ -4025,6 +4026,7 @@ function StreamingToolCallItem({
               toolName={toolCall.toolName}
               args={toolCall.args}
               follow={inProgress}
+              cutOff={isError}
             />
           )}
           {result && (
