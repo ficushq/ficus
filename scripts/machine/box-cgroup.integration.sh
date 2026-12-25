@@ -107,7 +107,8 @@ trap 'exit 143' TERM
 owned=true
 # Deliberately inaccessible caller config: HOME-only isolation reproduced the
 # Docker setuptool failure on the first PR run. Keep this poison in every phase.
-caller="$(mktemp -d /tmp/ficus-cgroup-caller.XXXXXX)"
+# Under /root, so the box can neither read nor recreate it in its own /tmp.
+caller="$(mktemp -d /root/ficus-cgroup-caller.XXXXXX)"
 export XDG_CONFIG_HOME="$caller/config" XDG_DATA_HOME="$caller/data" XDG_CACHE_HOME="$caller/cache"
 export DOCKER_CONFIG="$caller/docker" DOCKER_HOST="unix://$caller/docker.sock" DOCKER_CONTEXT=caller-context
 
@@ -250,8 +251,9 @@ time.sleep(60)
 '
 assert_delegated_workloads() { # MANAGER(system|user)
   local manager="$1" marker_dir marker unit_cg
-  # The box user writes its unit's cgroup path here; never into the poisoned caller dir.
-  marker_dir="$(mktemp -d /tmp/ficus-delegate.XXXXXX)"
+  # The box user writes its unit's cgroup path here; never into the poisoned
+  # caller dir, and not in /tmp, which is the box's own (assert_private_tmp).
+  marker_dir="$(mktemp -d "/home/$BOX/ficus-delegate.XXXXXX")"
   chown "$BOX" "$marker_dir"
   marker="$marker_dir/unit"
   local -a run=(timeout --kill-after=5s 30s)
