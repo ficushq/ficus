@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { DockerLogProvider, buildDockerLogsArgs } from './docker-provider'
+import { DockerLogProvider, buildDockerLogsArgs, buildDockerSearchArgs } from './docker-provider'
 
 test('builds fixed Docker argv', () => {
   expect(buildDockerLogsArgs('tau-api', { tailLines: 100, follow: true })).toEqual([
@@ -37,4 +37,17 @@ test('reports actionable sanitized Docker failure', async () => {
   await Bun.sleep(0)
   await Bun.sleep(0)
   expect(errors[0].message).toContain('daemon access')
+})
+
+test('builds a time-range read without a line limit', () => {
+  const range = { sinceMs: Date.parse('2026-12-24T18:00:00.250Z'), untilMs: Date.parse('2026-12-25T18:00:00Z') }
+  expect(buildDockerSearchArgs('ficus-api', range)).toEqual([
+    'docker',
+    'logs',
+    '--since',
+    '2026-12-24T18:00:00.250Z',
+    '--until',
+    '2026-12-25T18:00:00.000Z',
+    'ficus-api',
+  ])
 })

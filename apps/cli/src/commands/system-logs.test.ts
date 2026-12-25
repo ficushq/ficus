@@ -11,7 +11,7 @@ import { diagnoseSystemLogsConnection, streamSystemLogs, type StreamSystemLogsDe
 const GOOD = 'agent-token-with-system-logs'
 const NO_PERMISSION = 'agent-token-without-system-logs'
 
-type Mode = 'tail' | 'follow' | 'stream-fails' | 'server-error'
+type Mode = 'tail' | 'search' | 'search-refused' | 'follow' | 'stream-fails' | 'server-error'
 let mode: Mode = 'tail'
 let lastRequest: URL | null = null
 let core: Server<URL>
@@ -40,12 +40,18 @@ beforeAll(async () => {
     },
     websocket: {
       open(ws) {
-        ws.send(JSON.stringify({ type: 'info', message: 'Streaming system logs via file' }))
+        if (mode === 'search-refused') {
+          ws.send(JSON.stringify({ type: 'error', message: 'You already have a log search running.' }))
+          ws.close(4500, 'Log search failed')
+          return
+        }
+        const search = mode === 'search' ? { search: { since: '2026-12-25T00:00:00.000Z' } } : {}
+        ws.send(JSON.stringify({ type: 'info', message: 'Streaming system logs via file', ...search }))
         ws.send(new TextEncoder().encode('[worker] first line\n[worker] second line\n'))
         if (mode === 'stream-fails') {
           ws.send(JSON.stringify({ type: 'error', message: 'Worker log file is missing', code: 'TARGET_MISSING' }))
           ws.close(4500, 'Log stream failed')
-        } else if (mode === 'tail') {
+        } else if (mode === 'tail' || mode === 'search') {
           ws.send(JSON.stringify({ type: 'info', message: 'Tail complete' }))
           ws.close(1000, 'Tail complete')
         }
@@ -180,6 +186,7 @@ describe('streamSystemLogs through the sandbox tunnel', () => {
     const message = await failureOf(streamSystemLogs(opts(tunnelUrl(), 'expired-token'), capture().deps))
     expect(message).toContain('HTTP 401')
     expect(message).toContain('credentials')
+    expect(message).toContain('background monitor')
     expect(message).not.toContain('expired-token')
   })
 
@@ -197,6 +204,34 @@ describe('streamSystemLogs through the sandbox tunnel', () => {
     expect(out.join('')).toContain('[worker] first line')
     expect(message).toContain('code 4500: Log stream failed')
     expect(message).toContain('Worker log file is missing')
+  })
+})
+
+describe('streamSystemLogs search', () => {
+  const searching = () => ({ ...opts(tunnelUrl(), GOOD), search: { since: '24h', grep: 'line' } })
+
+  it('prints the matches of a server that searches', async () => {
+    mode = 'search'
+    const { out, deps } = capture()
+    await streamSystemLogs(searching(), deps)
+    expect(out.join('')).toBe('[worker] first line\n[worker] second line\n')
+    expect(lastRequest?.searchParams.get('since')).toBe('24h')
+    expect(lastRequest?.searchParams.get('grep')).toBe('line')
+  })
+
+  it('gives the reason a search was refused, once', async () => {
+    mode = 'search-refused'
+    const { err, deps } = capture()
+    expect(await failureOf(streamSystemLogs(searching(), deps))).toBe(
+      'The log search failed: You already have a log search running.'
+    )
+    expect(err.join('')).not.toContain('already')
+  })
+
+  it('fails instead of printing the plain tail of an older server that ignores the options', async () => {
+    const { out, deps } = capture()
+    expect(await failureOf(streamSystemLogs(searching(), deps))).toContain('does not support --since')
+    expect(out).toEqual([])
   })
 })
 

@@ -25,4 +25,8 @@ export class UnavailableLogProvider implements SystemLogProvider {
     queueMicrotask(() => onError?.(this.error))
     return { cancel: () => {} }
   }
+
+  async search(): Promise<never> {
+    throw this.error
+  }
 }

@@ -20,6 +20,11 @@ export function createLinePrefixer(prefix: string): (chunk: Buffer) => Buffer {
   }
 }
 
+/** The line prefix of a component: only needed when more than one is shown. */
+export function componentPrefix(component: SystemLogComponent, components: SystemLogComponent[]): string {
+  return components.length > 1 ? `[${component}] ` : ''
+}
+
 /** Prefix a standalone chunk. Long-lived streams should use createLinePrefixer. */
 export function prefixChunk(component: SystemLogComponent, chunk: Buffer): Buffer {
   return createLinePrefixer(`[${component}] `)(chunk)

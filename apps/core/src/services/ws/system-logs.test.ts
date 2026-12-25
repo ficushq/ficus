@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { Readable } from 'node:stream'
 import { createSystemLogsWebSocketHandlers, getSystemLogsParams } from './system-logs'
 import { SystemLogProviderError, type SystemLogProvider } from '../system-logs/types'
 
@@ -76,4 +77,96 @@ test('preserves a synchronous typed provider failure', async () => {
     message: 'A configured system log file was not found.',
   })
   expect(closes).toEqual([[4500, 'Failed to start log stream']])
+})
+
+describe('log search', () => {
+  const lines = 'pool freeze one\nquiet\npool freeze two\npool freeze three\n'
+  const fileProvider = (open: () => Promise<Readable>): SystemLogProvider => ({
+    name: 'file',
+    stream() {
+      throw new Error('a search must not read the tail')
+    },
+    search: async () => [{ component: 'api', prefix: '', open }],
+  })
+  const provider = fileProvider(async () => Readable.from([Buffer.from(lines)]))
+
+  function connect(query: string, from: SystemLogProvider, caller: string) {
+    const control: Array<Record<string, unknown>> = []
+    const closes: number[] = []
+    let output = ''
+    const ws = {
+      raw: {
+        send(value: string | Buffer) {
+          if (typeof value === 'string') control.push(JSON.parse(value))
+          else output += value.toString()
+        },
+        close: (code: number) => closes.push(code),
+      },
+    }
+    const params = getSystemLogsParams(ctx(`http://x/ws/system/logs?component=api&${query}`))!
+    const handlers = createSystemLogsWebSocketHandlers(params, () => from, caller)
+    const opened = Promise.resolve(handlers.onOpen?.({} as never, ws as never))
+    return {
+      control,
+      closes,
+      opened,
+      output: () => output,
+      disconnect: () => handlers.onClose?.({} as never, ws as never),
+    }
+  }
+
+  test('sends the newest matches, then says how many matched and that some were left out', async () => {
+    const run = connect('follow=false&since=1h&grep=pool&tailLines=2', provider, 'user:a')
+    await run.opened
+    expect(run.output()).toBe('pool freeze two\npool freeze three\n')
+    expect(run.closes).toEqual([1000])
+    // The CLI relies on this field to tell a server that searches from one that ignores the options.
+    expect(run.control[0]!.search).toMatchObject({ grep: true })
+    expect(run.control[1]!.message).toContain('3 matching lines; OUTPUT CUT OFF: only the newest 2')
+    expect(run.control[2]).toMatchObject({
+      code: 'SEARCH_COMPLETE',
+      truncated: true,
+      timedOut: false,
+      targets: [{ component: 'api', matched: 3, shown: 2, limitedBy: 'lines' }],
+    })
+  })
+
+  test('allows one search at a time per caller and frees the slot when the caller leaves', async () => {
+    const stuck = fileProvider(() => new Promise(() => {}))
+    const first = connect('follow=false&since=1h', stuck, 'user:b')
+    const second = connect('follow=false&since=1h', provider, 'user:b')
+    const other = connect('follow=false&since=1h', provider, 'user:c')
+    await Promise.all([second.opened, other.opened])
+    expect(second.control.at(-1)).toMatchObject({ type: 'error', code: 'SEARCH_BUSY' })
+    expect(second.closes).toEqual([4500])
+    expect(other.closes).toEqual([1000])
+    first.disconnect()
+    await first.opened
+    const again = connect('follow=false&since=1h', provider, 'user:b')
+    await again.opened
+    expect(again.closes).toEqual([1000])
+  })
+
+  test.each([
+    ['follow=false&since=8d', '7 days'],
+    ['follow=false&since=soon', 'Invalid since value'],
+    ['follow=false&grep=(a)%5C1', 'Back-references'],
+    ['follow=false&grep=pool(', 'not a valid extended regular expression'],
+    ['since=1h', 'cannot follow'],
+  ])('explains why %s is refused and keeps no slot', async (query, message) => {
+    const run = connect(query, provider, 'user:d')
+    await run.opened
+    expect(run.control.at(-1)).toMatchObject({ type: 'error', code: 'SEARCH_INVALID' })
+    expect(run.control.at(-1)!.message).toContain(message)
+    expect(run.closes).toEqual([4500])
+    const next = connect('follow=false&since=1h', provider, 'user:d')
+    await next.opened
+    expect(next.closes).toEqual([1000])
+  })
+
+  test('says so when the provider cannot search', async () => {
+    const run = connect('follow=false&since=1h', { name: 'pm2', stream: () => ({ cancel() {} }) }, 'user:e')
+    await run.opened
+    expect(run.control.at(-1)).toMatchObject({ type: 'error', code: 'SEARCH_UNSUPPORTED' })
+  })
 })

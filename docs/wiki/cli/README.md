@@ -429,7 +429,10 @@ ficus pa oauth-providers      # List available OAuth providers
 ficus system restart          # Restart the server process (K8s auto-restarts the pod)
 ficus system logs             # Stream Ficus system logs (API and worker)
 ficus system logs -c api -t 50 --no-follow
+ficus system logs -c api --since 24h --grep 'pool.*(freeze|stall)'   # search a time range on the server, then exit
 ```
+
+With `--since`, `--until` or `--grep`, `ficus system logs` searches up to 7 days of logs on the server and prints the newest `--tail` matching lines; how many matched, and whether the output was cut off, goes to stderr. See [searching a time range](../system-logs.md#searching-a-time-range) for the limits and the providers that support it.
 
 `ficus system logs` requires `system:logs`. A failed connection names its reason (401 credentials, 403 missing `system:logs`, a server or proxy error, a proxy that drops WebSocket upgrades, or an unreachable API) instead of a bare connection error; see [system logs](../system-logs.md#cli-connection-failures).
 
