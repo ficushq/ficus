@@ -113,8 +113,8 @@ async function canAccessScheduleScope(
 }
 
 /** Whether an update carries a different action; edit forms send the stored one back unchanged. */
-function changesAction(schedule: Schedule, action: ScheduleAction | undefined): action is ScheduleAction {
-  return action !== undefined && !isDeepStrictEqual(JSON.parse(JSON.stringify(action)), schedule.action)
+function changesAction(schedule: Schedule, action: ScheduleAction): boolean {
+  return !isDeepStrictEqual(JSON.parse(JSON.stringify(action)), schedule.action)
 }
 
 // GET /api/schedules
@@ -225,7 +225,7 @@ schedulesRouter.patch('/:id', requireEntityPermission('schedules:update', loadSc
     }
     const input = updateScheduleInputSchema.parse(body)
     // An update never moves a schedule, so its action is authorized where it will run: the stored scope.
-    if (changesAction(schedule, input.action)) {
+    if (input.action && changesAction(schedule, input.action)) {
       const refusal = await scheduleActionRefusal(identity, schedule, input.action)
       if (refusal) return c.json({ error: refusal }, 403)
       if (input.action.type === 'create_work_stream' && input.action.workflow)
