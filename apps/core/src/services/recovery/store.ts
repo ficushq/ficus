@@ -338,7 +338,12 @@ async function databaseNow(tx: DbHandle): Promise<number> {
 }
 
 /** The timestamp comes from durable state, never a tool argument or a new process's clock baseline. */
-export async function recoveryRetryDelay(origin: RecoveryOrigin, operation: string): Promise<number> {
+export async function recoveryRetryDelay(
+  origin: RecoveryOrigin,
+  operation: string,
+  /** Told about a hold as soon as it is read, for a caller that may stop waiting for the rest. */
+  onHold?: (record: RecoveryRecord | undefined) => void
+): Promise<number> {
   const source = await trustedOrigin(db, origin, false)
   const record =
     (await pendingRecoveryRecord(db, origin.agentId, source.workStreamId, true)) ??
@@ -346,6 +351,7 @@ export async function recoveryRetryDelay(origin: RecoveryOrigin, operation: stri
   if (!record) return 0
   if (record.state.state === 'recovering') return Math.max(0, (record.state.nextRetryAt ?? 0) - (await databaseNow(db)))
   let currentHold = record
+  onHold?.(record)
   try {
     const held = await db.transaction(async (tx) => {
       const latestSource = await trustedOrigin(tx, origin)
@@ -358,8 +364,10 @@ export async function recoveryRetryDelay(origin: RecoveryOrigin, operation: stri
         return Math.max(0, (current.state.nextRetryAt ?? 0) - (await databaseNow(tx)))
       return ensureRecoveryHold(tx, current, { exposeUnbound: true })
     })
-    if (held === null) return 0
-    if (typeof held === 'number') return held
+    if (held === null || typeof held === 'number') {
+      onHold?.(undefined)
+      return held ?? 0
+    }
     currentHold = held
     await publish(held)
   } catch (error) {

@@ -210,8 +210,14 @@ export function wrapToolWithRecovery<T extends ToolDefinition>(
           beforeAttempt: async () => {
             signal?.throwIfAborted()
             for (;;) {
-              const wait = await bounded('the recovery check', () => accounting.retryDelay(source, operation)).catch(
-                (error) => {
+              let hold: ToolRecoveryContext['held']
+              const check = () => accounting.retryDelay(source, operation, (record) => (hold = record))
+              const wait = await bounded('the recovery check', check)
+                // A hold that was already read stands, even when the rest of the check has no answer.
+                .catch((error) => {
+                  throw hold && !(error instanceof RecoveryHeldError) ? new RecoveryHeldError(hold) : error
+                })
+                .catch((error) => {
                   if (error instanceof RecoveryHeldError) {
                     if (!error.record || !allowedDuringHold(tool.name, params)) throw error
                     context.held = error.record
@@ -219,8 +225,7 @@ export function wrapToolWithRecovery<T extends ToolDefinition>(
                   }
                   log.warn('Recovery preflight unavailable; preserving the tool operation', error)
                   return 0
-                }
-              )
+                })
               if (!wait) break
               await delay(wait, undefined, { signal })
             }

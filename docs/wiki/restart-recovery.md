@@ -686,7 +686,7 @@ The current repository has these distinct lifetime controls:
   - Every recovery accounting step around a call (the hold check, recording a failure,
     settling a success) may take `RECOVERY_ACCOUNTING_DEADLINE_MS` (10 seconds). Past that it
     is treated like a failed step, so a finished command still returns its real result while
-    the database is out.
+    the database is out. A recovery hold that was already read still refuses the call.
   - `wrapToolsWithDeadline` is the outermost wrapper of `bash`, `squad_bash`, `read`, `write`
     and `edit`, on every runtime. Three minutes after the tool's limit (the command's timeout,
     or two minutes for a file tool) it returns an unknown-outcome result whatever is still

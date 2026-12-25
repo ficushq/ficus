@@ -3,6 +3,7 @@ import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { manualSchedule } from '../../test-utils/manual-schedule'
 import { TOOL_DEADLINE_MARGIN_MS, wrapToolsWithDeadline } from '../../tools/tool-deadline'
 import { BashOutcomeUnknownError } from '../sandbox/client/http-client'
+import type { RecoveryRecord } from './store'
 import { RECOVERY_ACCOUNTING_DEADLINE_MS, wrapToolWithRecovery, type RecoveryAccounting } from './runtime'
 
 const never = () => new Promise<never>(() => {})
@@ -44,6 +45,26 @@ test('a finished command returns its result when the database never answers', as
   } finally {
     spies.forEach((spy) => spy.mockRestore())
   }
+})
+
+test('a command under a hold is refused when the rest of the check never answers', async () => {
+  let runs = 0
+  const { clock, execute } = wrapped(
+    async () => {
+      runs++
+      return ok
+    },
+    {
+      retryDelay: (_origin, _operation, onHold) => {
+        onHold?.({ id: 'hold-1' } as RecoveryRecord)
+        return never()
+      },
+    }
+  )
+  const result = execute('call-1', { command: 'git push' }).catch((error: Error) => error)
+  await clock.advance(RECOVERY_ACCOUNTING_DEADLINE_MS)
+  expect(((await result) as Error).message).toContain('Recovery is held')
+  expect(runs).toBe(0)
 })
 
 test('a lost command reaches the agent as unknown when its failure cannot be recorded', async () => {
