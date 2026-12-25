@@ -4,16 +4,16 @@ import {
   type InboxMessageSenderType,
   LIVE_AGENT_STATUSES,
 } from '@ficus/shared'
-import { sql } from 'drizzle-orm'
-import { db } from '../../db'
+import { sql, type SQL } from 'drizzle-orm'
 import { isInboxMessageWakeEligible } from '../../entities/InboxMessage'
 import { liveMonitorCondition } from '../monitors/live-monitors'
 import { getStreamDemandClocks, type StreamDemandRoute } from './scoped-progress'
 import { awaitsCodeHostDelivery } from '../workflows/delivery-state'
-import { borrowedWorkflowActorSql, currentWorkflowActorSql } from '../workflows/membership-sql'
+import { borrowedWorkflowActorIdsSql, currentWorkflowActorIdsSql } from '../workflows/membership-sql'
 import { currentWorkStreamRouting } from '../workflows/current-routing'
 import { heldByParkedStreamSql } from '../work-streams/parked-crew'
 import { findOverdueToolCalls } from './overdue-tool-calls'
+import { SnapshotTimeLimit } from './snapshot-time-limit'
 import { stalledWorkBefore, type StalledWork } from './stalled-work'
 
 export interface SquadDemandSnapshot {
@@ -151,16 +151,33 @@ interface DemandRow extends Record<string, unknown> {
   messages: InboxDemand[] | null
 }
 
+/** The text as a UUID, or null when it is none, so a comparison can use the index of a UUID column. */
+function uuidOrNullSql(text: SQL): SQL {
+  return sql`(CASE WHEN ${text} ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+    THEN (${text})::uuid END)`
+}
+
 /**
- * Returns a base database snapshot plus shared delivery-policy rechecks for
- * every active squad, including explicit zero-demand entries. Demand is executable backlog, not merely a
- * row that exists in an operational table.
+ * The base read of the snapshot. It runs every minute, so its work must follow the active streams and
+ * unfinished work, not the agents, executions and messages a squad has collected. Every step therefore
+ * starts from such rows and looks agents up by ID. `OFFSET 0` keeps Postgres from turning a lookup into a
+ * join over the whole table, which it otherwise picks when it overestimates the rows of an earlier step.
  */
-export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map<string, SquadDemandSnapshot>> {
+export function squadDemandQuery(input: { now: Date }): SQL {
   const now = input.now.toISOString()
   const progressCutoff = new Date(input.now.getTime() - FOREGROUND_PROGRESS_WINDOW_MS).toISOString()
   const activityCutoff = new Date(input.now.getTime() - SUPERVISED_ACTIVITY_WINDOW_MS).toISOString()
-  const rows = await db.execute<DemandRow>(sql`
+  // Only an agent of an active squad has a readmission clock.
+  const slotReadyAt = (agentId: SQL) => sql`(SELECT MAX(waiter.ended_at)
+    FROM slot_waiters AS waiter
+    JOIN slot_pools AS pool ON pool.id = waiter.pool_id
+    JOIN agents AS owner ON owner.id = waiter.owner_agent_id AND owner.squad_id = pool.squad_id
+    JOIN active_squads AS owner_squad ON owner_squad.id = owner.squad_id
+    WHERE waiter.owner_agent_id = ${agentId}
+      AND waiter.status IN ('granted', 'canceled') AND waiter.ended_at <= ${now}::timestamptz)`
+  const scheduleTargetId = sql`(CASE WHEN schedule.action->'target'->>'type' = 'agent'
+    THEN ${uuidOrNullSql(sql`schedule.action->'target'->>'agentId'`)} ELSE squad.manager_agent_id END)`
+  return sql`
     WITH active_squads AS (
       SELECT id, manager_agent_id
       FROM squads
@@ -174,29 +191,26 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
               OR maintenance.platform_lease_expires_at > ${now}::timestamptz
             )
         )
-    ), paused_agents AS (
-      SELECT agent.id FROM agents AS agent
-      WHERE EXISTS (
-        SELECT 1 FROM work_streams AS stream
-        WHERE stream.status IN ('active', 'queued') AND stream.pause IS NOT NULL
-          AND stream.agent_ids @> ARRAY[agent.id]
-          AND NOT ${borrowedWorkflowActorSql(sql`stream.id`, sql`agent.id`)}
-      )
-    ), slot_ready_agents AS (
-      SELECT owner.id, MAX(waiter.ended_at) AS ready_at
-      FROM slot_waiters AS waiter
-      JOIN slot_pools AS pool ON pool.id = waiter.pool_id
-      JOIN agents AS owner ON owner.id = waiter.owner_agent_id AND owner.squad_id = pool.squad_id
-      JOIN active_squads AS squad ON squad.id = owner.squad_id
-      WHERE waiter.status IN ('granted', 'canceled') AND waiter.ended_at <= ${now}::timestamptz
-      GROUP BY owner.id
+    ), paused_agents AS MATERIALIZED (
+      -- From the few paused streams to their agents, never from every agent to the streams.
+      SELECT DISTINCT member.agent_id AS id
+      FROM work_streams AS stream
+      LEFT JOIN LATERAL (
+        SELECT run.state, run.attempt_agents FROM work_stream_flow_runs AS run
+        WHERE run.work_stream_id = stream.id AND run.activated OFFSET 0
+      ) AS flow ON true
+      CROSS JOIN LATERAL unnest(stream.agent_ids) AS member(agent_id)
+      WHERE stream.status IN ('active', 'queued') AND stream.pause IS NOT NULL
+        AND member.agent_id IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM (${borrowedWorkflowActorIdsSql(sql`flow`)}) AS borrowed(agent_id)
+          WHERE borrowed.agent_id = member.agent_id::text)
     ), progressing_executions AS (
       -- An actual claimed start gives a bounded grace period. Afterwards only
       -- persisted assistant steps belonging to THIS execution prove progress.
       -- Lease/worker heartbeats, inbox traffic and box activity are not progress.
       SELECT execution.id, execution.agent_id
       FROM executions AS execution
-      JOIN agents AS owner ON owner.id = execution.agent_id
+      CROSS JOIN LATERAL (SELECT squad_id FROM agents WHERE id = execution.agent_id OFFSET 0) AS owner
       JOIN active_squads AS squad ON squad.id = owner.squad_id
       WHERE execution.status IN ('running', 'stopping')
         AND execution.run_started_at IS NOT NULL
@@ -208,19 +222,21 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
             AND message.created_at > ${progressCutoff}::timestamptz
             AND message.created_at <= ${now}::timestamptz
             AND message.created_at >= execution.run_started_at
+          OFFSET 0
         ))
+    ), waiting_agents AS MATERIALIZED (
+      SELECT DISTINCT agent_id FROM executions
+      WHERE status IN ('queued', 'waiting-maintenance', 'waiting-sandbox')
     ), eligible_inbox AS (
       SELECT message.*, agent.squad_id, agent.status AS agent_status
       FROM inbox AS message
       -- Cast the text side, not agents.id: a cast on the indexed side makes
       -- this unsargable and forces a sequential scan of the agents table.
-      -- The regex guard cannot be dropped in favour of the recipient_type
-      -- filter below: a hash join may evaluate this join condition on rows
-      -- that filter would later reject, and recipient_id is the literal
-      -- 'system' on those, which a bare cast would raise on.
-      JOIN agents AS agent
-        ON agent.id = (CASE WHEN message.recipient_id ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
-                            THEN message.recipient_id::uuid END)
+      -- The guard keeps a recipient that is not an agent ID from raising.
+      CROSS JOIN LATERAL (
+        SELECT id, squad_id, status, pending_dormancy_at FROM agents
+        WHERE id = ${uuidOrNullSql(sql`message.recipient_id`)} OFFSET 0
+      ) AS agent
       JOIN active_squads AS squad ON squad.id = agent.squad_id
       WHERE message.recipient_type = 'agent'
         AND message.read_at IS NULL
@@ -240,14 +256,14 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
         -- Center retry cover it, so it is not a stalled worker.
         AND (message.metadata->>'source' IS DISTINCT FROM 'agent-question-answer' OR EXISTS (
           SELECT 1 FROM agent_questions AS question
-          WHERE question.id = (CASE WHEN message.metadata->>'questionId' ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
-                                    THEN (message.metadata->>'questionId')::uuid END)
+          WHERE question.id = ${uuidOrNullSql(sql`message.metadata->>'questionId'`)}
             AND question.agent_id = agent.id
             AND question.status = 'answered'
-            AND question.answer_delivery_status IN ('pending', 'delivering')))
+            AND question.answer_delivery_status IN ('pending', 'delivering')
+          OFFSET 0))
     ), demand AS (
       SELECT agent.squad_id, execution.started_at AS demanded_at, agent.id AS agent_id,
-        GREATEST(execution.started_at, (SELECT ready_at FROM slot_ready_agents WHERE id = agent.id),
+        GREATEST(execution.started_at, ${slotReadyAt(sql`agent.id`)},
           -- Requeue retains the original creation timestamp. Only this exact
           -- execution's real service (not another turn's activity) moves it.
           CASE WHEN execution.run_started_at <= ${now}::timestamptz THEN GREATEST(execution.run_started_at,
@@ -257,7 +273,9 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
                 AND message.created_at >= execution.run_started_at AND message.created_at <= ${now}::timestamptz
               ORDER BY message.created_at DESC LIMIT 1)) END) AS unserved_since
       FROM executions AS execution
-      JOIN agents AS agent ON agent.id = execution.agent_id
+      CROSS JOIN LATERAL (
+        SELECT id, squad_id, status, pending_dormancy_at FROM agents WHERE id = execution.agent_id OFFSET 0
+      ) AS agent
       JOIN active_squads AS squad ON squad.id = agent.squad_id
       WHERE execution.status = 'queued'
         AND (execution.startup_retry_at IS NULL OR execution.startup_retry_at <= ${now}::timestamptz)
@@ -277,15 +295,13 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
           ELSE schedule.scope_id
         END AS squad_id,
         schedule.next_trigger_at AS demanded_at, NULL::uuid AS agent_id,
-        GREATEST(schedule.next_trigger_at, CASE WHEN schedule.action->>'type' = 'inbox_message' THEN (
-          SELECT ready_at FROM slot_ready_agents WHERE id::text = CASE
-            WHEN schedule.action->'target'->>'type' = 'agent' THEN schedule.action->'target'->>'agentId'
-            ELSE squad.manager_agent_id::text END
-        ) END) AS unserved_since
+        GREATEST(schedule.next_trigger_at, CASE WHEN schedule.action->>'type' = 'inbox_message'
+          THEN ${slotReadyAt(scheduleTargetId)} END) AS unserved_since
       FROM schedules AS schedule
-      LEFT JOIN agents AS scoped_agent
-        ON schedule.scope_type = 'agent'
-       AND scoped_agent.id = schedule.scope_id
+      LEFT JOIN LATERAL (
+        SELECT squad_id, status FROM agents
+        WHERE schedule.scope_type = 'agent' AND id = schedule.scope_id OFFSET 0
+      ) AS scoped_agent ON true
       JOIN active_squads AS squad
         ON squad.id = CASE
           WHEN schedule.scope_type = 'agent' THEN scoped_agent.squad_id
@@ -303,9 +319,8 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
             AND target.pending_dormancy_at IS NULL
             AND NOT EXISTS (SELECT 1 FROM progressing_executions WHERE agent_id = target.id)
             AND NOT EXISTS (SELECT 1 FROM paused_agents WHERE id = target.id)
-            AND target.id::text = CASE
-              WHEN schedule.action->'target'->>'type' = 'agent' THEN schedule.action->'target'->>'agentId'
-              ELSE squad.manager_agent_id::text END
+            AND target.id = ${scheduleTargetId}
+          OFFSET 0
         ))
         AND (
           (schedule.scope_type = 'agent' AND schedule.action->>'type' = 'inbox_message')
@@ -326,7 +341,7 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
             SELECT 1
             FROM work_streams AS prior
             WHERE prior.metadata->>'scheduleId' = schedule.id::text
-              AND prior.status NOT IN ('done', 'canceled')
+              AND prior.status IN ('active', 'queued')
           )
         )
 
@@ -338,88 +353,127 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
       FROM demand
       GROUP BY squad_id
     )
-    , stream_candidates AS (
-      SELECT stream.squad_id, jsonb_build_object(
-        'id', stream.id, 'createdAt', stream.created_at, 'flowCreatedAt', flow.created_at, 'flowVersion', flow.version, 'metadata', stream.metadata,
-        'busy', (EXISTS (SELECT 1 FROM executions AS execution JOIN agents AS participant ON participant.id = execution.agent_id
-          WHERE participant.squad_id = stream.squad_id
-            AND (participant.id = ANY(COALESCE(stream.agent_ids, '{}'::uuid[]))
-              OR ${currentWorkflowActorSql(sql`stream.id`, sql`participant.id`)})
-            AND (execution.status IN ('queued', 'waiting-maintenance', 'waiting-sandbox')
-              OR execution.id IN (SELECT id FROM progressing_executions)))),
-        'state', CASE WHEN flow.activated THEN flow.state ELSE NULL END,
-        'attemptAgents', COALESCE(flow.attempt_agents, '{}'::jsonb),
-        'waits', (SELECT COALESCE(jsonb_agg(jsonb_build_object('id', wait.id, 'flowAttemptId', wait.flow_attempt_id)), '[]'::jsonb)
-          FROM work_stream_waits AS wait WHERE wait.work_stream_id = stream.id AND wait.closed_at IS NULL),
+    , active_streams AS MATERIALIZED (
+      SELECT stream.id, stream.squad_id, stream.agent_ids, stream.created_at, stream.metadata,
+        flow.created_at AS flow_created_at, flow.version, flow.activated, flow.state, flow.attempt_agents
+      FROM work_streams AS stream
+      JOIN active_squads AS squad ON squad.id = stream.squad_id
+      LEFT JOIN LATERAL (
+        SELECT * FROM work_stream_flow_runs WHERE work_stream_id = stream.id OFFSET 0
+      ) AS flow ON true
+      WHERE stream.status = 'active' AND stream.pause IS NULL
+    ), supervised_app_owners AS MATERIALIZED (
+      SELECT DISTINCT app.created_by_agent_id AS agent_id, app.squad_id
+      FROM local_deployments AS app
+      WHERE app.archived_at IS NULL AND app.mode = 'managed' AND app.status = 'running'
+        AND app.created_by_agent_id IS NOT NULL
+        -- An app has no output signal here, so it counts only while it
+        -- recently (re)started or its owner recently checked in.
+        AND (app.updated_at >= ${activityCutoff}::timestamptz OR EXISTS (
+          SELECT 1 FROM executions AS execution
+          WHERE execution.agent_id = app.created_by_agent_id
+            AND execution.run_started_at >= ${activityCutoff}::timestamptz
+            AND execution.run_started_at <= ${now}::timestamptz
+          OFFSET 0))
+    ), stream_crew AS MATERIALIZED (
+      -- The agents each stream lists or its flow currently holds, looked up by ID. Squads keep every
+      -- agent they ever had, so nothing here may start from the squad's agents.
+      SELECT stream.id AS stream_id, agent.id AS agent_id,
+        agent.id IN (SELECT agent_id FROM waiting_agents) AS waiting,
+        agent.id IN (SELECT agent_id FROM progressing_executions) AS progressing,
+        agent.pending_dormancy_at IS NULL AND agent.status::text IN (${liveAgentStatusSql})
+          AND agent.id NOT IN (SELECT id FROM paused_agents) AS available,
         -- Idle agents whose background work is supervised. Monitor process
         -- confirmation is independent of stdout; local apps retain their existing
         -- status/owner freshness policy.
-        'supervisingAgents', (SELECT COALESCE(jsonb_agg(owner.id), '[]'::jsonb)
-          FROM agents AS owner
-          WHERE owner.squad_id = stream.squad_id
-            AND (owner.id = ANY(COALESCE(stream.agent_ids, '{}'::uuid[]))
-              OR ${currentWorkflowActorSql(sql`stream.id`, sql`owner.id`)})
-            AND NOT ${borrowedWorkflowActorSql(sql`stream.id`, sql`owner.id`)}
-            AND (
-              -- Shared with the work-stream idle nudge: recent process
-              -- confirmation, not stdout or a stale status row.
-              EXISTS (SELECT 1 FROM monitors
-                WHERE monitors.agent_id = owner.id AND ${liveMonitorCondition(input.now)})
-              OR EXISTS (SELECT 1 FROM local_deployments AS app
-                WHERE app.created_by_agent_id = owner.id AND app.squad_id = stream.squad_id
-                  AND app.archived_at IS NULL AND app.mode = 'managed' AND app.status = 'running'
-                  -- An app has no output signal here, so it counts only while it
-                  -- recently (re)started or its owner recently checked in.
-                  AND (app.updated_at >= ${activityCutoff}::timestamptz OR EXISTS (
-                    SELECT 1 FROM executions AS execution
-                    WHERE execution.agent_id = owner.id
-                      AND execution.run_started_at >= ${activityCutoff}::timestamptz
-                      AND execution.run_started_at <= ${now}::timestamptz)))
-            )),
-        'participants', (SELECT COALESCE(jsonb_agg(participant.id), '[]'::jsonb)
-          FROM agents AS participant
-          WHERE participant.squad_id = stream.squad_id
-            AND participant.pending_dormancy_at IS NULL
-            AND participant.status::text IN (${liveAgentStatusSql})
-            AND (participant.id = ANY(COALESCE(stream.agent_ids, '{}'::uuid[]))
-              OR ${currentWorkflowActorSql(sql`stream.id`, sql`participant.id`)})
-            AND NOT EXISTS (SELECT 1 FROM paused_agents WHERE id = participant.id)
-            AND NOT EXISTS (SELECT 1 FROM executions AS execution
-              WHERE execution.agent_id = participant.id AND (execution.status IN
-                ('queued', 'waiting-maintenance', 'waiting-sandbox'))))
-      ) AS candidate
-      FROM work_streams AS stream
-      JOIN active_squads AS squad ON squad.id = stream.squad_id
-      LEFT JOIN work_stream_flow_runs AS flow ON flow.work_stream_id = stream.id
-      WHERE stream.status = 'active' AND stream.pause IS NULL
-    )
-    SELECT squad.id AS "squadId",
-      COALESCE(aggregate.count, 0)::integer AS count,
-      aggregate.first_demand_at AS "firstDemandAt", aggregate.unserved_since AS "unservedSince",
-      aggregate.agent_ids AS "agentIds", aggregate.agent_demand AS "agentDemand", COALESCE(aggregate.unknown_routes, false) AS "unknownRoutes",
-      (SELECT jsonb_agg(jsonb_build_object('id', message.id, 'recipientId', message.recipient_id,
+        (
+          -- Shared with the work-stream idle nudge: recent process
+          -- confirmation, not stdout or a stale status row.
+          EXISTS (SELECT 1 FROM monitors
+            WHERE monitors.agent_id = agent.id AND ${liveMonitorCondition(input.now)} OFFSET 0)
+          OR (agent.id, stream.squad_id) IN (SELECT agent_id, squad_id FROM supervised_app_owners)
+        ) AND NOT (COALESCE(stream.activated, false) AND agent.id::text IN (${borrowedWorkflowActorIdsSql(sql`stream`)}))
+          AS supervising
+      FROM active_streams AS stream
+      CROSS JOIN LATERAL (
+        SELECT unnest(stream.agent_ids)
+        UNION
+        SELECT ${uuidOrNullSql(sql`actor.agent_id`)}
+        FROM (${currentWorkflowActorIdsSql(sql`stream`)}) AS actor(agent_id)
+        WHERE stream.activated
+      ) AS member(agent_id)
+      CROSS JOIN LATERAL (
+        SELECT id, status, pending_dormancy_at FROM agents
+        WHERE id = member.agent_id AND squad_id = stream.squad_id OFFSET 0
+      ) AS agent
+    ), stream_crews AS (
+      SELECT stream_id, bool_or(waiting OR progressing) AS busy,
+        jsonb_agg(agent_id ORDER BY agent_id) FILTER (WHERE supervising) AS supervising_agents,
+        jsonb_agg(agent_id ORDER BY agent_id) FILTER (WHERE available AND NOT waiting) AS participants
+      FROM stream_crew
+      GROUP BY stream_id
+    ), squad_streams AS (
+      SELECT stream.squad_id, jsonb_agg(jsonb_build_object(
+        'id', stream.id, 'createdAt', stream.created_at, 'flowCreatedAt', stream.flow_created_at,
+        'flowVersion', stream.version, 'metadata', stream.metadata,
+        'busy', COALESCE(crew.busy, false),
+        'state', CASE WHEN stream.activated THEN stream.state ELSE NULL END,
+        'attemptAgents', COALESCE(stream.attempt_agents, '{}'::jsonb),
+        'waits', (SELECT COALESCE(jsonb_agg(jsonb_build_object('id', wait.id, 'flowAttemptId', wait.flow_attempt_id)), '[]'::jsonb)
+          FROM work_stream_waits AS wait WHERE wait.work_stream_id = stream.id AND wait.closed_at IS NULL),
+        'supervisingAgents', COALESCE(crew.supervising_agents, '[]'::jsonb),
+        'participants', COALESCE(crew.participants, '[]'::jsonb)
+      )) AS streams
+      FROM active_streams AS stream
+      LEFT JOIN stream_crews AS crew ON crew.stream_id = stream.id
+      GROUP BY stream.squad_id
+    ), squad_messages AS (
+      SELECT message.squad_id, jsonb_agg(jsonb_build_object('id', message.id, 'recipientId', message.recipient_id,
         'senderType', message.sender_type, 'metadata', jsonb_build_object(
           'source', message.metadata->'source', 'wakeEligible', message.metadata->'wakeEligible',
           'workStreamId', message.metadata->'workStreamId', 'attemptId', message.metadata->'attemptId',
           'integrationDeliveryId', message.metadata->'integrationDeliveryId', 'questionId', message.metadata->'questionId'),
         'createdAt', message.created_at, 'readyAt', GREATEST(
-          (SELECT ready_at FROM slot_ready_agents WHERE id = message.recipient_id::uuid),
+          ${slotReadyAt(sql`message.recipient_id::uuid`)},
           -- Only workflow assignments are held by attempt input waits. An
           -- old undelivered assignment becomes newly executable at closure;
           -- independent mail and answer/control delivery never borrow this clock.
           CASE WHEN message.metadata->>'source' = 'workflow' THEN (
             SELECT MAX(wait.closed_at) FROM work_stream_waits AS wait
-            WHERE wait.work_stream_id = CASE
-              WHEN message.metadata->>'workStreamId' ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
-                THEN (message.metadata->>'workStreamId')::uuid END
+            WHERE wait.work_stream_id = ${uuidOrNullSql(sql`message.metadata->>'workStreamId'`)}
               AND (wait.flow_attempt_id IS NULL OR wait.flow_attempt_id::text = message.metadata->>'attemptId')
               AND wait.closed_at <= ${now}::timestamptz
           ) END),
-        'agentStatus', message.agent_status)) FROM eligible_inbox AS message WHERE message.squad_id = squad.id) AS messages,
-      (SELECT jsonb_agg(candidate) FROM stream_candidates WHERE squad_id = squad.id) AS streams
+        'agentStatus', message.agent_status)) AS messages
+      FROM eligible_inbox AS message
+      GROUP BY message.squad_id
+    )
+    SELECT squad.id AS "squadId",
+      COALESCE(aggregate.count, 0)::integer AS count,
+      aggregate.first_demand_at AS "firstDemandAt", aggregate.unserved_since AS "unservedSince",
+      aggregate.agent_ids AS "agentIds", aggregate.agent_demand AS "agentDemand", COALESCE(aggregate.unknown_routes, false) AS "unknownRoutes",
+      messages.messages, streams.streams
     FROM active_squads AS squad
     LEFT JOIN aggregate_demand AS aggregate ON aggregate.squad_id = squad.id
-  `)
+    LEFT JOIN squad_messages AS messages ON messages.squad_id = squad.id
+    LEFT JOIN squad_streams AS streams ON streams.squad_id = squad.id
+  `
+}
+
+/**
+ * Returns a base database snapshot plus shared delivery-policy rechecks for
+ * every active squad, including explicit zero-demand entries. Demand is executable backlog, not merely a
+ * row that exists in an operational table.
+ *
+ * Throws `SnapshotTimeLimitError` when the reads together take too long: a partial snapshot would look
+ * like recovery to the alerts.
+ */
+export async function getSquadDemandSnapshots(input: {
+  now: Date
+  timeLimitMs?: number
+}): Promise<Map<string, SquadDemandSnapshot>> {
+  const limit = new SnapshotTimeLimit(input.timeLimitMs)
+  const rows = await limit.read<DemandRow>(squadDemandQuery(input))
 
   // Use delivery's authoritative policy for integration subscriptions, question
   // origins, and attempt gates. Never inspect payloads or mutate inbox history.
@@ -443,13 +497,14 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
       )
     }
   }
-  const clocks = await getStreamDemandClocks([...routesByStream.values()].flat(), input.now)
-  const overdueCalls = await findOverdueToolCalls(input.now)
+  const clocks = await getStreamDemandClocks([...routesByStream.values()].flat(), input.now, limit)
+  const overdueCalls = await findOverdueToolCalls(input.now, limit)
   const stalledCutoff = new Date(input.now.getTime() - FOREGROUND_PROGRESS_WINDOW_MS)
   const snapshots = new Map<string, SquadDemandSnapshot>()
   for (const row of rows) {
     const eligible: InboxDemand[] = []
     for (const message of row.messages ?? []) {
+      limit.check()
       if (await isCurrentFlowMessage(message)) eligible.push(message)
     }
     const wakingAgents = new Set(eligible.filter(isInboxMessageWakeEligible).map((message) => message.recipientId))

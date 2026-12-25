@@ -8,8 +8,9 @@ const log = createLogger('db')
  * Turn Postgres's JIT compilation off for every session of Core's own login role in this database.
  *
  * Postgres compiles a statement when its ESTIMATED cost is over `jit_above_cost` (100,000), again on
- * every run. Core's long statements pass that with hardly any data and then spend far longer compiling
- * than reading; none measured got clearly faster (docs/wiki/database.md, "Long statements and JIT").
+ * every run. Core's long statements can pass that on a larger database and then spend several times
+ * longer compiling than reading; none measured got clearly faster (docs/wiki/database.md, "Long
+ * statements and JIT").
  *
  * The setting is stored in the database server, so it also reaches the sessions a transaction pooler
  * opens, where a startup parameter or a plain `SET` would be refused, dropped or land on another

@@ -323,6 +323,27 @@ describe('fleet incident notifier', () => {
     expect(persisted.find((row) => row.id === human.id)).toMatchObject({ status: 'delivered', attempts: 1 })
   })
 
+  test('holds the alerts of one kind for a round that could not check them, and nothing else', async () => {
+    const stall = await addIncident({ kind: 'squad_dead_fleet' })
+    const provider = await addIncident({ provider: 'openai' })
+    const stallAlert = await addNotification(stall.id, 'alert')
+    const providerAlert = await addNotification(provider.id, 'alert')
+    const statuses = async () => {
+      const rows = await db
+        .select()
+        .from(fleetIncidentNotifications)
+        .where(inArray(fleetIncidentNotifications.id, [stallAlert.id, providerAlert.id]))
+      return Object.fromEntries(rows.map((row) => [row.id, [row.status, row.attempts]]))
+    }
+    const round = { now: NOW, incidentIds: [stall.id, provider.id] }
+
+    await new FleetIncidentNotifier().drain({ ...round, holdAlertsOf: 'squad_dead_fleet' })
+    expect(await statuses()).toEqual({ [stallAlert.id]: ['pending', 0], [providerAlert.id]: ['delivered', 1] })
+
+    await new FleetIncidentNotifier().drain(round)
+    expect(await statuses()).toEqual({ [stallAlert.id]: ['delivered', 1], [providerAlert.id]: ['delivered', 1] })
+  })
+
   test('adopts a manager inbox winner after crash even when the bound manager terminates', async () => {
     const { squadId, manager: managerA } = await addManagedSquad()
     const incident = await addIncident({ kind: 'squad_dead_fleet', squadId })
