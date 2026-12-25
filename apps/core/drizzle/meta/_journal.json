@@ -2150,13 +2150,6 @@
       "when": 1798175661448,
       "tag": "0306_striped_thundra",
       "breakpoints": true
-    },
-    {
-      "idx": 307,
-      "version": "7",
-      "when": 1798196039608,
-      "tag": "0307_medical_blue_blade",
-      "breakpoints": true
     }
   ]
 }

@@ -1,1 +1,0 @@
-ALTER TABLE "machine_boxes" ADD COLUMN "tmp_isolation" text;
