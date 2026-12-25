@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
-import { CI_RUN_NOTICE, githubOutputAdapter } from './github'
+import { CI_DRAFT_NOTICE, CI_RUN_NOTICE, githubOutputAdapter } from './github'
+import { checksFact } from '../../../test-utils/github-checks'
 import { integrationOutputRegistry } from './registry'
 
 const repository = { full_name: 'acme/project' }
@@ -236,4 +237,18 @@ test('other review states keep their original body without re-request guidance',
     const fact = review(state)
     expect(integrationOutputRegistry.notificationBody('github', fact)).toBe(fact.body)
   }
+})
+
+test('a CI notice without a failure on a draft says it can be marked ready', () => {
+  for (const state of ['success', 'skipped'] as const)
+    for (const draft of [true, false]) {
+      const fact = checksFact('acme/project', 3, state, { draft })
+      expect(integrationOutputRegistry.notificationBody('github', fact)).toBe(
+        draft ? `${fact.body}\n\n${CI_DRAFT_NOTICE}` : fact.body
+      )
+    }
+  for (const state of ['failure', 'incomplete', 'unknown'] as const)
+    expect(
+      integrationOutputRegistry.notificationBody('github', checksFact('acme/project', 3, state, { draft: true }))
+    ).not.toContain(CI_DRAFT_NOTICE)
 })

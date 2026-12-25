@@ -9,6 +9,9 @@ import {
   type workStreams,
 } from '../../../db'
 import { isDeliveryFeedbackSubscription } from '../code-hosting/registry'
+import { isFailedChecksFact } from '../github/checks-output'
+import { CHECKS_OUTPUT } from '../github/feedback-status'
+import { isInferredCIObservation } from './routing-audience'
 
 type Store = typeof db | DbTx
 type Run = Pick<typeof workStreamFlowRuns.$inferSelect, 'state'>
@@ -73,7 +76,7 @@ async function laterHeadObserved(
     .where(
       and(
         eq(integrationOutputDeliveries.workStreamId, workStreamId),
-        sql`${integrationOutputEvents.fact}->>'output' <> 'pull_request.ci_completed'`,
+        sql`${integrationOutputEvents.fact}->>'output' NOT IN ('pull_request.ci_completed', ${CHECKS_OUTPUT})`,
         sql`${integrationOutputEvents.fact}->'data'->>'repository' = ${String(fact.data.repository ?? '')}`,
         sql`${integrationOutputEvents.fact}->'data'->'pullRequest'->'number' = ${JSON.stringify(number ?? null)}::jsonb`,
         sql`${integrationOutputEvents.fact}->'data'->'pullRequest'->>'headSha' IS NOT NULL`,
@@ -91,8 +94,13 @@ async function laterHeadObserved(
  * request's current head is a delivery event, not a change event: it goes to the delivery
  * participant, as merged and closed events do, whatever `completion.changeEventsTo` says. Every
  * other event (changes requested, comments, CI, pushes, an approval of an older head, an approval
- * before completion-ready) keeps its subscription's target. The stored subscription is unchanged;
- * only who the event reaches, and so whether it asks for capacity, follows the returned one.
+ * before completion-ready) keeps its subscription's target.
+ *
+ * A CI notice without a failure asks for no fix, so it is not a change event either: it goes to the
+ * agent that acts next, which is the running step's agent, or the delivery participant at
+ * completion-ready. A failed or cancelled one follows `changeEventsTo`.
+ *
+ * The stored subscription is unchanged; only who the event reaches, and so whether it asks for capacity, follows the returned one.
  */
 export async function routeDeliveryApproval(
   store: Store,
@@ -101,16 +109,26 @@ export async function routeDeliveryApproval(
   subscription: IntegrationSubscription,
   fact: Pick<IntegrationOutputFact, 'output' | 'data' | 'occurredAt'> | undefined
 ): Promise<IntegrationSubscription> {
+  if (fact?.output === CHECKS_OUTPUT && isInferredCIObservation(subscription) && !isFailedChecksFact(fact))
+    return { ...subscription, deliver: { ...subscription.deliver, to: 'delivery-owner' } }
   if (!fact || !isDeliveryApprovalCandidate(run, stream, subscription, fact)) return subscription
   if (await laterHeadObserved(store, stream.id, fact, approvedHead(fact)!)) return subscription
   return { ...subscription, deliver: { ...subscription.deliver, to: 'delivery-owner' } }
+}
+
+/** Whether who a recorded delivery reaches depends on its event, so the event must be read. */
+export function routesByEvent(run: Run, subscription: IntegrationSubscription): boolean {
+  return (
+    subscription.source.output === CHECKS_OUTPUT ||
+    (run.state.status === 'completion-ready' && subscription.source.output === 'pull_request.reviewed')
+  )
 }
 
 /**
  * {@link routeDeliveryApproval} for a recorded delivery, read from its event. A routed GitHub review
  * keeps only its content projection, so the facts that prove an approval (state, reviewed commit,
  * association) are read from its matching source event, exactly as delivery reads them. Only a
- * review on a completion-ready flow pays for the read.
+ * review on a completion-ready flow, or a CI notice, pays for the read.
  */
 export async function routeRecordedDeliveryApproval(
   store: Store,
@@ -119,8 +137,7 @@ export async function routeRecordedDeliveryApproval(
   subscription: IntegrationSubscription,
   eventId: string
 ): Promise<IntegrationSubscription> {
-  if (run.state.status !== 'completion-ready' || subscription.source.output !== 'pull_request.reviewed')
-    return subscription
+  if (!routesByEvent(run, subscription)) return subscription
   const { readOutputEvent } = await import('../github/feedback-pass-read')
   const event = await readOutputEvent(store, eventId)
   if (!event) return subscription

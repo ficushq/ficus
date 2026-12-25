@@ -107,6 +107,7 @@ import { EventPollingRunner } from './event-polling-runner'
 import { DbEventPollingCursorStore } from './db-event-polling-cursor-store'
 import { DbEventPollingDispatchStore } from './db-event-polling-dispatch-store'
 import { GitHubPrWatchPolicy } from './github/watch-policy'
+import { nudgeGitHubChecks } from './github/checks-nudge'
 import { notifyPendingPrChecksChanged } from './github/pr-checks-store'
 import { listGitHubPrWorkStreamCandidates, listGitHubTriggerSquads } from './github/database-watch-source'
 import { expandGitHubRepositories } from './github/repository-enumeration-runtime'
@@ -537,6 +538,8 @@ export const integrationEventPollingRuntime = new EventPollingRunner({
       }
     )
     observedPollingSquads.set(event, handled)
+    // Without webhooks, a polled push is what says that the commit's checks start over.
+    if (watch.providerKey === 'github') await nudgeGitHubChecks(event)
   },
   dispatch: (event, watch) =>
     dispatchVerifiedWebhookEvent(watch.providerKey, event, {

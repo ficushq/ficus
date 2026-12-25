@@ -163,11 +163,21 @@ describe('EventPollingRunner', () => {
       release: async () => {},
     }
     const provider: EventPollingCapability = {
-      poll: async () => ({ events: [], nextCursor: {}, suggestedIntervalMs: 1 }),
+      // The third resource is active but reports that nothing is about to change.
+      poll: async (connection) => ({
+        events: [],
+        nextCursor: {},
+        suggestedIntervalMs: 1,
+        ...(connection.id === 'settled' ? { idle: true } : {}),
+      }),
     }
     const now = new Date('2026-08-26T00:00:00Z')
     const runner = new EventPollingRunner({
-      listWatches: async () => [watch, { ...watch, resourceKey: 'repo#2', active: false }],
+      listWatches: async () => [
+        watch,
+        { ...watch, resourceKey: 'repo#2', active: false },
+        { ...watch, resourceKey: 'repo#3', connection: { ...watch.connection, id: 'settled' } },
+      ],
       cursorStore: store,
       resolveCapability: () => provider,
       dispatch: async () => {},
@@ -177,7 +187,7 @@ describe('EventPollingRunner', () => {
 
     await runner.runOnce()
 
-    expect(dueDates.map((date) => date.getTime() - now.getTime())).toEqual([60_000, 300_000])
+    expect(dueDates.map((date) => date.getTime() - now.getTime())).toEqual([60_000, 300_000, 300_000])
   })
 
   test('continues polling other resources after one provider fails', async () => {
