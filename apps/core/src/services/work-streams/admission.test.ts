@@ -27,6 +27,7 @@ import {
   WorkStreamNotParkableError,
   parkWorkStream,
   promoteEligibleQueuedStreams,
+  requestAdmissionForArrival,
   runAdmissionReconcilerOnce,
   runSquadAdmissionMaintenance,
   setDemotionLockObserverForTest,
@@ -63,6 +64,12 @@ describe('work-stream admission', () => {
   let squad: Squad
   let testAgentTypeId: string
   const createdAgentIds: string[] = []
+  /**
+   * Undo for everything process-wide a test installs: event handlers, spies, lock observers. It runs in
+   * afterEach because a `finally` in a test that timed out on an await is never reached, and what it
+   * would have removed then acts on the streams of every later file in the process.
+   */
+  const cleanups: Array<() => void> = []
 
   beforeEach(async () => {
     testPrefix = `wsadm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
@@ -77,6 +84,7 @@ describe('work-stream admission', () => {
   })
 
   afterEach(async () => {
+    for (const cleanup of cleanups.splice(0).reverse()) cleanup()
     if (createdAgentIds.length > 0) {
       await db.delete(inbox).where(inArray(inbox.recipientId, createdAgentIds))
       await db.delete(chatSendReceipts).where(inArray(chatSendReceipts.agentId, createdAgentIds))
@@ -110,19 +118,17 @@ describe('work-stream admission', () => {
       createdAgentIds.push(agent.id)
 
       const assignedEvents: string[] = []
-      const unsubscribe = eventEmitter.on('workStream.assigned', ({ workStreamId }) =>
-        assignedEvents.push(workStreamId)
+      cleanups.push(
+        eventEmitter.on('workStream.assigned', ({ workStreamId }) => {
+          assignedEvents.push(workStreamId)
+        })
       )
-      try {
-        const streams = await Promise.all(
-          Array.from({ length: 5 }, (_, i) => createStream(`nolimit-${i}`, i === 0 ? { agentIds: [agent.id] } : {}))
-        )
-        for (const ws of streams) expect(ws.status).toBe('active')
-        await expect(streams[0]!.update({ assigneeAgentId: agent.id })).rejects.toThrow('assignee is read-only')
-        expect(assignedEvents).not.toContain(streams[0].id)
-      } finally {
-        unsubscribe()
-      }
+      const streams = await Promise.all(
+        Array.from({ length: 5 }, (_, i) => createStream(`nolimit-${i}`, i === 0 ? { agentIds: [agent.id] } : {}))
+      )
+      for (const ws of streams) expect(ws.status).toBe('active')
+      await expect(streams[0]!.update({ assigneeAgentId: agent.id })).rejects.toThrow('assignee is read-only')
+      expect(assignedEvents).not.toContain(streams[0].id)
     })
   })
 
@@ -133,17 +139,14 @@ describe('work-stream admission', () => {
       createdAgentIds.push(agent.id)
 
       const assignedEvents: string[] = []
-      const unsubscribe = eventEmitter.on('workStream.assigned', ({ workStreamId }) =>
-        assignedEvents.push(workStreamId)
+      cleanups.push(
+        eventEmitter.on('workStream.assigned', ({ workStreamId }) => {
+          assignedEvents.push(workStreamId)
+        })
       )
-      let third: WorkStream
-      try {
-        await createStream('first')
-        await createStream('second')
-        third = await createStream('third', { assigneeAgentId: agent.id, agentIds: [agent.id] })
-      } finally {
-        unsubscribe()
-      }
+      await createStream('first')
+      await createStream('second')
+      const third = await createStream('third', { assigneeAgentId: agent.id, agentIds: [agent.id] })
 
       expect(third.status).toBe('queued')
       // Crew stays bound and addressable — only the slot is withheld.
@@ -505,6 +508,7 @@ describe('work-stream admission', () => {
       })
       const observed: string[] = []
       const lockOrder: string[] = []
+      cleanups.push(setDemotionLockObserverForTest, setDemotionLockStepObserverForTest)
       setDemotionLockStepObserverForTest(async (phase, agentId) => {
         if (phase === 'after') lockOrder.push(agentId)
       })
@@ -517,12 +521,7 @@ describe('work-stream admission', () => {
           if (acquired) await lockProbeConnection`SELECT pg_advisory_unlock(421100, hashtext(${agentId}))`
         }
       })
-      try {
-        await parkWorkStream(active.id, { removeSandbox: async () => {} })
-      } finally {
-        setDemotionLockObserverForTest()
-        setDemotionLockStepObserverForTest()
-      }
+      await parkWorkStream(active.id, { removeSandbox: async () => {} })
       expect(lockOrder).toEqual([first.id, second.id].sort())
       expect(observed).toEqual([first.id, second.id].sort().map((id) => `${id}:false`))
     })
@@ -536,23 +535,20 @@ describe('work-stream admission', () => {
       let firstAttempts = 0
       let releaseFirstAttempts!: () => void
       const firstAttemptBarrier = new Promise<void>((resolve) => (releaseFirstAttempts = resolve))
+      cleanups.push(setDemotionLockStepObserverForTest, releaseFirstAttempts)
       setDemotionLockStepObserverForTest(async (phase) => {
         if (phase !== 'before' || firstAttempts >= 2) return
         firstAttempts += 1
         if (firstAttempts === 2) releaseFirstAttempts()
         await firstAttemptBarrier
       })
-      try {
-        const outcomes = await Promise.allSettled([
-          parkWorkStream(left.id, { removeSandbox: async () => {} }),
-          parkWorkStream(right.id, { removeSandbox: async () => {} }),
-        ])
-        // Mutation: input-order locking gives the overlapping transactions opposite lock order;
-        // PostgreSQL aborts one as a deadlock instead of both demotions completing.
-        expect(outcomes.map((outcome) => outcome.status)).toEqual(['fulfilled', 'fulfilled'])
-      } finally {
-        setDemotionLockStepObserverForTest()
-      }
+      const outcomes = await Promise.allSettled([
+        parkWorkStream(left.id, { removeSandbox: async () => {} }),
+        parkWorkStream(right.id, { removeSandbox: async () => {} }),
+      ])
+      // Mutation: input-order locking gives the overlapping transactions opposite lock order;
+      // PostgreSQL aborts one as a deadlock instead of both demotions completing.
+      expect(outcomes.map((outcome) => outcome.status)).toEqual(['fulfilled', 'fulfilled'])
     })
 
     it('serializes execution creation before deciding the manual demotion', async () => {
@@ -583,6 +579,7 @@ describe('work-stream admission', () => {
       let signalAfter!: () => void
       const beforeTargetLock = new Promise<void>((resolve) => (signalBefore = resolve))
       const afterTargetLock = new Promise<void>((resolve) => (signalAfter = resolve))
+      cleanups.push(setDemotionLockStepObserverForTest, releaseInsert)
       setDemotionLockStepObserverForTest(async (phase, id) => {
         if (id !== agentId) return
         if (phase === 'before') signalBefore()
@@ -606,27 +603,22 @@ describe('work-stream admission', () => {
       }).catch((caught) => {
         error = caught
       })
-      try {
-        await beforeTargetLock
-        let acquiredWhileHolderOpen = false
-        void afterTargetLock.then(() => (acquiredWhileHolderOpen = true))
-        await new Promise<void>((resolve) => setImmediate(resolve))
-        if (acquiredWhileHolderOpen) {
-          // Mutated omission: let the unlocked query/demotion finish while the insert is invisible.
-          await park
-          releaseInsert()
-        } else {
-          // Correct path: release the insert, then the demotion acquires the lock and observes it.
-          releaseInsert()
-          await holder
-          await afterTargetLock
-          await park
-        }
-        await holder
-      } finally {
+      await beforeTargetLock
+      let acquiredWhileHolderOpen = false
+      void afterTargetLock.then(() => (acquiredWhileHolderOpen = true))
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      if (acquiredWhileHolderOpen) {
+        // Mutated omission: let the unlocked query/demotion finish while the insert is invisible.
+        await park
         releaseInsert()
-        setDemotionLockStepObserverForTest()
+      } else {
+        // Correct path: release the insert, then the demotion acquires the lock and observes it.
+        releaseInsert()
+        await holder
+        await afterTargetLock
+        await park
       }
+      await holder
       const after = await db
         .select({
           status: workflowContinuations.status,
@@ -660,25 +652,22 @@ describe('work-stream admission', () => {
         .returning({ id: executions.id })
       const removed: string[] = []
       const warn = spyOn(console, 'warn').mockImplementation(() => {})
-      try {
-        // Mutation: dropping the preemptRunning branch must refuse this call.
-        const result = await parkWorkStream(active.id, {
-          preemptRunning: true,
-          removeSandbox: async (sandboxId) => {
-            removed.push(sandboxId)
-          },
-        })
-        expect(result.stream.status).toBe('queued')
-        expect((await WorkStream.mustFind(waiting.id)).status).toBe('active')
-        expect(removed).toEqual([`agent_${agent.id}`])
-        const warning = warn.mock.calls.flat().join(' ')
-        expect(warning).toContain(active.id)
-        expect(warning).toContain(active.title)
-        expect(warning).toContain(agent.id)
-        expect(warning).toContain(execution.id)
-      } finally {
-        warn.mockRestore()
-      }
+      cleanups.push(() => warn.mockRestore())
+      // Mutation: dropping the preemptRunning branch must refuse this call.
+      const result = await parkWorkStream(active.id, {
+        preemptRunning: true,
+        removeSandbox: async (sandboxId) => {
+          removed.push(sandboxId)
+        },
+      })
+      expect(result.stream.status).toBe('queued')
+      expect((await WorkStream.mustFind(waiting.id)).status).toBe('active')
+      expect(removed).toEqual([`agent_${agent.id}`])
+      const warning = warn.mock.calls.flat().join(' ')
+      expect(warning).toContain(active.id)
+      expect(warning).toContain(active.title)
+      expect(warning).toContain(agent.id)
+      expect(warning).toContain(execution.id)
     })
 
     it('queued pending work remains quiescent and may be parked', async () => {
@@ -711,35 +700,32 @@ describe('work-stream admission', () => {
         .from(workflowContinuations)
         .where(eq(workflowContinuations.workStreamId, active.id))
       const removeSandbox = spyOn(getSandboxManager(), 'removeSandbox').mockResolvedValue()
+      cleanups.push(() => removeSandbox.mockRestore())
+      let error: unknown
       try {
-        let error: unknown
-        try {
-          await active.update({ status: 'queued' })
-        } catch (caught) {
-          error = caught
-        }
-        const after = await db
-          .select({
-            status: workflowContinuations.status,
-            nextAttemptAt: workflowContinuations.nextAttemptAt,
-            claimedAt: workflowContinuations.claimedAt,
-          })
-          .from(workflowContinuations)
-          .where(eq(workflowContinuations.workStreamId, active.id))
-        expect({
-          busy: error instanceof WorkStreamBusyError,
-          status: (await WorkStream.mustFind(active.id)).status,
-          continuation: after,
-          removedSandboxes: removeSandbox.mock.calls.map(([sandboxId]) => sandboxId),
-        }).toEqual({
-          busy: true,
-          status: 'active',
-          continuation: before,
-          removedSandboxes: [],
-        })
-      } finally {
-        removeSandbox.mockRestore()
+        await active.update({ status: 'queued' })
+      } catch (caught) {
+        error = caught
       }
+      const after = await db
+        .select({
+          status: workflowContinuations.status,
+          nextAttemptAt: workflowContinuations.nextAttemptAt,
+          claimedAt: workflowContinuations.claimedAt,
+        })
+        .from(workflowContinuations)
+        .where(eq(workflowContinuations.workStreamId, active.id))
+      expect({
+        busy: error instanceof WorkStreamBusyError,
+        status: (await WorkStream.mustFind(active.id)).status,
+        continuation: after,
+        removedSandboxes: removeSandbox.mock.calls.map(([sandboxId]) => sandboxId),
+      }).toEqual({
+        busy: true,
+        status: 'active',
+        continuation: before,
+        removedSandboxes: [],
+      })
     })
 
     it('parking a quiescent admitted stream still succeeds', async () => {
@@ -1090,40 +1076,37 @@ describe('work-stream admission', () => {
       await seedImportedAttempt(ws.id, agent.id, false)
       // Every delivery of the batch and of the ordinary path fails, as when the recipient cannot accept.
       const send = spyOn(Agent.prototype, 'sendMessage').mockRejectedValue(new Error('cannot accept'))
-      try {
-        await holdMail(ws, agent.id)
-        await promoteEligibleQueuedStreams(squad.id)
-        expect((await WorkStream.mustFind(ws.id)).status).toBe('active')
-        expect(send).toHaveBeenCalled()
+      cleanups.push(() => send.mockRestore())
+      await holdMail(ws, agent.id)
+      await promoteEligibleQueuedStreams(squad.id)
+      expect((await WorkStream.mustFind(ws.id)).status).toBe('active')
+      expect(send).toHaveBeenCalled()
 
-        // Rule (b) followed by idle parking at grace 0: it parks and is not promoted again in the
-        // same pass, or the next, for the arrival it was already offered. The hand-off notice that
-        // admission itself sends is an assignment, not new work, so it does not re-admit either.
-        for (let pass = 0; pass < 3; pass++) {
-          await runSquadAdmissionMaintenance(squad.id, { removeSandbox: async () => {} })
-          expect((await WorkStream.mustFind(ws.id)).status).toBe('queued')
-        }
-        const { computeWorkStreamCapacity } = await import('./capacity')
-        expect((await computeWorkStreamCapacity([ws])).get(ws.id)?.state).toBe('waiting_on_someone')
-
-        // It is not stranded: once the re-offer interval has passed since that admission, it asks again.
-        const { ARRIVAL_REOFFER_MINUTES } = await import('./arrivals')
-        await db
-          .update(workStreams)
-          .set({ lastAdmittedAt: new Date(Date.now() - (ARRIVAL_REOFFER_MINUTES + 1) * 60_000) })
-          .where(eq(workStreams.id, ws.id))
-        await promoteEligibleQueuedStreams(squad.id)
-        expect((await WorkStream.mustFind(ws.id)).status).toBe('active')
+      // Rule (b) followed by idle parking at grace 0: it parks and is not promoted again in the
+      // same pass, or the next, for the arrival it was already offered. The hand-off notice that
+      // admission itself sends is an assignment, not new work, so it does not re-admit either.
+      for (let pass = 0; pass < 3; pass++) {
         await runSquadAdmissionMaintenance(squad.id, { removeSandbox: async () => {} })
         expect((await WorkStream.mustFind(ws.id)).status).toBe('queued')
-
-        // Something new arriving asks again at once.
-        await holdMail(ws, agent.id)
-        await promoteEligibleQueuedStreams(squad.id)
-        expect((await WorkStream.mustFind(ws.id)).status).toBe('active')
-      } finally {
-        send.mockRestore()
       }
+      const { computeWorkStreamCapacity } = await import('./capacity')
+      expect((await computeWorkStreamCapacity([ws])).get(ws.id)?.state).toBe('waiting_on_someone')
+
+      // It is not stranded: once the re-offer interval has passed since that admission, it asks again.
+      const { ARRIVAL_REOFFER_MINUTES } = await import('./arrivals')
+      await db
+        .update(workStreams)
+        .set({ lastAdmittedAt: new Date(Date.now() - (ARRIVAL_REOFFER_MINUTES + 1) * 60_000) })
+        .where(eq(workStreams.id, ws.id))
+      await promoteEligibleQueuedStreams(squad.id)
+      expect((await WorkStream.mustFind(ws.id)).status).toBe('active')
+      await runSquadAdmissionMaintenance(squad.id, { removeSandbox: async () => {} })
+      expect((await WorkStream.mustFind(ws.id)).status).toBe('queued')
+
+      // Something new arriving asks again at once.
+      await holdMail(ws, agent.id)
+      await promoteEligibleQueuedStreams(squad.id)
+      expect((await WorkStream.mustFind(ws.id)).status).toBe('active')
     })
 
     it("mail to an agent that is also in a paused stream's crew asks for capacity only once that stream resumes", async () => {
@@ -1156,37 +1139,86 @@ describe('work-stream admission', () => {
       expect((await WorkStream.mustFind(ws.id)).status).toBe('active')
     })
 
+    /** A parked stream whose started flow bound its worker, with a wait open: only an arrival admits it. */
+    async function parkedFlowOnWait(title: string) {
+      const definition = createBlankWorkflow()
+      for (const participant of Object.values(definition.participants)) participant.agentTypeId = testAgentTypeId
+      const { attachFlow, dispatchFlow, getFlow } = await import('../workflows/execution')
+      const id = await db.transaction(async (tx) => {
+        const [stream] = await tx
+          .insert(workStreams)
+          .values({ squadId: squad.id, title: `${testPrefix} ${title}`, status: 'active' })
+          .returning()
+        const run = await attachFlow(tx, stream!, { kind: 'inline', definition })
+        await dispatchFlow(tx, stream!, run, [])
+        return stream!.id
+      })
+      const agentId = (await getFlow(id))!.attemptAgents['1']!
+      createdAgentIds.push(agentId)
+      await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, id))
+      await (await WorkStream.mustFind(id)).block({ message: 'waiting on someone' })
+      return { ws: await WorkStream.mustFind(id), agentId }
+    }
+
     it('a pending arrival on a parked stream asks for admission the moment it is recorded', async () => {
       await squad.update({ maxConcurrentWorkStreams: 3 })
-      const agent = await Agent.create({ agentTypeId: testAgentTypeId, squadId: squad.id })
-      createdAgentIds.push(agent.id)
-      const ws = await parkedOnWait('asks-at-once', agent.id)
+      const { ws, agentId } = await parkedFlowOnWait('asks-at-once')
+      await promoteEligibleQueuedStreams(squad.id)
+      expect((await WorkStream.mustFind(ws.id)).status).toBe('queued')
+
       // The handler registerAdmissionHandlers installs, scoped to this test so other files are untouched.
-      const { requestAdmissionForArrival } = await import('./admission')
-      const offArrivals = eventEmitter.on('workStreamArrivals.changed', requestAdmissionForArrival)
-      const { InboxMessage } = await import('../../entities/InboxMessage')
-      const admitted = new Promise<void>((resolve) => {
-        const off = eventEmitter.on('workStream.updated', async ({ workStreamId }) => {
-          if (workStreamId !== ws.id || (await WorkStream.mustFind(ws.id)).status !== 'active') return
-          off()
-          resolve()
+      const admissions: Promise<void>[] = []
+      cleanups.push(
+        eventEmitter.on('workStreamArrivals.changed', (change) => {
+          admissions.push(requestAdmissionForArrival(change))
         })
+      )
+      const updated: string[] = []
+      cleanups.push(
+        eventEmitter.on('workStream.updated', ({ workStreamId }) => {
+          updated.push(workStreamId)
+        })
+      )
+
+      // Sending records the arrival, which asks for admission, and then tries to deliver the message
+      // directly; the two run concurrently. Holding the squad row, which admission locks first, makes
+      // the direct delivery always finish before admission looks for pending work. It must leave the
+      // message pending for a parked crew, or admission would find nothing to admit the stream for.
+      let releaseSquad!: () => void
+      const released = new Promise<void>((resolve) => (releaseSquad = resolve))
+      cleanups.push(releaseSquad)
+      let signalHeld!: () => void
+      const held = new Promise<void>((resolve) => (signalHeld = resolve))
+      const holder = lockProbeConnection.begin(async (tx) => {
+        const sql = tx as unknown as postgres.Sql
+        await sql`SELECT id FROM squads WHERE id = ${squad.id} FOR NO KEY UPDATE`
+        signalHeld()
+        await released
       })
-      try {
-        await InboxMessage.send({
-          recipientType: 'agent',
-          recipientId: agent.id,
-          senderType: 'user',
-          senderId: crypto.randomUUID(),
-          subject: 'Answer',
-          content: 'Here is what you asked for',
-          metadata: { workStreamId: ws.id },
-        })
-        await admitted
-      } finally {
-        offArrivals()
-      }
+      await Promise.race([held, holder])
+
+      const { InboxMessage } = await import('../../entities/InboxMessage')
+      const message = await InboxMessage.send({
+        recipientType: 'agent',
+        recipientId: agentId,
+        senderType: 'user',
+        senderId: crypto.randomUUID(),
+        subject: 'Answer',
+        content: 'Here is what you asked for',
+        metadata: { workStreamId: ws.id },
+      })
+      expect(message.deliveredAt).toBeNull()
+      expect(admissions).toHaveLength(1)
+      expect(updated).not.toContain(ws.id)
+
+      releaseSquad()
+      await holder
+      await Promise.all(admissions)
+      expect(updated).toContain(ws.id)
       expect((await WorkStream.mustFind(ws.id)).status).toBe('active')
+      // The wait is still open, so it was the arrival that admitted it, and admission delivered it.
+      expect(await (await WorkStream.mustFind(ws.id)).getOpenWaits()).toHaveLength(1)
+      expect((await InboxMessage.find(message.id))?.deliveredAt).not.toBeNull()
     })
   })
 
