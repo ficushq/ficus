@@ -45,6 +45,7 @@ let send: ReturnType<typeof spyOn<Agent, 'sendMessage'>>
 let terminate: ReturnType<typeof spyOn<Agent, 'tryTerminate'>>
 let account: ReturnType<typeof spyOn<typeof githubConnection, 'hasGitHubAssignment'>>
 let api: ReturnType<typeof spyOn<typeof githubApi, 'githubApiGet'>>
+const hostZone = process.env.TZ
 const removeSandbox = async () => {}
 
 beforeAll(async () => {
@@ -99,6 +100,9 @@ beforeEach(async () => {
 afterEach(() => {
   account.mockRestore()
   api.mockRestore()
+  // Here rather than in the test that changes it, so a timed-out test cannot leave the process in another zone.
+  if (hostZone === undefined) delete process.env.TZ
+  else process.env.TZ = hostZone
 })
 
 async function advance(id: string, outcome: string) {
@@ -528,27 +532,22 @@ describe('review fixes', () => {
 })
 
 test('the grace from completion-ready reads the stored time as UTC, whatever the host zone', async () => {
-  const zone = process.env.TZ
-  try {
-    // The test runner forces UTC, which would hide a local-time read; run west of UTC.
-    process.env.TZ = 'America/Los_Angeles'
-    const id = await waitingForPullRequest()
-    await db
-      .update(workStreamFlowRuns)
-      .set({ updatedAt: minutesAgo(1) })
-      .where(eq(workStreamFlowRuns.workStreamId, id))
-    await runSquadAdmissionMaintenance(squadId, { removeSandbox })
-    expect(await statusOf(id)).toBe('active')
+  // The test runner forces UTC, which would hide a local-time read; run west of UTC.
+  process.env.TZ = 'America/Los_Angeles'
+  const id = await waitingForPullRequest()
+  await db
+    .update(workStreamFlowRuns)
+    .set({ updatedAt: minutesAgo(1) })
+    .where(eq(workStreamFlowRuns.workStreamId, id))
+  await runSquadAdmissionMaintenance(squadId, { removeSandbox })
+  expect(await statusOf(id)).toBe('active')
 
-    await db
-      .update(workStreamFlowRuns)
-      .set({ updatedAt: minutesAgo(GRACE + 1) })
-      .where(eq(workStreamFlowRuns.workStreamId, id))
-    await runSquadAdmissionMaintenance(squadId, { removeSandbox })
-    expect(await statusOf(id)).toBe('queued')
-  } finally {
-    process.env.TZ = zone
-  }
+  await db
+    .update(workStreamFlowRuns)
+    .set({ updatedAt: minutesAgo(GRACE + 1) })
+    .where(eq(workStreamFlowRuns.workStreamId, id))
+  await runSquadAdmissionMaintenance(squadId, { removeSandbox })
+  expect(await statusOf(id)).toBe('queued')
 })
 
 test('the fixture binds its delivery agent to the stream', async () => {
