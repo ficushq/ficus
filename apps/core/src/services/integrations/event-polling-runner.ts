@@ -13,6 +13,8 @@ export interface EventPollingWatch {
   /** Active/in-review resources use the fast cadence. */
   active: boolean
   connection: RuntimeConnection
+  /** Set while this poll reads back a period of possibly lost webhook deliveries. */
+  catchUpRound?: number
 }
 
 export interface ClaimedPollingCursor {

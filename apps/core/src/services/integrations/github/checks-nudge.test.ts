@@ -3,6 +3,8 @@ import { eq } from 'drizzle-orm'
 import { db, integrationEventPollingCursors } from '../../../db'
 import { checksChangedBy, nudgeGitHubChecks } from './checks-nudge'
 import { prChecksResourceKey } from './pr-checks'
+import { githubOutputAdapter } from '../outputs/github'
+import { publishGitHubWebhookOutputs } from './ingress'
 
 const head = 'c'.repeat(40)
 const event = (type: string, payload: Record<string, unknown>, repository = 'Acme/Widgets') => ({
@@ -73,4 +75,17 @@ test('nudges the watches of that pull request or commit in every squad, and no o
     false,
     false,
   ])
+})
+
+test('a workflow run that names no pull request publishes nothing and still brings the poll forward', async () => {
+  const repository = `acme/nudge-${crypto.randomUUID()}`
+  const moved = await cursor(repository, 8, head)
+  const run = event(
+    'workflow_run',
+    { action: 'completed', workflow_run: { head_sha: head, pull_requests: [] } },
+    repository
+  )
+  expect(githubOutputAdapter.normalize(run)).toEqual([])
+  await publishGitHubWebhookOutputs(run)
+  expect(await moved()).toBe(true)
 })

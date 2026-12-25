@@ -2136,6 +2136,20 @@
       "when": 1798143511217,
       "tag": "0304_flawless_dragon_man",
       "breakpoints": true
+    },
+    {
+      "idx": 305,
+      "version": "7",
+      "when": 1798175652552,
+      "tag": "0305_mighty_serpent_society",
+      "breakpoints": true
+    },
+    {
+      "idx": 306,
+      "version": "7",
+      "when": 1798175661448,
+      "tag": "0306_striped_thundra",
+      "breakpoints": true
     }
   ]
 }

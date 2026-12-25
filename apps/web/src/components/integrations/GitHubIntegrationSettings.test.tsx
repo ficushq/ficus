@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, getByLabelText, getByRole, waitFor } from '@testing-library/dom'
 import { acquireDomHarness } from '../../test/domHarness'
+import { untilSettled } from '../../test/untilRendered'
 import { apiUnavailable } from '../../test/apiMock'
 import { integrationQueryKeys, onboardingQueryKeys } from '../../queryKeys'
 import { GitHubIntegrationSettings } from './GitHubIntegrationSettings'
@@ -68,11 +69,8 @@ test('device login displays only the public code and cancellation removes it', a
     )
   )
   const button = (text: string) => [...container.querySelectorAll('button')].find((item) => item.textContent === text)!
-  await harness.act(async () => {
-    fireEvent.click(button('Connect account'))
-    await new Promise((resolve) => setTimeout(resolve, 0))
-  })
-  expect(container.textContent).toContain('ABCD-EFGH')
+  await harness.act(async () => fireEvent.click(button('Connect account')))
+  await untilSettled(harness, () => expect(container.textContent).toContain('ABCD-EFGH'))
   expect(container.textContent).toContain('This code expires in 15 minutes.')
   const previousClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
   let copiedCode = ''
@@ -107,11 +105,8 @@ test('device login displays only the public code and cancellation removes it', a
   expect(JSON.parse(requests[0].body)).toEqual({
     returnTo: '/settings',
   })
-  await harness.act(async () => {
-    fireEvent.click(button('Cancel'))
-    await new Promise((resolve) => setTimeout(resolve, 0))
-  })
-  expect(container.textContent).not.toContain('ABCD-EFGH')
+  await harness.act(async () => fireEvent.click(button('Cancel')))
+  await untilSettled(harness, () => expect(container.textContent).not.toContain('ABCD-EFGH'))
   expect(requests.at(-1)?.url).toEndWith('/device/device-id/cancel')
 })
 
@@ -235,10 +230,8 @@ test('webhook secret saves through Integrations and the entered value is cleared
   await harness.act(async () => {
     fireEvent.input(input, { target: { value: 'candidate-webhook-secret' } })
   })
-  await harness.act(async () => {
-    fireEvent.submit(input.closest('form')!)
-    await new Promise((resolve) => setTimeout(resolve, 0))
-  })
+  await harness.act(async () => fireEvent.submit(input.closest('form')!))
+  await untilSettled(harness, () => expect(container.textContent).toContain('Webhook secret saved.'))
   expect(requests).toEqual([
     {
       url: expect.stringContaining('/integrations/providers/github/webhook'),
@@ -246,18 +239,14 @@ test('webhook secret saves through Integrations and the entered value is cleared
     },
   ])
   expect(input.value).toBe('')
-  expect(container.textContent).toContain('Webhook secret saved.')
   expect(JSON.stringify(client.getQueryData(integrationQueryKeys.githubWebhook()))).not.toContain(
     'candidate-webhook-secret'
   )
   const disable = [...container.querySelectorAll('button')].find(
     (button) => button.textContent === 'Disable direct webhooks'
   )!
-  await harness.act(async () => {
-    fireEvent.click(disable)
-    await new Promise((resolve) => setTimeout(resolve, 0))
-  })
-  expect(JSON.parse(requests.at(-1)!.body)).toEqual({ secret: null })
+  await harness.act(async () => fireEvent.click(disable))
+  await untilSettled(harness, () => expect(JSON.parse(requests.at(-1)!.body)).toEqual({ secret: null }))
 })
 
 test('onboarding enables GitHub before login and returns authorization to onboarding', async () => {
@@ -290,10 +279,10 @@ test('onboarding enables GitHub before login and returns authorization to onboar
       [...container.querySelectorAll('button')].find((button) => button.textContent === 'Connect account')!
     )
   })
+  await untilSettled(harness, () => expect(container.textContent).toContain('SETUP-CODE'))
   expect(requests[0].url).toEndWith('/github/enabled')
   expect(JSON.parse(requests[0].body)).toEqual({ enabled: true })
   expect(JSON.parse(requests[1].body)).toEqual({ returnTo: '/onboarding' })
-  expect(container.textContent).toContain('SETUP-CODE')
 })
 
 test('onboarding can enable an existing healthy account without another login', async () => {

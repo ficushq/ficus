@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 import { acquireDomHarness } from '../test/domHarness'
+import { untilSettled } from '../test/untilRendered'
 import { apiUnavailable } from '../test/apiMock'
 import { workStreamReads } from '../test/workStreamApi'
 import {
@@ -213,12 +214,8 @@ describe('ActionItem work-stream approval', () => {
       const confirm = [...(dialog?.querySelectorAll('button') ?? [])].find(
         (button) => button.textContent === 'Approve checkpoint'
       )
-      await dom.act(async () => {
-        confirm?.click()
-        await new Promise((resolve) => setTimeout(resolve, 20))
-      })
-
-      expect(dom.window.document.body.textContent).toContain('Review denied')
+      await dom.act(async () => confirm?.click())
+      await untilSettled(dom, () => expect(dom.window.document.body.textContent).toContain('Review denied'))
       expect(dom.window.document.body.textContent).toContain('Ship it')
       expect(queryClient.getQueryData(queryKeys.actions.pending())).toEqual([action, siblingAction])
       expect(dom.window.document.querySelector('[role="alert"]')).not.toBeNull()
@@ -372,12 +369,12 @@ describe('ActionItem failed delivery acknowledgement', () => {
       const dismiss = [...document.querySelectorAll('button')].find((button) => button.textContent === 'Dismiss notice')
       expect(dismiss).toBeDefined()
       await dom.act(async () => dismiss?.click())
+      await untilSettled(dom, () => expect(queryClient.getQueryData(queryKeys.actions.pending())).toEqual([]))
       expect(calls).toContainEqual({
         url: expect.stringContaining('/agent-questions/question-failed/dismiss-delivery-failure'),
         body: { generation: 1 },
       })
       expect(calls.some((call) => call.url.includes('retry-delivery'))).toBe(false)
-      expect(queryClient.getQueryData(queryKeys.actions.pending())).toEqual([])
     } finally {
       globalThis.fetch = originalFetch
       await dom.cleanup()
@@ -714,11 +711,10 @@ describe('ActionItem exact mutation behavior', () => {
       const retry = [...dom.window.document.querySelectorAll('button')].find(
         (candidate) => candidate.textContent === 'Retry delivery'
       )
-      await dom.act(async () => {
-        retry?.click()
-        await new Promise((resolve) => setTimeout(resolve, 20))
-      })
-      expect(dom.window.document.querySelector('[role="alert"]')?.textContent).toContain('Retry denied')
+      await dom.act(async () => retry?.click())
+      await untilSettled(dom, () =>
+        expect(dom.window.document.querySelector('[role="alert"]')?.textContent).toContain('Retry denied')
+      )
       expect(queryClient.getQueryData(queryKeys.actions.pending())).toEqual([retryAction])
       await dom.act(async () =>
         rendered.root.render(
@@ -785,11 +781,10 @@ describe('ActionItem exact mutation behavior', () => {
       const button = [...dom.window.document.querySelectorAll('button')].find(
         (candidate) => candidate.textContent === 'Continue'
       )
-      await dom.act(async () => {
-        button?.click()
-        await new Promise((resolve) => setTimeout(resolve, 20))
-      })
-      expect(dom.window.document.querySelector('[role="alert"]')?.textContent).toBe('Action failed. Try again.')
+      await dom.act(async () => button?.click())
+      await untilSettled(dom, () =>
+        expect(dom.window.document.querySelector('[role="alert"]')?.textContent).toBe('Action failed. Try again.')
+      )
       expect(dom.window.document.body.textContent).not.toContain('unsafe')
       expect(queryClient.getQueryData(queryKeys.actions.pending())).toEqual([halted])
     } finally {
@@ -831,23 +826,23 @@ test('ActionItem keeps a review mutation pending until authoritative invalidatio
     const confirm = [...(dialog?.querySelectorAll('button') ?? [])].find(
       (button) => button.textContent === 'Approve checkpoint'
     )
-    await dom.act(async () => {
-      confirm?.click()
-      await new Promise((resolve) => setTimeout(resolve, 20))
+    await dom.act(async () => confirm?.click())
+    await untilSettled(dom, () => {
+      expect(finishInvalidations.length).toBeGreaterThan(0)
+      expect(
+        [...dom.window.document.querySelectorAll('button')].some(
+          (button) => button.textContent === 'Approving…' && button.disabled
+        )
+      ).toBe(true)
     })
-    expect(finishInvalidations.length).toBeGreaterThan(0)
-    expect(
-      [...dom.window.document.querySelectorAll('button')].some(
-        (button) => button.textContent === 'Approving…' && button.disabled
-      )
-    ).toBe(true)
-    await dom.act(async () => {
-      finishInvalidations.splice(0).forEach((finish) => finish())
-      await new Promise((resolve) => setTimeout(resolve, 20))
-    })
-    expect(
-      [...dom.window.document.querySelectorAll('button')].some((button) => button.textContent === 'Approve checkpoint')
-    ).toBe(true)
+    await dom.act(async () => finishInvalidations.splice(0).forEach((finish) => finish()))
+    await untilSettled(dom, () =>
+      expect(
+        [...dom.window.document.querySelectorAll('button')].some(
+          (button) => button.textContent === 'Approve checkpoint'
+        )
+      ).toBe(true)
+    )
   } finally {
     globalThis.fetch = originalFetch
     finishInvalidations.forEach((finish) => finish())

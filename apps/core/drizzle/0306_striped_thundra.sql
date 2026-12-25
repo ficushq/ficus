@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY "idx_webhook_events_next_attempt" ON "webhook_events" USING btree ("next_attempt_at") WHERE "webhook_events"."next_attempt_at" IS NOT NULL;
