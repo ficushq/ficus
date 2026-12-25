@@ -90,7 +90,7 @@ describe('log search', () => {
   })
   const provider = fileProvider(async () => Readable.from([Buffer.from(lines)]))
 
-  function connect(query: string, from: SystemLogProvider, caller: string) {
+  function connect(query: string, from: SystemLogProvider, caller: string, messageTimeoutMs?: number) {
     const control: Array<Record<string, unknown>> = []
     const closes: number[] = []
     let output = ''
@@ -104,13 +104,14 @@ describe('log search', () => {
       },
     }
     const params = getSystemLogsParams(ctx(`http://x/ws/system/logs?component=api&${query}`))!
-    const handlers = createSystemLogsWebSocketHandlers(params, () => from, caller)
+    const handlers = createSystemLogsWebSocketHandlers(params, () => from, caller, messageTimeoutMs)
     const opened = Promise.resolve(handlers.onOpen?.({} as never, ws as never))
     return {
       control,
       closes,
       opened,
       output: () => output,
+      send: async (data: unknown) => handlers.onMessage?.({ data } as never, ws as never),
       disconnect: () => handlers.onClose?.({} as never, ws as never),
     }
   }
@@ -168,5 +169,42 @@ describe('log search', () => {
     const run = connect('follow=false&since=1h', { name: 'pm2', stream: () => ({ cancel() {} }) }, 'user:e')
     await run.opened
     expect(run.control.at(-1)).toMatchObject({ type: 'error', code: 'SEARCH_UNSUPPORTED' })
+  })
+
+  test('asks for a search that is announced in the URL and runs the one sent as a message', async () => {
+    const run = connect('follow=false&search=message&tailLines=2', provider, 'user:f')
+    await run.opened
+    expect(run.control).toEqual([{ type: 'search-ready' }])
+    await run.send(JSON.stringify({ type: 'search', since: '1h', grep: 'pool' }))
+    expect(run.output()).toBe('pool freeze two\npool freeze three\n')
+    expect(run.control[1]!.search).toMatchObject({ grep: true })
+    expect(run.closes).toEqual([1000])
+    await run.send(JSON.stringify({ type: 'search', since: '1h' }))
+    expect(run.closes).toEqual([1000])
+  })
+
+  test.each([
+    ['not json', 'not valid'],
+    ['null', 'not valid'],
+    ['{"grep":["pool"]}', 'not valid'],
+    [JSON.stringify({ grep: 'x'.repeat(5000) }), 'not valid'],
+    [Buffer.from('{}'), 'not valid'],
+    ['{"since":"8d"}', '7 days'],
+  ])('refuses the search message %p', async (data, message) => {
+    const run = connect('follow=false&search=message', provider, 'user:g')
+    await run.opened
+    await run.send(data)
+    expect(run.control.at(-1)).toMatchObject({ type: 'error', code: 'SEARCH_INVALID' })
+    expect(run.control.at(-1)!.message).toContain(message)
+    expect(run.closes).toEqual([4500])
+  })
+
+  test('closes when the announced search does not arrive, and ignores it afterwards', async () => {
+    const run = connect('follow=false&search=message', provider, 'user:h', 1)
+    while (run.closes.length === 0) await Bun.sleep(1)
+    expect(run.control.at(-1)!.message).toContain('No log search was received')
+    await run.send('{"since":"1h"}')
+    expect(run.output()).toBe('')
+    expect(run.closes).toEqual([4500])
   })
 })

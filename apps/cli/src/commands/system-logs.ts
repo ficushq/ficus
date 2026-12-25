@@ -39,8 +39,8 @@ export function buildSystemLogsWsUrl(opts: Omit<SystemLogsWsUrlOptions, 'token'>
   params.set('component', opts.component)
   params.set('tailLines', String(Math.min(Math.max(opts.tail, 1), 5000)))
   if (!opts.follow) params.set('follow', 'false')
-  // Sent as typed: the server resolves durations against its own clock, which also stamps the logs.
-  for (const [name, value] of Object.entries(opts.search ?? {})) if (value !== undefined) params.set(name, value)
+  // The search itself follows as a message, because proxies record URLs and the pattern can hold something private.
+  if (opts.search) params.set('search', 'message')
   return `${wsBase}/ws/system/logs?${params}`
 }
 
@@ -246,8 +246,13 @@ export async function streamSystemLogs(opts: SystemLogsWsUrlOptions, deps: Strea
       if (typeof data === 'string') {
         try {
           const msg = JSON.parse(data) as { type?: string; message?: string; search?: unknown }
+          if (msg.type === 'search-ready') {
+            // Sent as typed: the server resolves durations against its own clock, which also stamps the logs.
+            ws.send(JSON.stringify({ type: 'search', ...opts.search }))
+            return
+          }
           if (msg.type === 'info' && !searchConfirmed) {
-            // A server without search support ignores the options and sends the newest lines, which would look like a result.
+            // A server that does not know search messages sends the newest lines, which would look like a result.
             if (!msg.search) {
               finish(
                 new Error(
