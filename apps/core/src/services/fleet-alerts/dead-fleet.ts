@@ -85,6 +85,7 @@ export async function reconcileDeadFleet(
           status: 'stalled',
           squadId,
           demandCount: snapshot.count,
+          stalled: snapshot.stalled,
           providerCause,
           firstDemandAt:
             snapshot.unservedSince === undefined &&

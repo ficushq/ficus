@@ -1,11 +1,22 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { SYSTEM_RECIPIENT_ID } from '@ficus/shared'
-import { eq, inArray, like } from 'drizzle-orm'
+import { eq, inArray, like, sql } from 'drizzle-orm'
 import { db } from '../../db'
-import { agents, fleetIncidentNotifications, fleetIncidents, inbox, squads } from '../../db/schema'
+import {
+  agents,
+  fleetIncidentNotifications,
+  fleetIncidents,
+  inbox,
+  roleAssignments,
+  roles,
+  squads,
+  users,
+  workStreams,
+} from '../../db/schema'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { Agent } from '../../entities/Agent'
 import { makeDormant } from '../agent/lifecycle'
+import { createTestRole } from '../../test-utils/rbac'
 import { FleetIncidentNotifier } from './notifier'
 import { bindFleetIncidentManagerTarget, observeSandboxOverload, retryFleetIncidentNotification } from './store'
 
@@ -180,6 +191,94 @@ describe('fleet incident notifier', () => {
     expect(message.content).toContain('safe recovery or rerouting')
     expect(message.content).toContain('credentials, approval, billing')
     expect(message.content).not.toContain('manager-secret-must-not-leak')
+  })
+
+  test('names stuck agents and streams to the manager, and to people only when every reader may see the squad', async () => {
+    // The manager's permissions come from this role; nothing else in this file creates it.
+    await createTestRole({
+      slug: 'default-manager',
+      name: 'Squad Manager',
+      permissions: ['agents:read', 'workstreams:read'],
+      isSystem: true,
+    })
+    const { squadId } = await addManagedSquad()
+    const [agent] = await db
+      .insert(agents)
+      .values({ agentTypeId: 'engineer', squadId, metadata: { name: 'Alder' } })
+      .returning()
+    ownedAgentIds.push(agent!.id)
+    const [stream] = await db
+      .insert(workStreams)
+      .values({ squadId, title: 'Fix sign-in', status: 'active' })
+      .returning()
+    // An ID from another squad must never be resolved, whatever the incident row says.
+    const other = await addManagedSquad()
+    const since = new Date(NOW.getTime() - 60 * 60_000).toISOString()
+    const incident = await addIncident({
+      kind: 'squad_dead_fleet',
+      squadId,
+      details: {
+        stalledCount: 2,
+        stalled: [
+          { agentId: agent!.id, workStreamId: stream!.id, since },
+          { agentId: other.manager.id, since },
+        ],
+      },
+    })
+    await addNotification(incident.id, 'alert', { audience: 'manager', recipientId: null, idempotencyKey: null })
+    await addNotification(incident.id, 'alert', { idempotencyKey: `${prefix}:all-may-see` })
+
+    const [role] = await db
+      .insert(roles)
+      .values({ name: `${prefix} operator`, slug: `${prefix}-operator`, permissions: ['inbox:system'] })
+      .returning()
+    const [operator] = await db
+      .insert(users)
+      .values({ email: `${prefix}@example.com` })
+      .returning()
+    const contents = async () =>
+      (
+        await db
+          .select()
+          .from(inbox)
+          .where(sql`${inbox.metadata}->>'incidentId' = ${incident.id}`)
+      ).map((row) => ({
+        type: row.recipientType,
+        content: row.content,
+      }))
+    try {
+      await new FleetIncidentNotifier().drain({ now: NOW, incidentIds: [incident.id] })
+      const seen = await contents()
+      expect(seen.map((row) => row.type).sort()).toEqual(['agent', 'system'])
+      for (const { content } of seen) {
+        expect(content).toContain(`[Alder ${agent!.id.slice(0, 8)}](ficus:agent:${agent!.id})`)
+        expect(content).toContain(`Fix sign-in](ficus:ws:${stream!.number})`)
+        expect(content).not.toContain(other.manager.id)
+        expect(content).toContain('- and 1 more')
+      }
+
+      await db
+        .insert(roleAssignments)
+        .values({ subjectType: 'user', subjectId: operator!.id, roleId: role!.id, scope: 'system' })
+      await addNotification(
+        (await addIncident({ kind: 'squad_dead_fleet', squadId, details: incident.details as Record<string, unknown> }))
+          .id,
+        'alert',
+        { idempotencyKey: `${prefix}:one-may-not` }
+      )
+      await new FleetIncidentNotifier().drain({ now: NOW, incidentIds: ownedIncidentIds })
+      const [withheld] = await db
+        .select()
+        .from(inbox)
+        .where(eq(inbox.idempotencyKey, `${prefix}:one-may-not`))
+      expect(withheld!.content).toContain('Stuck: 2 agents or work streams')
+      expect(withheld!.content).not.toContain('Alder')
+      expect(withheld!.content).not.toContain('Fix sign-in')
+    } finally {
+      await db.delete(users).where(eq(users.id, operator!.id))
+      await db.delete(roleAssignments).where(eq(roleAssignments.subjectId, operator!.id))
+      await db.delete(roles).where(eq(roles.id, role!.id))
+    }
   })
 
   test('delivers a due human fallback when manager resolution fails', async () => {

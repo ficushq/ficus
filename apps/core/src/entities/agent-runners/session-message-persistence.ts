@@ -5,6 +5,7 @@ import type { StreamBuffer } from '../../services/streaming/buffer'
 import { collectedContent, type StreamEventCollector } from '../../services/streaming/events'
 import type { Agent } from '../Agent'
 import { createLogger } from '../../lib/infra/logger'
+import { scheduleTimeout, withDeadline, type Schedule } from '../../lib/infra/deadline'
 import { withoutDelta } from '../../services/execution/usage-delta'
 import { db } from '../../db'
 import { executions, messages } from '../../db/schema'
@@ -16,6 +17,12 @@ import { messageEventData } from '../message-event'
 
 const log = createLogger('runner')
 
+/**
+ * How long one save may hold up the ones behind it, and with them the end of the run. Longer than
+ * the pool takes to replace a dead connection, so it only passes a save whose answer never comes.
+ */
+export const PERSISTENCE_TASK_DEADLINE_MS = 2 * 60_000
+
 type PersistedMessageEvent = Extract<AgentSessionEvent, { type: 'session_message_persisted' }>
 
 /** The saved assistant row whose tools are still running. */
@@ -25,12 +32,16 @@ interface ActiveToolMessage {
   /** The row's own blocks, updated live by its tools' events. */
   blocks: ContentBlock[]
   streamGroupId: string
+  /** Its place among the run's assistant messages: a late save must not pass for the last one. */
+  sequence: number
 }
 
 export interface SessionMessagePersistenceDeps {
   executionId: string
   deliveryOwner: SessionDeliveryOwner
   agent: Pick<Agent, 'id' | 'recordMessage' | 'confirmSessionDelivery' | 'update'>
+  /** Schedules each save's deadline; tests pass their own clock. */
+  schedule?: Schedule
 }
 
 export interface SessionMessagePersistenceBindings {
@@ -65,7 +76,13 @@ export class SessionMessagePersistence {
   private bindings: SessionMessagePersistenceBindings | undefined
   private lastPersistedAssistantState:
     { response: string; metadata: MessageMetadata | undefined; messageId: string | undefined } | undefined
-  private activeToolMessage: ActiveToolMessage | undefined
+  /** Usually one row; more only while an earlier message was saved late. */
+  private readonly activeToolMessages = new Set<ActiveToolMessage>()
+  /** Results that arrived before the row of their message, which was still being saved. */
+  private readonly resultsBeforeRow = new Set<string>()
+  private assistantSequence = 0
+  /** Set once the run's open calls were marked aborted, for a row that is saved after that. */
+  private abortReason: string | undefined
   /** Set by a compaction that did not end the group: the next output starts a new one. */
   private rotateBeforeNextOutput = false
 
@@ -104,8 +121,7 @@ export class SessionMessagePersistence {
     if (this.rotateBeforeNextOutput) this.rotateStreamGroup()
   }
 
-  recordTurnRowId(messageId: string): void {
-    const key = this.currentStreamGroupId
+  recordTurnRowId(messageId: string, key = this.currentStreamGroupId): void {
     const ids = this.turnRowIds.get(key) ?? []
     if (!ids.includes(messageId)) ids.push(messageId)
     this.turnRowIds.set(key, ids)
@@ -115,11 +131,28 @@ export class SessionMessagePersistence {
     return this.turnRowIds.get(this.currentStreamGroupId) ?? []
   }
 
-  /** Every persistence side effect goes through this one serialized chain. */
-  protected enqueue(task: () => Promise<void>): void {
-    this.chain = this.chain.then(task).catch((err) => {
-      log.error(`Failed to handle persisted session message:`, err)
-    })
+  /**
+   * Every persistence side effect goes through this one serialized chain. A task that outlasts its
+   * deadline is passed over like a failed one, though it may still finish later. `retry` runs once,
+   * in the same place, for a task that is safe to repeat.
+   */
+  protected enqueue(task: () => Promise<void>, retry?: () => Promise<void>): void {
+    const report = (err: unknown) => log.error(`Failed to handle persisted session message:`, err)
+    this.chain = this.chain
+      .then(() => this.runBounded(task))
+      .catch(async (err) => {
+        report(err)
+        if (retry) await this.runBounded(retry).catch(report)
+      })
+  }
+
+  private runBounded(task: () => Promise<void>): Promise<void> {
+    return withDeadline(
+      `Saving a session message of execution ${this.deps.executionId}`,
+      PERSISTENCE_TASK_DEADLINE_MS,
+      task,
+      this.deps.schedule ?? scheduleTimeout
+    )
   }
 
   /**
@@ -171,7 +204,12 @@ export class SessionMessagePersistence {
     } else if (message.role === 'user') {
       this.bound.collector.reset()
     }
-    this.enqueue(() => this.handleSessionMessagePersisted(event, blocks))
+    this.enqueue(
+      () => this.handleSessionMessagePersisted(event, blocks),
+      // Writes the row's whole content again, so repeating it is safe. A lost save of the row itself
+      // is not repeated: it may have worked, and a second one would show the message twice.
+      message.role === 'toolResult' ? () => this.updatePersistedToolMessage(message.toolCallId) : undefined
+    )
   }
 
   /** The last assistant row written this run (updated by tool-result patches too). */
@@ -243,11 +281,13 @@ export class SessionMessagePersistence {
     const toolCallIds = this.getPersistedToolCalls(message).map((call) => call.id)
     const flushed = collectedContent(blocks) ?? this.persistedAssistantFromMessage(message)
     if (!flushed) return
+    // Only a message that gets a row counts: after an empty one, the row before it is still the last.
+    const sequence = ++this.assistantSequence
 
     const aborted = 'stopReason' in message && message.stopReason === 'aborted'
     const flushedMetadata = aborted
       ? this.markToolCallsAbortedInMetadata(flushed.metadata, new Set(toolCallIds))
-      : flushed.metadata
+      : this.withoutResults(flushed.metadata, new Set(toolCallIds))
     const streamGroupId = this.currentStreamGroupId
     const metadata: MessageMetadata = {
       ...(flushedMetadata ?? {}),
@@ -259,23 +299,53 @@ export class SessionMessagePersistence {
       content: flushed.response,
       metadata,
     })
-    this.lastPersistedAssistantState = { response: flushed.response, metadata, messageId: saved.id }
-    this.recordTurnRowId(saved.id)
+    // This may run after the deadline, with newer messages and even this one's results already handled.
+    if (sequence === this.assistantSequence)
+      this.lastPersistedAssistantState = { response: flushed.response, metadata, messageId: saved.id }
+    this.recordTurnRowId(saved.id, streamGroupId)
 
     if (toolCallIds.length > 0 && !aborted) {
-      this.activeToolMessage = { messageId: saved.id, pendingToolCallIds: new Set(toolCallIds), blocks, streamGroupId }
+      const pendingToolCallIds = new Set(toolCallIds)
+      this.activeToolMessages.add({ messageId: saved.id, pendingToolCallIds, blocks, streamGroupId, sequence })
+      for (const id of toolCallIds) {
+        if (!this.resultsBeforeRow.delete(id)) continue
+        const save = () => this.updatePersistedToolMessage(id)
+        this.enqueue(save, save)
+      }
+      const { abortReason } = this
+      if (abortReason) this.enqueue(() => this.abortActiveToolMessages(abortReason))
+    }
+  }
+
+  /**
+   * The row is saved before its tools' results, which each follow with their own update. When the save
+   * lags, the live blocks already hold streamed partial output; saved as a result, it would make an
+   * unanswered call look answered (see services/fleet-alerts/overdue-tool-calls.ts).
+   */
+  private withoutResults(metadata: MessageMetadata | undefined, toolCallIds: Set<string>): MessageMetadata | undefined {
+    if (!metadata?.content || toolCallIds.size === 0) return metadata
+    return {
+      ...metadata,
+      content: metadata.content.map((block) =>
+        block.type === 'tool_use' && toolCallIds.has(block.toolCall.toolCallId)
+          ? { ...block, toolCall: { ...block.toolCall, result: '', isError: false } }
+          : block
+      ),
     }
   }
 
   private async updatePersistedToolMessage(toolCallId: string): Promise<void> {
-    const active = this.activeToolMessage
-    if (!active?.pendingToolCallIds.has(toolCallId)) return
+    const active = [...this.activeToolMessages].find((row) => row.pendingToolCallIds.has(toolCallId))
+    if (!active) {
+      this.resultsBeforeRow.add(toolCallId)
+      return
+    }
 
     const content = collectedContent(active.blocks)
     if (content) await this.updateToolMessage(active, content.response, content.metadata)
 
     active.pendingToolCallIds.delete(toolCallId)
-    if (active.pendingToolCallIds.size === 0) this.activeToolMessage = undefined
+    if (active.pendingToolCallIds.size === 0) this.activeToolMessages.delete(active)
   }
 
   /**
@@ -284,21 +354,23 @@ export class SessionMessagePersistence {
    * Rejects if the save fails.
    */
   markActiveToolAborted(reason = 'Command aborted'): Promise<void> {
-    const run = this.chain.then(() => this.abortActiveToolMessage(reason))
+    const run = this.chain.then(() => {
+      this.abortReason = reason
+      return this.runBounded(() => this.abortActiveToolMessages(reason))
+    })
     this.chain = run.catch(() => {})
     return run
   }
 
-  private async abortActiveToolMessage(reason: string): Promise<void> {
-    const active = this.activeToolMessage
-    if (!active || active.pendingToolCallIds.size === 0) return
+  private async abortActiveToolMessages(reason: string): Promise<void> {
+    for (const active of [...this.activeToolMessages]) {
+      const content = collectedContent(active.blocks)
+      if (!content) continue
 
-    const content = collectedContent(active.blocks)
-    if (!content) return
-
-    const metadata = this.markToolCallsAbortedInMetadata(content.metadata, active.pendingToolCallIds, reason)
-    await this.updateToolMessage(active, content.response, metadata)
-    this.activeToolMessage = undefined
+      const metadata = this.markToolCallsAbortedInMetadata(content.metadata, active.pendingToolCallIds, reason)
+      await this.updateToolMessage(active, content.response, metadata)
+      this.activeToolMessages.delete(active)
+    }
   }
 
   private markToolCallsAbortedInMetadata(
@@ -342,7 +414,8 @@ export class SessionMessagePersistence {
       .returning({ id: messages.id })
     if (updated.length === 0) return
 
-    this.lastPersistedAssistantState = { response, metadata, messageId: active.messageId }
+    if (active.sequence === this.assistantSequence)
+      this.lastPersistedAssistantState = { response, metadata, messageId: active.messageId }
     eventEmitter.emit(
       'message.updated',
       messageEventData({ id: active.messageId, agentId: this.deps.agent.id, metadata })

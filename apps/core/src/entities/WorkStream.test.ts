@@ -30,6 +30,7 @@ import {
   pushRef,
   registerPushDismissTriggers,
 } from '../services/push/dismiss'
+import { heldWaitCloseConfirmation } from '../test-utils/wait-close-confirmation'
 import { squads, agents, agentTypes, workStreams, executions, inbox, users } from '../db/schema'
 
 describe('WorkStream entity', () => {
@@ -627,21 +628,10 @@ describe('WorkStream entity', () => {
         sendDirect: async () => ({ ok: true, status: 200 }),
       })
       const dismissals = new PushDismissals(record, queue)
-      const confirmed: string[][] = []
-      // Production waits a few seconds for the closing transaction; the test releases the check
-      // once the transaction has settled, then reads the real committed state.
-      let settle!: () => void
-      const settled = new Promise<void>((resolve) => (settle = resolve))
-      const off = registerPushDismissTriggers(eventEmitter, () => dismissals, {
-        delayMs: 0,
-        closedWaitIds: async (ids) => {
-          await settled
-          const closed = await committedClosedWaitIds(ids)
-          confirmed.push(closed)
-          return closed
-        },
-      })
-      return { dismissals, queue, confirmed, off, settle }
+      // The test releases the check once the transaction has settled, then reads the real committed state.
+      const { confirmation, settled } = heldWaitCloseConfirmation(committedClosedWaitIds)
+      const off = registerPushDismissTriggers(eventEmitter, () => dismissals, confirmation)
+      return { dismissals, queue, off, settled }
     }
 
     it('approving a review dismisses the pushed review notice for every recipient', async () => {
@@ -653,9 +643,7 @@ describe('WorkStream entity', () => {
         const refs = [pushRef.wait(wait.id), pushRef.action(`workstream-review:${ws.id}:${wait.id}`)]
         h.dismissals.recordPush(['user-a', 'user-b'], `ws:${ws.id}`, refs)
         await ws.approveReview()
-        h.settle()
-        await Bun.sleep(50)
-        expect(h.confirmed).toEqual([[wait.id]])
+        expect(await h.settled()).toEqual([[wait.id]])
         expect(h.queue.pendingUsers().sort()).toEqual(['user-a', 'user-b'])
         expect(h.dismissals.record.has('user-a', `ws:${ws.id}`)).toBe(false)
       } finally {
@@ -680,9 +668,7 @@ describe('WorkStream entity', () => {
             },
           })
         ).rejects.toThrow('simulated crash before commit')
-        h.settle()
-        await Bun.sleep(50)
-        expect(h.confirmed).toEqual([[]])
+        expect(await h.settled()).toEqual([[]])
         expect(h.queue.pendingUsers()).toEqual([])
         expect(h.dismissals.record.has('user-a', `ws:${ws.id}`)).toBe(true)
       } finally {

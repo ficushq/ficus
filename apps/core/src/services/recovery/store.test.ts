@@ -7,6 +7,7 @@ import { AgentType } from '../../entities/AgentType'
 import { Squad } from '../../entities/Squad'
 import { storedLegacyWorkStream } from '../../test-utils/stored-legacy-work-stream'
 import { createTestAdmin, cleanupTestRbac } from '../../test-utils'
+import { heldWaitCloseConfirmation } from '../../test-utils/wait-close-confirmation'
 import type { WorkStream } from '../../entities/WorkStream'
 import type { Execution } from '../../entities/Execution'
 
@@ -836,6 +837,7 @@ test('real bash nonzero exits, confirmed timeouts and file validation never cons
     return Object.assign(emitter, {
       invocationId: 'feedback',
       cancel: () => {},
+      disconnect: () => {},
       cancelAndWait: async () => {},
     }) as ReturnType<typeof client.bash>
   }
@@ -1481,6 +1483,7 @@ test('executor error frames with exit 127 count; completed commands with exit 12
     return Object.assign(emitter, {
       invocationId: 'feedback',
       cancel: () => {},
+      disconnect: () => {},
       cancelAndWait: async () => {},
     }) as ReturnType<typeof client.bash>
   }
@@ -2505,14 +2508,13 @@ async function waitDismissalHarness(waitId: string) {
   dismissals.recordPush(['user-a', 'user-b'], `action:${waitId}`, [pushRef.wait(waitId)])
   const announced: string[][] = []
   const offAnnounced = eventEmitter.on('workStream.waitsClosed', (data) => announced.push(data.waitIds))
-  const offTriggers = registerPushDismissTriggers(eventEmitter, () => dismissals, {
-    delayMs: 20,
-    closedWaitIds: committedClosedWaitIds,
-  })
+  const { confirmation, settled } = heldWaitCloseConfirmation(committedClosedWaitIds)
+  const offTriggers = registerPushDismissTriggers(eventEmitter, () => dismissals, confirmation)
   return {
     announced,
+    /** Call once the decision has returned, so its transaction has committed. */
     async dismissedUsers() {
-      await Bun.sleep(150)
+      await settled()
       const users = queue.pendingUsers().sort()
       await queue.flushAll()
       return users
