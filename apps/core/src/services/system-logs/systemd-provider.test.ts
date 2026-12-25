@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { SystemdLogProvider, buildJournalctlArgs } from './systemd-provider'
+import { SystemdLogProvider, buildJournalctlArgs, buildJournalctlSearchArgs } from './systemd-provider'
 
 test('builds fixed journald argv', () => {
   expect(buildJournalctlArgs('tau-api', { tailLines: 80, follow: false })).toEqual([
@@ -33,4 +33,18 @@ test('reports actionable sanitized systemd failure', async () => {
   await Bun.sleep(0)
   await Bun.sleep(0)
   expect(errors[0].message).toContain('journal permissions')
+})
+
+test('builds a time-range read without a line limit', () => {
+  const range = { sinceMs: Date.parse('2026-12-24T18:00:00.250Z'), untilMs: Date.parse('2026-12-25T18:00:00Z') }
+  expect(buildJournalctlSearchArgs('ficus-api', range)).toEqual([
+    'journalctl',
+    '--unit',
+    'ficus-api',
+    '--since=@1798135200.250',
+    '--until=@1798221600.000',
+    '--output=cat',
+    '--no-pager',
+    '--quiet',
+  ])
 })

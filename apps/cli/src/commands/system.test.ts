@@ -92,7 +92,49 @@ describe('system storage CLI', () => {
   })
 })
 
+describe('system logs search options', () => {
+  const fail = outputError as ReturnType<typeof mock>
+  beforeEach(() => void fail.mockReset())
+  afterEach(() => void fail.mockReset())
+
+  async function refusal(...args: string[]): Promise<string> {
+    const program = new Command().exitOverride()
+    registerSystemCommands(program)
+    await program.parseAsync(['system', 'logs', ...args], { from: 'user' })
+    expect(fail).toHaveBeenCalledTimes(1)
+    return (fail.mock.calls[0]![0] as Error).message
+  }
+
+  it('refuses a bad range or pattern before connecting', async () => {
+    expect(await refusal('--since', '8d')).toContain('7 days')
+    fail.mockReset()
+    expect(await refusal('--until', 'later')).toContain('Invalid until value')
+    fail.mockReset()
+    expect(await refusal('--grep', '(a)\\1')).toContain('Back-references')
+  })
+
+  it('refuses an explicit --follow, whatever its position', async () => {
+    expect(await refusal('--since', '1h', '--follow')).toContain('--follow cannot be combined')
+    fail.mockReset()
+    expect(await refusal('-f', '--grep', 'pool')).toContain('--follow cannot be combined')
+  })
+})
+
 describe('buildSystemLogsWsUrl', () => {
+  it('sends only the search options that were given, encoded and as typed', () => {
+    const url = buildSystemLogsWsUrl({
+      apiUrl: 'http://localhost:3000',
+      component: 'api',
+      tail: 5,
+      follow: false,
+      search: { since: '24h', until: undefined, grep: 'pool & freeze+|#1' },
+    })
+    const params = new URL(url).searchParams
+    expect(params.get('since')).toBe('24h')
+    expect(params.has('until')).toBe(false)
+    expect(params.get('grep')).toBe('pool & freeze+|#1')
+  })
+
   it('builds ws URL from http API URL and clamps tail', () => {
     expect(
       buildSystemLogsWsUrl({

@@ -612,7 +612,7 @@ app.get(
   upgradeWebSocket((c): WSEvents<ServerWebSocket> => {
     const params = getSystemLogsParams(c)
     const handlers = params
-      ? createSystemLogsWebSocketHandlers(params)
+      ? createSystemLogsWebSocketHandlers(params, undefined, auditActor(c.get('identity')))
       : {
           onOpen(_: Event, ws: Parameters<NonNullable<WSEvents<ServerWebSocket>['onOpen']>>[1]) {
             ws.raw?.close(4000, 'Invalid parameters')

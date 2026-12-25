@@ -4,6 +4,7 @@
  * - `code`, `state`: self-hosted OAuth callbacks (`/settings/integrations/oauth/callback...`).
  * - `handle`, `flow`: hosted broker callbacks; the handle redeems the authorization once.
  * - `sig`: signed image URLs, which work as bearer capabilities until they expire.
+ * - `grep`: a log search pattern. It can hold a secret, and logged as sent it would match the next search for it.
  * - the standard OAuth token and secret names, in case any caller ever sends one.
  */
 const SENSITIVE_QUERY_PARAMETERS = [
@@ -14,6 +15,7 @@ const SENSITIVE_QUERY_PARAMETERS = [
   'handle',
   'flow',
   'sig',
+  'grep',
   'access_token',
   'refresh_token',
   'id_token',

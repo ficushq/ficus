@@ -10,10 +10,18 @@
  *   FICUS_SYSTEM_LOG_K8S_NAMESPACE sets the required core namespace.
  */
 
-import { Writable } from 'node:stream'
+import { PassThrough, Readable, Writable } from 'node:stream'
 import * as k8s from '@kubernetes/client-node'
 import { loadKubeConfig } from '../sandbox/k8s/kubeconfig'
-import type { SystemLogComponent, SystemLogProvider, SystemLogStreamOptions, SystemLogStreamResult } from './types'
+import { selectLines } from './search'
+import type {
+  LogSearchRange,
+  LogSearchSource,
+  SystemLogComponent,
+  SystemLogProvider,
+  SystemLogStreamOptions,
+  SystemLogStreamResult,
+} from './types'
 import { clampTailLines, SystemLogProviderError } from './types'
 import { createLogger } from '../../lib/infra/logger'
 
@@ -38,7 +46,7 @@ export interface K8sLogDependencies {
     pod: string,
     container: string,
     writable: Writable,
-    options: { follow: boolean; tailLines: number; pretty: false; timestamps: false }
+    options: { follow: boolean; tailLines?: number; sinceTime?: string; pretty: false; timestamps: boolean }
   ) => Promise<AbortController>
   reportDiagnostic?: (message: string, cause?: unknown) => void
 }
@@ -52,6 +60,20 @@ function defaultDependencies(): K8sLogDependencies {
       (await coreApi.listNamespacedPod({ namespace, labelSelector: selector })).items,
     openLog: (namespace, pod, container, writable, options) => logApi.log(namespace, pod, container, writable, options),
   }
+}
+
+function readFailure(err: unknown): SystemLogProviderError {
+  const status =
+    (err as { response?: { statusCode?: number } })?.response?.statusCode ??
+    (err as { statusCode?: number })?.statusCode ??
+    // The client's own ApiException.
+    (err as { code?: unknown })?.code
+  return status === 401 || status === 403
+    ? new SystemLogProviderError(
+        'ACCESS_DENIED',
+        'Unable to read configured Kubernetes logs; check Kubernetes permissions.'
+      )
+    : new SystemLogProviderError('STREAM_FAILED', 'Unable to read configured Kubernetes logs.')
 }
 
 export class K8sLogProvider implements SystemLogProvider {
@@ -167,18 +189,7 @@ export class K8sLogProvider implements SystemLogProvider {
         if (!canceled && !failed && pendingStreams === 0) onEnd?.()
       } catch (err) {
         discoveryDone = true
-        const status =
-          (err as { response?: { statusCode?: number }; statusCode?: number })?.response?.statusCode ??
-          (err as { statusCode?: number })?.statusCode
-        fail(
-          new SystemLogProviderError(
-            status === 401 || status === 403 ? 'ACCESS_DENIED' : 'STREAM_FAILED',
-            status === 401 || status === 403
-              ? 'Unable to read configured Kubernetes logs; check Kubernetes permissions.'
-              : 'Unable to read configured Kubernetes logs.'
-          ),
-          err
-        )
+        fail(readFailure(err), err)
       }
     })()
 
@@ -188,5 +199,82 @@ export class K8sLogProvider implements SystemLogProvider {
         abortAll()
       },
     }
+  }
+
+  /** The API only takes a start time, so lines carry their timestamps for the end of the range to be applied here. */
+  async search(components: SystemLogComponent[], range: LogSearchRange): Promise<LogSearchSource[]> {
+    try {
+      const dependencies = this.dependencies ?? this.createDependencies()
+      const found = await Promise.all(
+        components.map(async (component) => {
+          const container = this.config.containers[component]
+          const pods = (await dependencies.listPods(this.config.namespace, this.config.selectors[component]))
+            .filter((pod) => pod.metadata?.name)
+            .sort((a, b) => a.metadata!.name!.localeCompare(b.metadata!.name!))
+          if (pods.length === 0) {
+            throw new SystemLogProviderError('TARGET_NOT_FOUND', 'No configured Kubernetes log target was found.')
+          }
+          if (!pods.every((pod) => pod.spec?.containers?.some(({ name }) => name === container))) {
+            throw new SystemLogProviderError('TARGET_NOT_FOUND', 'A configured Kubernetes log container was not found.')
+          }
+          return pods.map((pod): LogSearchSource => {
+            const name = pod.metadata!.name!
+            return {
+              component,
+              prefix: `[${component} pod/${name} container/${container}] `,
+              open: () => this.openRange(dependencies, name, container, range),
+            }
+          })
+        })
+      )
+      return found.flat()
+    } catch (err) {
+      throw this.searchFailure(err)
+    }
+  }
+
+  private async openRange(
+    dependencies: K8sLogDependencies,
+    pod: string,
+    container: string,
+    range: LogSearchRange
+  ): Promise<Readable> {
+    const raw = new PassThrough()
+    let controller: AbortController
+    try {
+      controller = await dependencies.openLog(this.config.namespace, pod, container, raw, {
+        follow: false,
+        sinceTime: new Date(range.sinceMs).toISOString(),
+        pretty: false,
+        timestamps: true,
+      })
+    } catch (err) {
+      throw this.searchFailure(err)
+    }
+    const lines = Readable.from(
+      selectLines(raw, (line) => {
+        const space = line.indexOf(32)
+        const time = Date.parse(line.toString('latin1', 0, Math.max(space, 0)))
+        // A piece of an overlong line has no timestamp of its own.
+        if (Number.isNaN(time)) return line
+        if (time > range.untilMs) return 'stop'
+        return time < range.sinceMs ? null : line.subarray(space + 1)
+      })
+    )
+    lines.on('close', () => {
+      raw.destroy()
+      controller.abort()
+    })
+    return lines
+  }
+
+  private searchFailure(err: unknown): SystemLogProviderError {
+    if (err instanceof SystemLogProviderError) return err
+    const failure = readFailure(err)
+    ;(this.dependencies?.reportDiagnostic ?? ((message, detail) => log.error(message, { error: detail })))(
+      failure.message,
+      err
+    )
+    return failure
   }
 }
