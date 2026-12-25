@@ -1,5 +1,5 @@
 import { isUserAssistantAgentType } from '@ficus/shared'
-import { db } from '../../db'
+import { checkPoolUseInTransaction, db } from '../../db'
 import { agentExtraScopes, agents, agentTypes, roleAssignments, roles, users } from '../../db/schema'
 import { eq, and, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm'
 import { isLiveAgentStatus, permissionMatches } from '@ficus/shared'
@@ -466,7 +466,16 @@ function cachedPermissions(key: string): string[] | null {
   return entry.permissions
 }
 
-export async function resolvePermissions(identity: Identity, squadId?: string): Promise<string[]> {
+/**
+ * Inside a transaction pass it as `executor`: a check that asks the pool for a second connection
+ * can freeze the pool. It then reads through the transaction and bypasses the cache, which is right
+ * for a transaction that may have changed a role.
+ */
+export async function resolvePermissions(
+  identity: Identity,
+  squadId?: string,
+  executor: Pick<typeof db, 'select'> = db
+): Promise<string[]> {
   switch (identity.type) {
     case 'legacy':
       return ['*']
@@ -476,6 +485,9 @@ export async function resolvePermissions(identity: Identity, squadId?: string): 
       return identity.scopes
 
     case 'user': {
+      if (executor !== db) return resolveUserPermissions(identity.userId, squadId, executor)
+      // Also on a cache hit, so the mistake does not depend on how warm the cache is.
+      checkPoolUseInTransaction('a cached permission check')
       const key = `user:${identity.userId}:${squadId ?? ''}`
       const cached = cachedPermissions(key)
       if (cached) return cached
@@ -488,7 +500,7 @@ export async function resolvePermissions(identity: Identity, squadId?: string): 
       // Deliberately uncached: an agent's permissions derive from its parent
       // chain, owner, and extra scopes, which change on spawn/reparent without
       // any role-write hook. Agent traffic is also a fraction of user traffic.
-      return resolveAgentPermissions(identity, squadId)
+      return resolveAgentPermissions(identity, squadId, executor)
   }
 }
 
@@ -528,8 +540,14 @@ export async function hasAgentPermissionWithExecutor(
   return permissions.some((held) => permissionMatches(held, permission))
 }
 
-export async function hasPermission(identity: Identity, permission: string, squadId?: string): Promise<boolean> {
-  const permissions = await resolvePermissions(identity, squadId)
+/** Inside a transaction, pass it as `executor`; see {@link resolvePermissions}. */
+export async function hasPermission(
+  identity: Identity,
+  permission: string,
+  squadId?: string,
+  executor: Pick<typeof db, 'select'> = db
+): Promise<boolean> {
+  const permissions = await resolvePermissions(identity, squadId, executor)
   return permissions.some((held) => permissionMatches(held, permission))
 }
 

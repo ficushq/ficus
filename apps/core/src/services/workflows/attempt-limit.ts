@@ -32,11 +32,11 @@ export async function canRaiseFlowAttemptLimit(
 ): Promise<boolean> {
   const pause = workflowAttemptLimitPause(run.state)
   if (!pause) return false
-  const canRevise = await hasPermission(identity, 'workstreams:revise-flow', stream.squadId)
+  const canRevise = await hasPermission(identity, 'workstreams:revise-flow', stream.squadId, store)
   if (identity.type === 'user') {
     if (canRevise) return true
     return (
-      (await isWorkflowReviewer(identity.userId, stream.squadId)) &&
+      (await isWorkflowReviewer(identity.userId, stream.squadId, store)) &&
       (!stream.assignedReviewerIds.length || stream.assignedReviewerIds.includes(identity.userId))
     )
   }

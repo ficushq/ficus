@@ -86,12 +86,12 @@ async function renewKnownInPass(eventIds: string[]) {
 export async function withholdRevokedGitHubFeedback(eventId: string) {
   if (!z.uuid().safeParse(eventId).success) return
   const { githubFeedbackRevisions } = await import('../../../db')
-  const { lockGitHubTrustAuthority } = await import('./trust-authority-lock')
+  const { gitHubAuthorityTransaction, lockGitHubTrustAuthority } = await import('./trust-authority-lock')
   const { isTrustedGitHubFeedbackContent } = await import('./feedback-trust')
   const { hasAcceptedGitHubFeedbackReceipts } = await import('./feedback-release')
   const { settleStaleGitHubParentText, supersedeGitHubParentText } = await import('./feedback-parent')
   let changedSquadId: string | null = null
-  await db.transaction(async (tx) => {
+  await gitHubAuthorityTransaction(async (tx) => {
     await lockGitHubTrustAuthority(tx)
     const event = await readOutputEvent(tx, eventId)
     if (event?.integration !== 'github' || event.authority.kind !== 'connection') return

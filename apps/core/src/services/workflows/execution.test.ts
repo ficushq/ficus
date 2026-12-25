@@ -329,6 +329,28 @@ describe('lazy flow execution', () => {
       await db.delete(squads).where(eq(squads.id, own!.id))
     }
   })
+  test('a person who manages the flow can finish an agent step; one who does not is refused', async () => {
+    const id = await create()
+    const command = {
+      action: 'complete',
+      expectedVersion: 0,
+      attemptId: 1,
+      outcome: 'completed',
+      evidence: 'Finished by hand',
+    }
+    const manager = await createTestUser({ prefix })
+    const outsider = await createTestUser({ prefix })
+    const manages = await createTestRole({ prefix, permissions: ['workstreams:respond', 'workstreams:revise-flow'] })
+    const responds = await createTestRole({ prefix, permissions: ['workstreams:respond'] })
+    await assignRole({ userId: manager.id, roleId: manages.id, scope: 'squad', squadId })
+    await assignRole({ userId: outsider.id, roleId: responds.id, scope: 'squad', squadId })
+    await expect(advanceFlow(id, command, randomUUID(), { type: 'user', userId: outsider.id })).rejects.toThrow(
+      'management permission'
+    )
+    await advanceFlow(id, command, randomUUID(), { type: 'user', userId: manager.id })
+    expect((await getFlow(id))!.version).toBe(1)
+  })
+
   test('reviewer is created only on handoff; return reuses both sessions', async () => {
     const id = await create()
     const { workflowContinuations } = await import('../../db')

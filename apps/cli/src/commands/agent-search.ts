@@ -51,11 +51,15 @@ export function hitLabel(hit: MessageSearchResult): string {
   return `${who} ${match.toolName || 'tool'} ${part}`
 }
 
+/** The hit's snippet, marked where text was cut. */
+export function hitSnippet(hit: MessageSearchResult): string {
+  const { text, truncatedStart, truncatedEnd } = hit.snippet
+  return `${truncatedStart ? '…' : ''}${text}${truncatedEnd ? '…' : ''}`
+}
+
 /** One model-friendly line per hit: id, timestamp, who and where, then the snippet. */
 export function formatHitLine(hit: MessageSearchResult): string {
-  const { text, truncatedStart, truncatedEnd } = hit.snippet
-  const snippet = `${truncatedStart ? '…' : ''}${text}${truncatedEnd ? '…' : ''}`
-  return `${hit.id} ${hit.createdAt} ${hitLabel(hit)}: ${snippet}`
+  return `${hit.id} ${hit.createdAt} ${hitLabel(hit)}: ${hitSnippet(hit)}`
 }
 
 /** One line for a neighbouring message: its text, then the tools it called. */
@@ -115,6 +119,37 @@ export function parseRole(value: string | undefined): 'human' | 'assistant' | un
   return value
 }
 
+/** The query string both search commands send, from their shared options. */
+export function searchParams(
+  queryWords: string[],
+  options: { in?: string; role?: string; before?: string; after?: string; limit?: string; cursor?: string }
+): URLSearchParams {
+  const params = new URLSearchParams({ q: queryWords.join(' '), in: parseSearchScope(options.in, 'all') })
+  const role = parseRole(options.role)
+  const limit = parseIntOption(options.limit, '--limit', 1, MESSAGE_SEARCH_MAX_LIMIT)
+  if (role) params.set('role', role)
+  if (options.before) params.set('before', options.before)
+  if (options.after) params.set('after', options.after)
+  if (limit) params.set('limit', String(limit))
+  if (options.cursor) params.set('cursor', options.cursor)
+  return params
+}
+
+/** After the hits: whether there are more, and how to get them. */
+export function printMoreMatches(
+  response: { results: unknown[]; nextCursor: string | null; searchedBackTo?: string },
+  continued: boolean
+): void {
+  const found = response.results.length > 0
+  // The search ran out of time, so an empty page does not mean there is no match.
+  if (response.searchedBackTo && response.nextCursor)
+    console.log(
+      `${found ? '\n' : 'No matches yet. '}Searched back to ${response.searchedBackTo}. Keep searching older messages: add --cursor ${response.nextCursor}`
+    )
+  else if (!found) console.log(continued ? 'No more matches' : 'No matches')
+  else if (response.nextCursor) console.log(`\nMore matches: add --cursor ${response.nextCursor}`)
+}
+
 export function registerAgentSearchCommand(agent: Command) {
   // ficus agent search <id> <query...> [--in all|text|tools] [--role] [--context N] [--limit N] [--cursor C]
   agent
@@ -142,18 +177,8 @@ export function registerAgentSearchCommand(agent: Command) {
     .option('--cursor <cursor>', 'Next page: the cursor printed after the previous page')
     .action(async (id: string, queryWords: string[], options) => {
       try {
-        const query = queryWords.join(' ')
-        const scope = parseSearchScope(options.in, 'all')
-        const role = parseRole(options.role)
-        const limit = parseIntOption(options.limit, '--limit', 1, MESSAGE_SEARCH_MAX_LIMIT)
+        const params = searchParams(queryWords, options)
         const context = parseIntOption(options.context, '--context', 0, MAX_SEARCH_CONTEXT) ?? 0
-
-        const params = new URLSearchParams({ q: query, in: scope })
-        if (role) params.set('role', role)
-        if (options.before) params.set('before', options.before)
-        if (options.after) params.set('after', options.after)
-        if (limit) params.set('limit', String(limit))
-        if (options.cursor) params.set('cursor', options.cursor)
         const response = await apiGet<MessageSearchResponse>(
           `/api/agents/${encodeURIComponent(id)}/messages/search?${params}`
         )
@@ -164,11 +189,7 @@ export function registerAgentSearchCommand(agent: Command) {
         }
 
         if (isJsonMode()) {
-          output({ results: hits, nextCursor: response.nextCursor })
-          return
-        }
-        if (hits.length === 0) {
-          console.log(options.cursor ? 'No more matches' : 'No matches')
+          output({ ...response, results: hits })
           return
         }
         hits.forEach((hit, i) => {
@@ -187,7 +208,7 @@ export function registerAgentSearchCommand(agent: Command) {
           console.log(`> ${formatHitLine(hit)}`)
           for (const message of hit.context.after) console.log(`  ${formatContextLine(message)}`)
         })
-        if (response.nextCursor) console.log(`\nMore matches: add --cursor ${response.nextCursor}`)
+        printMoreMatches(response, Boolean(options.cursor))
       } catch (error) {
         outputError(error as Error)
       }

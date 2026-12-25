@@ -227,7 +227,7 @@ export const CLI_COMMAND_PERMISSIONS: Readonly<Record<string, readonly string[]>
   'squad sandbox-stop-container': ['squads:update'],
   'squad link': ['squad-relationships:write'],
   'squad unlink': ['squad-relationships:write'],
-  'squad search-messages': ['chat:read'],
+  'squad search-messages': ['agents:read'],
   'squad spawn': ['agents:create'],
   'squad unspawn': ['agents:terminate'],
   'squad terminate-bulk': ['agents:terminate'],

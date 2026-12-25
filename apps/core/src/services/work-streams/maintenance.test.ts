@@ -1,3 +1,4 @@
+import { asAnotherCaller } from '../../test-utils/another-caller'
 import { storedLegacyWorkStream } from '../../test-utils/stored-legacy-work-stream'
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test'
 import { and, eq, inArray, isNull, like } from 'drizzle-orm'
@@ -376,11 +377,13 @@ describe('work-stream admission maintenance (grace auto-park)', () => {
         if (phase !== 'after' || agentId !== shared.id || racing) return
         let locked!: () => void
         const holding = new Promise<void>((resolve) => (locked = resolve))
-        racing = db.transaction(async (tx) => {
-          await tx.select({ id: workStreams.id }).from(workStreams).where(eq(workStreams.id, next.id)).for('update')
-          locked()
-          await acquireAgentQueueLock(tx, shared.id)
-        })
+        racing = asAnotherCaller(() =>
+          db.transaction(async (tx) => {
+            await tx.select({ id: workStreams.id }).from(workStreams).where(eq(workStreams.id, next.id)).for('update')
+            locked()
+            await acquireAgentQueueLock(tx, shared.id)
+          })
+        )
         await holding
       })
       const result = await runSquadAdmissionMaintenance(squad.id, { removeSandbox: async () => {} })

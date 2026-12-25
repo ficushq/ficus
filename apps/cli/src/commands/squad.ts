@@ -4,6 +4,7 @@ import { expandTilde } from '@ficus/shared/node'
 import { apiGet, apiPost, apiPatch, apiPut, apiDelete, apiGetRaw } from '../client'
 import { output, outputTable, outputError, isJsonMode, isQuietMode } from '../output'
 import { registerSquadGrantCommands } from './squad-grant'
+import { registerSquadSearchCommand } from './squad-search'
 import { registerSquadStorageCommand } from './squad-storage'
 import { registerSquadIdleConsultantsCommand } from './squad-idle-consultants'
 import { explainUnspawnDormant } from '../dormant-agent'
@@ -737,44 +738,7 @@ Examples:
       }
     })
 
-  // ficus squad search-messages <id> <query> [--limit <n>] [--role <role>]
-  squad
-    .command('search-messages <id> <query>')
-    .alias('grep')
-    .description('Search messages across all agents in a squad')
-    .option('--limit <n>', 'Max results (default: 20)')
-    .option('--role <role>', 'Filter by role (human or assistant)')
-    .option('--raw', 'Output full JSON')
-    .action(async (id, query, options) => {
-      try {
-        const params = new URLSearchParams({ q: query })
-        if (options.limit) params.set('limit', options.limit)
-        if (options.role) params.set('role', options.role)
-
-        const results = await apiGet<any[]>(`/api/squads/${id}/messages/search?${params}`)
-
-        if (options.raw || isJsonMode()) {
-          output(results)
-        } else {
-          if (results.length === 0) {
-            console.log('No matches')
-            return
-          }
-          for (const msg of results) {
-            const role = msg.role === 'human' ? 'You' : 'Agent'
-            const agent = msg.agentName || msg.agentTypeId || msg.agentId?.slice(0, 8)
-            const time = new Date(msg.createdAt).toLocaleString()
-            const content = msg.content.length > 300 ? msg.content.slice(0, 300) + '…' : msg.content
-            console.log(`[${time}] ${role} (${agent} [${msg.agentId.slice(0, 8)}])`)
-            console.log(`  ${content.replace(/\n/g, '\n  ')}`)
-            console.log()
-          }
-          console.log(`--- ${results.length} result(s) ---`)
-        }
-      } catch (error) {
-        outputError(error as Error)
-      }
-    })
+  registerSquadSearchCommand(squad)
 
   // ficus squad spawn <agentType> <squadId>
   squad

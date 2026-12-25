@@ -25,6 +25,7 @@ import {
   assistantTasks,
   agentTypes,
   db,
+  type DbTx,
 } from '../../db'
 import { canAccessWorkflow, authorizeWorkflow } from '../workflows/access'
 import { hasPermission, type Identity } from '../rbac'
@@ -41,22 +42,22 @@ function presetOf(state: AssistantEditorSync | AssistantEditorState): AssistantE
  * document (before that candidate is run through `validate`). */
 const adapters = {
   workflow: {
-    async authorize(identity: Identity, target: AssistantEditorSync['target']) {
+    async authorize(identity: Identity, target: AssistantEditorSync['target'], store: DbTx | typeof db) {
       if (target.presetId) {
         try {
-          await authorizeWorkflow(identity, 'workflows:update', target.presetId)
+          await authorizeWorkflow(identity, 'workflows:update', target.presetId, store)
         } catch {
           throw new HTTPException(404, { message: 'Workflow not found or not accessible' })
         }
-      } else if (!(await canAccessWorkflow(identity, 'workflows:create')))
+      } else if (!(await canAccessWorkflow(identity, 'workflows:create', undefined, store)))
         throw new HTTPException(403, { message: 'Workflow editing is not allowed' })
     },
-    async validate(document: unknown) {
+    async validate(document: unknown, store: DbTx | typeof db) {
       const { integrationOutputRegistry } = await import('../integrations/outputs/registry')
       const result = workflowDefinitionSchema.parse(document)
       for (const subscription of result.subscriptions ?? []) integrationOutputRegistry.validate(subscription)
       const ids = new Set(Object.values(result.participants).map((participant) => participant.agentTypeId))
-      const types = await db.select({ id: agentTypes.id, systemOnly: agentTypes.systemOnly }).from(agentTypes)
+      const types = await store.select({ id: agentTypes.id, systemOnly: agentTypes.systemOnly }).from(agentTypes)
       if (types.some((type) => ids.has(type.id) && type.systemOnly))
         throw new Error('Choose a worker agent type; system-only types cannot participate in flows.')
       return result
@@ -87,7 +88,7 @@ type Actor = { userId: string; identity: Identity } | { agentId: string }
 async function lockedEditor(
   id: string,
   actor: Actor,
-  action: (state: AssistantEditorState | null, owner: string) => Promise<AssistantEditorState | null>
+  action: (state: AssistantEditorState | null, owner: string, tx: DbTx) => Promise<AssistantEditorState | null>
 ) {
   if (!z.uuid().safeParse(id).success) throw new HTTPException(404, { message: 'Editor not found' })
   if ('agentId' in actor)
@@ -124,10 +125,10 @@ async function lockedEditor(
     if ('agentId' in actor && row.editor?.expiresAt && Date.parse(row.editor.expiresAt) <= Date.now())
       throw new HTTPException(409, { message: 'The page editor is offline. Ask the user to reopen it.' })
     const identity: Identity = 'agentId' in actor ? { type: 'user', userId: row.ownerUserId } : actor.identity
-    if (!(await hasPermission(identity, 'chat:send')))
+    if (!(await hasPermission(identity, 'chat:send', undefined, tx)))
       throw new HTTPException(403, { message: 'Assistant access is not allowed' })
-    if (row.editor) await adapters[row.editor.kind].authorize(identity, row.editor.target)
-    const next = await action(row.editor, row.ownerUserId)
+    if (row.editor) await adapters[row.editor.kind].authorize(identity, row.editor.target, tx)
+    const next = await action(row.editor, row.ownerUserId, tx)
     if (!isDeepStrictEqual(row.editor, next))
       await tx.update(assistantConversations).set({ editor: next }).where(eq(assistantConversations.id, id))
     return next
@@ -135,7 +136,7 @@ async function lockedEditor(
 }
 export async function syncAssistantEditor(id: string, actor: Extract<Actor, { userId: string }>, value: unknown) {
   const { acknowledgedProposalId, ...input } = assistantEditorSyncSchema.parse(value)
-  await adapters[input.kind].authorize(actor.identity, input.target)
+  await adapters[input.kind].authorize(actor.identity, input.target, db)
   return lockedEditor(id, actor, async (current) => {
     if (current?.closed) throw new HTTPException(409, { message: 'This editor is closed' })
     if (current && (!isDeepStrictEqual(input.target, current.target) || input.kind !== current.kind))
@@ -161,10 +162,12 @@ export async function syncAssistantEditor(id: string, actor: Extract<Actor, { us
 }
 export async function readAssistantEditor(id: string, actor: Actor) {
   let canReadAgentTypes = false
-  const state = await lockedEditor(id, actor, async (state, owner) => {
+  const state = await lockedEditor(id, actor, async (state, owner, tx) => {
     canReadAgentTypes = await hasPermission(
       'identity' in actor ? actor.identity : { type: 'user', userId: owner },
-      'agent-types:read'
+      'agent-types:read',
+      undefined,
+      tx
     )
     if (!state || state.closed) throw new HTTPException(404, { message: 'This page editor is no longer open' })
     return 'userId' in actor && (!state.expiresAt || Date.parse(state.expiresAt) < Date.now() + 240_000)
@@ -192,7 +195,7 @@ export async function readAssistantEditor(id: string, actor: Actor) {
 }
 export async function proposeAssistantEditor(id: string, actor: Actor, value: unknown) {
   const input = assistantEditorProposalSchema.parse(value)
-  return lockedEditor(id, actor, async (state) => {
+  return lockedEditor(id, actor, async (state, _owner, tx) => {
     if (!state || state.closed) throw new HTTPException(404, { message: 'This page editor is no longer open' })
     if (input.baseRevision !== state.revision)
       throw new HTTPException(409, {
@@ -231,7 +234,8 @@ export async function proposeAssistantEditor(id: string, actor: Actor, value: un
           ? adapter.applyOperations(state.document, input.operations)
           : input.documentJson
             ? JSON.parse(input.documentJson)
-            : state.document
+            : state.document,
+        tx
       )
     } catch (error) {
       throw new HTTPException(400, {

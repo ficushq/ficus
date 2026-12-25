@@ -107,9 +107,11 @@ export async function workflowGateFallbackFor(
   }
 }
 
-export async function isWorkflowReviewer(userId: string, squadId: string) {
-  const [person] = await db.select({ disabledAt: users.disabledAt }).from(users).where(eq(users.id, userId))
+export async function isWorkflowReviewer(userId: string, squadId: string, store: Pick<typeof db, 'select'> = db) {
+  const [person] = await store.select({ disabledAt: users.disabledAt }).from(users).where(eq(users.id, userId))
   return (
-    !!person && !person.disabledAt && (await hasPermission({ type: 'user', userId }, 'workstreams:review', squadId))
+    !!person &&
+    !person.disabledAt &&
+    (await hasPermission({ type: 'user', userId }, 'workstreams:review', squadId, store))
   )
 }

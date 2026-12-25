@@ -67,7 +67,7 @@ import { AGENT_TOKEN_PREFIX } from '../services/auth/token-prefixes'
 import * as pendingDelivery from '../services/agent/pending-delivery'
 import { maintenanceStore } from '../services/maintenance/store'
 import { decodeMessageCursor, encodeMessageCursor, InvalidMessageCursorError } from '../services/agent/message-cursor'
-import { logMessageSearch, messageSearchCondition } from '../services/agent/message-search'
+import { listSearchStatement, logMessageSearch, messageSearchCondition } from '../services/agent/message-search'
 import * as lifecycle from '../services/agent/lifecycle'
 import { withoutDelta } from '../services/execution/usage-delta'
 import { mapMessage } from './message-mapper'
@@ -249,6 +249,8 @@ export interface ListMessagesOptions {
   search?: string
   /** Where `search` looks: message text (default), tool calls and results, or both. */
   searchIn?: MessageSearchScope
+  /** Test seam: how long each statement may run when `search` is set. */
+  searchTimeoutMs?: number
   /** Include rows an edit of the latest message replaced. They are hidden from history by default. */
   includeReplaced?: boolean
   /** Skip the totalCount query on the first page (totalCount is then 0, as on later pages). */
@@ -533,15 +535,17 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
    *   relations stay reachable through the lazy `getSquad()`/`getAgentType()`
    *   getters, they are just not prefetched. Request paths must keep the
    *   default — the eager load is what makes their serialization cheap.
+   * @param options.tx - Read through this open transaction, without its relations
+   *   (they load through the pool, which a transaction must not ask for).
    * @returns The agent or null if not found.
    * @throws An error if the agent ID is ambiguous (prefix with multiple matches).
    */
-  static async find(id: string, options: { eager?: boolean } = {}): Promise<Agent | null> {
-    const row = await findAgentRow(id)
+  static async find(id: string, options: { eager?: boolean; tx?: DbTransaction } = {}): Promise<Agent | null> {
+    const row = await findAgentRow(id, options.tx)
     if (!row) return null
 
     const agent = new Agent(row)
-    if (options.eager !== false) await agent.eagerLoadRelations()
+    if (options.eager !== false && !options.tx) await agent.eagerLoadRelations()
     return agent
   }
 
@@ -551,7 +555,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
    * @returns The agent.
    * @throws An error if the agent is not found.
    */
-  static async mustFind(id: string, options: { eager?: boolean } = {}): Promise<Agent> {
+  static async mustFind(id: string, options: { eager?: boolean; tx?: DbTransaction } = {}): Promise<Agent> {
     const agent = await this.find(id, options)
     if (!agent) throw new Error(`Agent ${id} not found`)
     return agent
@@ -961,12 +965,12 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
    * Missing, terminated, cyclic, or cross-squad ancestry fails closed before
    * callers can touch an inherited filesystem.
    */
-  async resolveLiveSandboxOwner(): Promise<Agent> {
+  async resolveLiveSandboxOwner(tx?: DbTransaction): Promise<Agent> {
     const expectedSquadId = this.squadId
     const seen = new Set<string>()
     // Descendant inheritance must use an authoritative subject row so a stale
     // pre-termination runner cannot touch its former parent's sandbox.
-    const authoritativeSubject = this.parentAgentId ? await Agent.find(this.id) : this
+    const authoritativeSubject = this.parentAgentId ? await Agent.find(this.id, { tx }) : this
     if (!authoritativeSubject) throw new Error(`Invalid sandbox ancestry for agent ${this.id}`)
     let current: Agent = authoritativeSubject
 
@@ -979,7 +983,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         throw new Error(`Invalid sandbox ancestry for agent ${this.id}`)
       }
       if (!current.parentAgentId) return current
-      const parent = await Agent.find(current.parentAgentId)
+      const parent = await Agent.find(current.parentAgentId, { tx })
       if (!parent) throw new Error(`Invalid sandbox ancestry for agent ${this.id}`)
       current = parent
     }
@@ -989,8 +993,8 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
    * Get the agent's runtime sandbox ID. Subagents inherit the fully validated
    * live root owner's sandbox.
    */
-  async getSandboxId(): Promise<string> {
-    const owner = await this.resolveLiveSandboxOwner()
+  async getSandboxId(tx?: DbTransaction): Promise<string> {
+    const owner = await this.resolveLiveSandboxOwner(tx)
     // Consultant conversations share one light runtime per squad.
     if (owner.agentTypeId === 'consultant' && owner.squadId) return consultantSandboxId(owner.squadId)
     // A user's system-managers share one light sandbox + /private, scoped per
@@ -1149,24 +1153,28 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         )!
       )
 
-    // Build query
-    let query = db
-      .select()
-      .from(messages)
-      .where(and(...conditions))
-      .orderBy(desc(messages.createdAt), desc(messages.enqueueOrder))
-      .$dynamic()
+    // A search filter is unindexed matching, so its statements may hold a connection only for a bounded time.
+    const read = <T>(run: (executor: Pick<typeof db, 'select'>) => Promise<T>): Promise<T> =>
+      options?.search ? listSearchStatement(run, options.searchTimeoutMs) : run(db)
 
-    // Apply limit+1 to detect hasMore, or fetch all if no limit
     const limit = options?.limit
-    if (limit !== undefined) {
-      query = query.limit(limit + 1)
-    }
-    if (options?.offset) {
-      query = query.offset(options.offset)
-    }
+    const results = await read(async (executor) => {
+      let query = executor
+        .select()
+        .from(messages)
+        .where(and(...conditions))
+        .orderBy(desc(messages.createdAt), desc(messages.enqueueOrder))
+        .$dynamic()
 
-    const results = await query
+      // Apply limit+1 to detect hasMore, or fetch all if no limit
+      if (limit !== undefined) {
+        query = query.limit(limit + 1)
+      }
+      if (options?.offset) {
+        query = query.offset(options.offset)
+      }
+      return query
+    })
 
     const hasMore = limit !== undefined && results.length > limit
     const pageMessages = hasMore ? results.slice(0, limit) : results
@@ -1175,15 +1183,17 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
     // the messages matching the active filters (role, time range, search), not the whole conversation.
     let totalCount = 0
     if (!options?.cursor && !options?.beforeId && !options?.offset && !options?.skipCount) {
-      const [countResult] = await db
-        .select({ count: sql<number>`count(*)::int` })
-        .from(messages)
-        .where(and(...filterConditions))
+      const [countResult] = await read(async (executor) =>
+        executor
+          .select({ count: sql<number>`count(*)::int` })
+          .from(messages)
+          .where(and(...filterConditions))
+      )
       totalCount = countResult?.count ?? 0
     }
     if (options?.search)
       logMessageSearch({
-        agentId: this.id,
+        target: `agent ${this.id}`,
         via: 'list',
         scope: options.searchIn ?? 'text',
         durationMs: performance.now() - startedAt,
@@ -1270,7 +1280,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
     const attachmentIds = [...new Set(references.map(({ id }) => id))]
     let attachmentRows: (typeof agentFileAttachments.$inferSelect)[] = []
     if (attachmentIds.length) {
-      const scope = await resolveAttachmentScope(this)
+      const scope = await resolveAttachmentScope(this, tx)
       attachmentRows = await tx
         .select()
         .from(agentFileAttachments)

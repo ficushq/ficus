@@ -30,7 +30,7 @@ import {
   inGitHubCandidate,
 } from './feedback-pass'
 import { readOutputEvent } from './feedback-pass-read'
-import { lockGitHubTrustAuthority } from './trust-authority-lock'
+import { gitHubAuthorityTransaction, lockGitHubTrustAuthority } from './trust-authority-lock'
 import { GITHUB_FRESHNESS_UNBOUND, hasGitHubFreshnessBinding } from './feedback-freshness-binding'
 import { observeUnfilteredGitHubFeedback } from './feedback-unfiltered'
 import { isGitHubAuthorFilterEnabled, isUnfilteredGitHubEvent } from './author-filter'
@@ -159,7 +159,7 @@ async function prepareUnfilteredGitHubOutput(
     if (!(await observeUnfilteredGitHubFeedback(input))) return settle(GITHUB_FRESHNESS_UNBOUND)
     if (await isUnfilteredGitHubEvent(db, input)) return { kind: 'ready', event: input }
     const afterCommit: Array<() => void> = []
-    const factual = await db.transaction(async (tx) => {
+    const factual = await gitHubAuthorityTransaction(async (tx) => {
       await lockGitHubOutputAuthority(tx, input)
       return preserveRawGitHubActionFacts(tx, input.id, afterCommit)
     })
@@ -409,7 +409,7 @@ async function prepareGitHubOutputInPass(
     // adoption must defer, not recursively exceed that budget; the next pass checks its own proof.
     return options.reverifyAdopted === false ? DEFER : prepareGitHubOutputOutcome(effect)
   }
-  return db.transaction(async (tx): Promise<GitHubOutputPreparation> => {
+  return gitHubAuthorityTransaction(async (tx): Promise<GitHubOutputPreparation> => {
     await lockGitHubTrustAuthority(tx)
     const [lockedProof] = await tx.select().from(githubOutputProofs).where(eq(githubOutputProofs.eventId, effect.id))
     if (lockedProof && lockedProof.sourceEventId !== source.id) return DEFER

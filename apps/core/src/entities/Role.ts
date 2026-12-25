@@ -103,8 +103,8 @@ export class Role {
     return row ? new Role(row) : null
   }
 
-  static async findBySlug(slug: string): Promise<Role | null> {
-    const [row] = await db.select().from(roles).where(eq(roles.slug, slug))
+  static async findBySlug(slug: string, executor: typeof db | DbTx = db): Promise<Role | null> {
+    const [row] = await executor.select().from(roles).where(eq(roles.slug, slug))
     return row ? new Role(row) : null
   }
 

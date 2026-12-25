@@ -8,12 +8,14 @@ type CatalogPermission = 'workflows:read' | 'workflows:create' | 'workflows:upda
 export async function canAccessWorkflow(
   identity: Identity,
   permission: CatalogPermission,
-  scope: WorkflowScope = { kind: 'instance' }
+  scope: WorkflowScope = { kind: 'instance' },
+  store: Pick<typeof db, 'select'> = db
 ) {
-  return decideScopeAccess(identity, permission, scope, async (squadId) => {
-    const [squad] = await db.select({ id: squads.id }).from(squads).where(eq(squads.id, squadId))
+  const squadExists = async (squadId: string) => {
+    const [squad] = await store.select({ id: squads.id }).from(squads).where(eq(squads.id, squadId))
     return !!squad
-  })
+  }
+  return decideScopeAccess(identity, permission, scope, squadExists, store)
 }
 /**
  * The rows the caller may access under `permission`, in their original order, with the same
@@ -50,22 +52,28 @@ async function decideScopeAccess(
   identity: Identity,
   permission: CatalogPermission,
   scope: WorkflowScope,
-  squadExists: (squadId: string) => Promise<boolean>
+  squadExists: (squadId: string) => Promise<boolean>,
+  store: Pick<typeof db, 'select'> = db
 ) {
   if (scope.kind === 'squad')
-    return (await squadExists(scope.squadId)) && (await hasPermission(identity, permission, scope.squadId))
+    return (await squadExists(scope.squadId)) && (await hasPermission(identity, permission, scope.squadId, store))
   if (scope.kind === 'user') {
     if (identity.type !== 'user' || identity.userId !== scope.userId) return false
-    const [user] = await db.select({ id: users.id }).from(users).where(eq(users.id, scope.userId))
-    return !!user && (await hasPermission(identity, permission))
+    const [user] = await store.select({ id: users.id }).from(users).where(eq(users.id, scope.userId))
+    return !!user && (await hasPermission(identity, permission, undefined, store))
   }
   // A squad manager's catalog-write grant applies only inside its own squad.
   if (permission !== 'workflows:read' && identity.type === 'agent' && identity.squadId) return false
-  return hasPermission(identity, permission)
+  return hasPermission(identity, permission, undefined, store)
 }
-export async function authorizeWorkflow(identity: Identity, permission: CatalogPermission, id: string) {
-  const [row] = await db.select().from(workflows).where(eq(workflows.id, id))
-  if (!row || !(await canAccessWorkflow(identity, permission, row.scope)))
+export async function authorizeWorkflow(
+  identity: Identity,
+  permission: CatalogPermission,
+  id: string,
+  store: Pick<typeof db, 'select'> = db
+) {
+  const [row] = await store.select().from(workflows).where(eq(workflows.id, id))
+  if (!row || !(await canAccessWorkflow(identity, permission, row.scope, store)))
     throw new WorkflowError('Workflow not found or not accessible', 404)
   return row
 }

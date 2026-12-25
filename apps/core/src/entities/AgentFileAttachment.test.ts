@@ -91,6 +91,30 @@ describe('AgentFileAttachment', () => {
     await expect(create(new TextEncoder().encode('different'))).rejects.toThrow('ATTACHMENT_ID_CONFLICT')
   })
 
+  test('accepts a message that references a file through its own transaction, for a child agent too', async () => {
+    const attachment = await create()
+    const [child] = await db
+      .insert(agents)
+      .values({ agentTypeId: 'engineer', parentAgentId: agentId })
+      .returning({ id: agents.id })
+    try {
+      for (const id of [agentId, child!.id]) {
+        const agent = (await Agent.find(id))!
+        const message = await db.transaction((tx) =>
+          agent.recordMessageInTransaction(tx, { role: 'human', content: `read @${attachment.privatePath}` })
+        )
+        const links = await db
+          .select()
+          .from(messageAgentFileAttachments)
+          .where(eq(messageAgentFileAttachments.messageId, message.id))
+        expect(links.map((link) => link.attachmentId)).toEqual([ATTACHMENT_ID])
+      }
+    } finally {
+      await db.delete(messages).where(eq(messages.agentId, child!.id))
+      await db.delete(agents).where(eq(agents.id, child!.id))
+    }
+  })
+
   test('serializes concurrent identical and conflicting creates', async () => {
     const input = {
       id: crypto.randomUUID(),

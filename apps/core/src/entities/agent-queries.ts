@@ -327,8 +327,8 @@ export async function validateModelOverrides(input: {
 }
 
 /** Row-level select behind Agent.find (no construction/eager-load). */
-export async function findAgentRow(id: string): Promise<AgentRow | null> {
-  const agentRows = await db
+export async function findAgentRow(id: string, executor: DbTx | typeof db = db): Promise<AgentRow | null> {
+  const agentRows = await executor
     .select(agentSelectColumns)
     .from(agents)
     .where(id.length < 36 ? uuidPrefixCondition(agents.id, id) : eq(agents.id, id))

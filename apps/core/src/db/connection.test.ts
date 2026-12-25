@@ -13,6 +13,7 @@ import {
   withDedicatedConnectionSlot,
 } from './connection'
 import type postgres from 'postgres'
+import type { StalledTurn } from './pool-activity'
 import { RDS_CA_PATH, resolveDatabaseTls } from './tls'
 
 // Never connects — postgres.js is lazy, so constructing against an unreachable
@@ -663,6 +664,96 @@ describe('pool liveness watchdog (createResilientClient)', () => {
     const { client, clearInterval } = setup()
     await (client as unknown as { end(): Promise<void> }).end()
     expect(clearInterval).toHaveBeenCalledTimes(1)
+  })
+
+  // A fake of what PoolActivity tells the watchdog, on the same clock as the probes.
+  const fakeActivity = () => {
+    const state = { answeredAt: 0, silentConnection: false, now: 0, replaced: 0 }
+    return {
+      state,
+      silentForMs: () => state.now - state.answeredAt,
+      hasSilentConnection: () => state.silentConnection,
+      stalledTurns: () => [] as StalledTurn[],
+      poolReplaced: () => {
+        state.replaced++
+        state.answeredAt = state.now
+      },
+      describe: () => '4 on a connection',
+    }
+  }
+  // Probe n starts at (n - 1) * 100 and fails at its 50 ms deadline.
+  const failProbeAt = async (
+    h: ReturnType<typeof setup>,
+    activity: ReturnType<typeof fakeActivity>,
+    startedAt: number
+  ) => {
+    activity.state.now = startedAt + 50
+    h.setNow(startedAt + 50)
+    await h.failProbe()
+  }
+
+  test('a full pool that keeps answering is never recreated, however long its probes fail', async () => {
+    const activity = fakeActivity()
+    const h = setup({ activity })
+    for (let start = 0; start < 5_000; start += 100) {
+      activity.state.answeredAt = start + 10
+      await failProbeAt(h, activity, start)
+    }
+    expect(h.built).toHaveLength(1)
+    expect(h.built[0].end).not.toHaveBeenCalled()
+    h.stop()
+  })
+
+  test('a silent pool is destroyed after the same three probes as without activity', async () => {
+    const activity = fakeActivity()
+    const h = setup({ activity })
+    for (const start of [0, 100, 200]) await failProbeAt(h, activity, start)
+    expect(h.built[0].end).toHaveBeenCalledTimes(1)
+    expect(h.built[0].end).toHaveBeenCalledWith({ timeout: 0 })
+    expect(h.currentId()).toBe(2)
+    expect(activity.state.replaced).toBe(1)
+    h.stop()
+  })
+
+  test('a report that fails does not stop the recovery', async () => {
+    const activity = fakeActivity()
+    activity.describe = () => {
+      throw new Error('report failed')
+    }
+    const h = setup({ activity })
+    for (const start of [0, 100, 200]) await failProbeAt(h, activity, start)
+    expect(h.currentId()).toBe(2)
+    h.stop()
+  })
+
+  test('a pool that was full for a long time and then dies is recreated within three probes', async () => {
+    const activity = fakeActivity()
+    const h = setup({ activity })
+    for (let start = 0; start <= 2_000; start += 100) {
+      activity.state.answeredAt = start + 10
+      await failProbeAt(h, activity, start)
+    }
+    // The last answer was at 2010.
+    await failProbeAt(h, activity, 2_100)
+    expect(h.built).toHaveLength(1)
+    await failProbeAt(h, activity, 2_200)
+    expect(h.built[0].end).toHaveBeenCalledWith({ timeout: 0 })
+    expect(h.currentId()).toBe(2)
+    h.stop()
+  })
+
+  test('a full pool with one silent connection is replaced, and its running work gets time to finish', async () => {
+    const activity = fakeActivity()
+    activity.state.silentConnection = true
+    const h = setup({ activity })
+    for (const start of [0, 100, 200]) {
+      activity.state.answeredAt = start + 10
+      await failProbeAt(h, activity, start)
+    }
+    expect(h.built[0].end).toHaveBeenCalledTimes(1)
+    expect(h.built[0].end).toHaveBeenCalledWith({ timeout: 60 })
+    expect(h.currentId()).toBe(2)
+    h.stop()
   })
 
   test('exponential backoff prevents swap thrash against a genuinely-down DB', async () => {

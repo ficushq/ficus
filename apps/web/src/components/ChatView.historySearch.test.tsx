@@ -200,6 +200,14 @@ describe('ChatView history search', () => {
     expect(document.querySelector('[data-testid="chat-history-search"]')).not.toBeNull()
   })
 
+  test('keeps searching older messages when a page ran out of time without a match', async () => {
+    const { search, openAndSearch, document } = await render(10, { results: [result('old', 3)], nextCursor: null })
+    search.mockResolvedValueOnce({ results: [], nextCursor: 'older', searchedBackTo: '2026-11-01T00:00:00.000Z' })
+    await openAndSearch('deploy')
+    expect(search.mock.calls.map(([, params]) => params.cursor)).toEqual([undefined, 'older'])
+    expect(document.querySelectorAll('[role="option"]')).toHaveLength(1)
+  })
+
   test('says a result is too far back instead of loading thousands of messages', async () => {
     const { dom, document, wait, openAndSearch } = await render(10, {
       results: [result('ancient', 6000)],

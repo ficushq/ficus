@@ -2,9 +2,10 @@ import { join } from 'path'
 import { tmpdir } from 'os'
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'fs'
-import { beforeEach, mock } from 'bun:test'
+import { afterEach, beforeEach, mock } from 'bun:test'
 import { sesSendMock } from './test-utils/ses-mock'
-import { registerTestDatabase } from './db/test-readiness'
+import { registerNestedPoolUseCheck, registerTestDatabase } from './db/test-readiness'
+import { NestedPoolUseError } from './db/pool-activity'
 import { lazyTestDatabase } from './test-utils/lazy-test-database'
 
 // Give the whole run its own Ficus home so no test can write into the developer's
@@ -132,3 +133,17 @@ registerTestDatabase(
     }
   })
 )
+
+// Work inside a pool transaction must use that transaction. A query that asks the pool for a second
+// connection is refused, and the test fails even when the code under test swallowed the error.
+let nestedPoolUses: NestedPoolUseError[] = []
+registerNestedPoolUseCheck((use) => {
+  const error = new NestedPoolUseError(use)
+  nestedPoolUses.push(error)
+  throw error
+})
+afterEach(() => {
+  const [first] = nestedPoolUses
+  nestedPoolUses = []
+  if (first) throw first
+})

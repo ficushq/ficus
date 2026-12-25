@@ -38,10 +38,11 @@ import { getProxyWorkerSSE } from '../services/streaming/sse-proxy'
 import { Agent, AgentTargetUnavailableError, ListMessagesOptions } from '../entities/Agent'
 import { listAgentSummaryRows } from '../entities/agent-queries'
 import { and, eq } from 'drizzle-orm'
-import { db, agentExtraScopes, sandboxProvisionRecoveries, recoveryEpisodes } from '../db'
+import { db, type DbTx, agentExtraScopes, sandboxProvisionRecoveries, recoveryEpisodes } from '../db'
 import { AmbiguousPrefixError } from '../db/prefix-match'
 import { InvalidMessageCursorError } from '../services/agent/message-cursor'
 import { searchAgentMessages } from '../services/agent/message-search'
+import { withMessageSearchLimit } from '../services/agent/message-search-limit'
 import {
   getSandboxManager,
   isHostRuntime,
@@ -303,10 +304,10 @@ export const agentsRouter = new Hono()
         if (!action.canRespond) return c.json({ error: 'Forbidden', code: 'action_forbidden' }, 403)
       }
 
-      const authorizeCurrentTarget = (target: { ownerUserId: string | null; squadId: string | null }) =>
+      const authorizeCurrentTarget = (target: { ownerUserId: string | null; squadId: string | null }, tx: DbTx) =>
         identity.type === 'user' && target.ownerUserId === identity.userId
           ? Promise.resolve(true)
-          : hasPermission(identity, 'agents:run', target.squadId ?? undefined)
+          : hasPermission(identity, 'agents:run', target.squadId ?? undefined, tx)
       const resumedActionIds: string[] = []
       const staleActionIds: string[] = []
       // Resumed on a parked work stream: the turn waits for admission.
@@ -334,10 +335,10 @@ export const agentsRouter = new Hono()
     let resumed = 0
     let held = 0
     for (const agent of halted) {
-      const outcome = await resumeHaltedAgentAuthoritatively(agent.id, (target) =>
+      const outcome = await resumeHaltedAgentAuthoritatively(agent.id, (target, tx) =>
         identity.type === 'user' && target.ownerUserId === identity.userId
           ? Promise.resolve(true)
-          : hasPermission(identity, 'agents:run', target.squadId ?? undefined)
+          : hasPermission(identity, 'agents:run', target.squadId ?? undefined, tx)
       )
       if (outcome === 'resumed' || outcome === 'resumed-held') resumed++
       if (outcome === 'resumed-held') held++
@@ -883,10 +884,10 @@ export const agentsRouter = new Hono()
       if (!agent) return c.json({ error: 'Agent not found' }, 404)
       const identity = c.get('identity') as Identity | undefined
       if (!identity) return c.json({ error: 'Unauthorized' }, 401)
-      const outcome = await resumeHaltedAgentAuthoritatively(agent.id, (target) =>
+      const outcome = await resumeHaltedAgentAuthoritatively(agent.id, (target, tx) =>
         identity.type === 'user' && target.ownerUserId === identity.userId
           ? Promise.resolve(true)
-          : hasPermission(identity, 'agents:run', target.squadId ?? undefined)
+          : hasPermission(identity, 'agents:run', target.squadId ?? undefined, tx)
       )
       if (outcome === 'forbidden') return c.json({ error: 'Forbidden', code: 'action_forbidden' }, 403)
       if (outcome === 'resumed-held')
@@ -1047,9 +1048,13 @@ export const agentsRouter = new Hono()
     if (role === 'human' || role === 'assistant') options.role = role
 
     try {
-      const result = await agent.listMessages(options)
-      const visible = withVisibleReplySuggestions(result.messages, replySuggestionsEnabled())
-      return c.json({ ...result, messages: await withChatQueueState(agent.id, visible) })
+      const list = async () => {
+        const result = await agent.listMessages(options)
+        const visible = withVisibleReplySuggestions(result.messages, replySuggestionsEnabled())
+        return c.json({ ...result, messages: await withChatQueueState(agent.id, visible) })
+      }
+      // A search filter costs what a search does, so it counts against the same limit.
+      return options.search ? await withMessageSearchLimit(c, list) : await list()
     } catch (error) {
       if (error instanceof InvalidMessageCursorError)
         return c.json({ error: 'Invalid cursor', code: 'MESSAGES_CURSOR_INVALID' }, 400)
@@ -1063,7 +1068,9 @@ export const agentsRouter = new Hono()
     const agent = await Agent.find(c.req.param('id'))
     if (!agent) return c.json({ error: 'Agent not found' }, 404)
     try {
-      return c.json(await searchAgentMessages(agent.id, c.req.valid('query')))
+      return await withMessageSearchLimit(c, async () =>
+        c.json(await searchAgentMessages(agent.id, c.req.valid('query')))
+      )
     } catch (error) {
       if (error instanceof InvalidMessageCursorError)
         return c.json({ error: 'Invalid cursor', code: 'MESSAGES_CURSOR_INVALID' }, 400)

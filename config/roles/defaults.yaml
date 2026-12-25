@@ -184,7 +184,7 @@ roles:
     readOnly: true
     appliesTo: agent
     permissions:
-      - chat:read # search agent messages within the manager's own squad
+      - chat:read
       - chat:send
       - workstreams:create
       - workstreams:read
