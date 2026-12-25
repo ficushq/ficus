@@ -50,6 +50,18 @@ decides by what the pool answered meanwhile:
 | Answers keep arriving                                | The pool is only full: it is kept, and reported at most once a minute         |
 | Answers arrive, but one connection has none for 30 s | New work goes to a new pool; the old one gets 60 s to finish what it is doing |
 
+While the old pool finishes, its connections exist beside the new ones. When one process does this on a host
+without a pooler, the peak can reach 17 for up to 60 seconds (three pools of 4, 4 dedicated, 1 liveness), one over the
+hosted role limit of 16. It takes every connection in use at once; the one too many is refused and
+tried again. Behind a pooler the server connections stay within the pooler's limits.
+
+Transactions that a lock lets run only one at a time, such as those under the GitHub authority lock,
+wait their turn in the process without a connection (`transactionInTurn`). A hang of the one in front
+would never fill the pool, so the watchdog also looks at the queue: when that transaction has had no
+answer for 25 s while others wait, its connection is closed, it fails, and the next one runs. That is
+at most 35 s after the last answer. The rest of the pool is not touched, unless even its `begin` got no
+answer: then the pool is rebuilt. Keep such transactions free of provider calls and long statements.
+
 Each of these logs what every connection is doing: the query's keyword and table, or the functions that
 opened the transaction, its age, and how many callers wait. It never logs parameters or results. Behind
 a pooler, a caller that waits for one of the pooler's server connections counts as waiting when it

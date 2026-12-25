@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import type postgres from 'postgres'
+import { KeyedSerialQueue } from '../lib/infra/inflight'
 
 /**
  * What the main pool is doing: one record per query and per transaction from the moment a
@@ -13,11 +14,29 @@ import type postgres from 'postgres'
  * 2. **Diagnosis.** {@link PoolActivity.describe} says what holds each connection and who waits.
  * 3. **Full or dead.** The liveness watchdog asks when the pool last answered anything.
  *
+ * It also runs transactions that must take turns ({@link PoolActivity.inTurn}), because callers that
+ * queue outside the pool are invisible to a check that looks at the pool alone.
+ *
  * Nothing here keeps or prints parameters or results. A query is named by its first keyword and
  * its first table or function, a transaction by the functions that opened it.
  */
 
-type Outstanding = { text: string; since: number }
+/** The part of a postgres.js query that names its connection, set once it is on one (postgres 4.x, src/pool.js). */
+type SentQuery = { readonly connection?: { destroy?(error: Error): void } }
+
+type Outstanding = { text: string; since: number; query: SentQuery }
+
+/** One caller's turn in a queue: where it joined, and the transaction it opened. */
+type Turn = { joined: Error; operation?: PoolOperation }
+
+type TurnQueue = { waiting: Set<{ since: number }>; current?: Turn }
+
+/** A transaction that has had no answer while callers queue behind it. */
+export type StalledTurn = {
+  message: string
+  /** Close its connection, which fails it and lets the next caller run. False when it has none that is known. */
+  end(): boolean
+}
 
 export class PoolOperation {
   readonly startedAt: number
@@ -29,6 +48,8 @@ export class PoolOperation {
   /** When the server last answered a statement of this transaction. */
   answeredAt: number | undefined
   readonly statements = new Set<Outstanding>()
+  /** The connection of the last statement that was answered. */
+  connection: SentQuery['connection']
 
   constructor(
     readonly kind: 'query' | 'transaction',
@@ -75,6 +96,9 @@ export class PoolActivity {
   readonly #onNestedUse: ((use: NestedPoolUse) => void) | undefined
   readonly #operations = new Set<PoolOperation>()
   readonly #open = new AsyncLocalStorage<{ operation: PoolOperation; open: boolean }>()
+  readonly #turns = new KeyedSerialQueue()
+  readonly #turnQueues = new Map<string, TurnQueue>()
+  readonly #turn = new AsyncLocalStorage<Turn>()
   #generation = 0
   #answeredAt: number
 
@@ -121,6 +145,54 @@ export class PoolActivity {
     return context.operation
   }
 
+  /**
+   * Run `work`, which opens one transaction, after every earlier caller of the same queue. The callers
+   * wait here without a connection, so the pool can look healthy while the transaction in front hangs:
+   * the watchdog asks for {@link stalledTurns} to find that.
+   */
+  async inTurn<T>(name: string, work: () => Promise<T>): Promise<T> {
+    // The transaction ahead may need the connection this caller already holds.
+    this.checkNestedUse(() => `a turn in the ${name} queue`)
+    const queue = this.#turnQueues.get(name) ?? { waiting: new Set() }
+    this.#turnQueues.set(name, queue)
+    // Taken here: once the caller has waited, the stack no longer says who it was.
+    const joined = new Error('joined the queue')
+    const waiting = { since: this.#now() }
+    queue.waiting.add(waiting)
+    return this.#turns.run(name, async () => {
+      queue.waiting.delete(waiting)
+      const turn: Turn = { joined }
+      queue.current = turn
+      try {
+        return await this.#turn.run(turn, work)
+      } finally {
+        queue.current = undefined
+        if (!queue.waiting.size) this.#turnQueues.delete(name)
+      }
+    })
+  }
+
+  /** The transactions that have had no answer for `ms` while other callers wait for their turn. */
+  stalledTurns(ms: number): StalledTurn[] {
+    const now = this.#now()
+    return [...this.#turnQueues].flatMap(([name, { waiting, current }]) => {
+      const operation = current?.operation
+      if (!waiting.size || !operation || !this.#operations.has(operation) || now - operation.silentSince < ms) return []
+      return {
+        message:
+          `${operation.label} has had no answer for ${((now - operation.silentSince) / 1000).toFixed(1)}s ` +
+          `while ${waiting.size} waited in the ${name} queue`,
+        end: () => {
+          const [statement] = operation.statements
+          const connection = statement?.query.connection ?? operation.connection
+          if (!connection?.destroy) return false
+          connection.destroy(new Error('closed: no answer while other transactions waited for their turn'))
+          return true
+        },
+      }
+    })
+  }
+
   /** Run `work`, and all it starts, as a caller that has no transaction open. */
   runOutsideTransaction<T>(work: () => T): T {
     return this.#open.exit(work)
@@ -135,7 +207,12 @@ export class PoolActivity {
   /** @internal */
   startTransaction(opened: Error): PoolOperation {
     const inside = this.checkNestedUse(() => `transaction ${openedBy(opened)}`)
-    return this.#start(new PoolOperation('transaction', undefined, opened, () => false, this.#context(inside)))
+    const turn = this.#turn.getStore()
+    const first = turn && !turn.operation
+    const context = this.#context(inside)
+    const operation = new PoolOperation('transaction', undefined, first ? turn.joined : opened, () => false, context)
+    if (first) turn.operation = operation
+    return this.#start(operation)
   }
 
   /** @internal Run a transaction's callback, once it has its connection. */
@@ -151,8 +228,8 @@ export class PoolActivity {
   }
 
   /** @internal */
-  startStatement(operation: PoolOperation, text: string): Outstanding {
-    const statement = { text, since: this.#now() }
+  startStatement(operation: PoolOperation, text: string, query: unknown): Outstanding {
+    const statement = { text, since: this.#now(), query: query as SentQuery }
     operation.statements.add(statement)
     return statement
   }
@@ -160,6 +237,7 @@ export class PoolActivity {
   /** @internal */
   finishStatement(operation: PoolOperation, statement: Outstanding, error?: unknown): void {
     operation.statements.delete(statement)
+    operation.connection = statement.query.connection ?? operation.connection
     if (!isServerAnswer(error)) return
     operation.answeredAt = this.#now()
     this.#answered(operation)
@@ -214,6 +292,12 @@ export class PoolActivity {
       [...groups].map(([label, { count, oldest }]) => `  waiting: ${count} × ${label}, longest ${seconds(oldest)}`),
       'kinds of waiting caller'
     )
+    for (const [name, { waiting: turns, current }] of this.#turnQueues) {
+      if (!turns.size) continue
+      const oldest = Math.min(...[...turns].map(({ since }) => since))
+      const holder = current?.operation ? ` behind ${current.operation.label}` : ''
+      lines.push(`  ${name} queue: ${turns.size} waiting without a connection${holder}, longest ${seconds(oldest)}`)
+    }
     return lines.join('\n')
   }
 
@@ -259,10 +343,11 @@ function callers(stack: string): string[] {
     .split('\n')
     .map((line) => /^\s*at (.+)$/.exec(line)?.[1])
     .filter((frame): frame is string => frame !== undefined)
-  // The pool's `begin`, then drizzle's session.transaction and db.transaction.
+  // The pool's `begin`, then drizzle's session.transaction and db.transaction; or the queue's own.
   let first = 0
   frames.forEach((frame, index) => {
-    if (index < 4 && /^(?:async )?(?:\S+\.)?(?:begin|transaction)\b/.test(frame)) first = index + 1
+    if (index < 4 && /^(?:async )?(?:\S+\.)?(?:begin|transaction|inTurn|transactionInTurn)\b/.test(frame))
+      first = index + 1
   })
   return frames.slice(first)
 }
@@ -271,7 +356,7 @@ function callers(stack: string): string[] {
 function openedBy(opened: Error | undefined): string {
   const places = callers(opened?.stack ?? '')
     .filter((frame) => !/node_modules|\bnative\b|\(unknown\b|<anonymous>$/.test(frame))
-    .slice(0, 2)
+    .slice(0, 3)
     .map((frame) =>
       frame
         .replace(/^async /, '')
@@ -329,7 +414,7 @@ function withTransactionActivity(sql: postgres.Sql, activity: PoolActivity, oper
       if (prop === 'unsafe')
         return (...args: unknown[]) => {
           const query = method(...args)
-          const statement = activity.startStatement(operation, String(args[0]))
+          const statement = activity.startStatement(operation, String(args[0]), query)
           observe(query, (error) => activity.finishStatement(operation, statement, error))
           return query
         }

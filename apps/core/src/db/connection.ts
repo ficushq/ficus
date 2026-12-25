@@ -249,7 +249,7 @@ export interface ResilientClientOptions {
   /** Constructs a fresh postgres.js instance. Called once at boot and again on every swap. */
   build: () => postgres.Sql
   /** What the pool is doing, to tell a full pool from a dead one and to say so in the log. */
-  activity?: Pick<PoolActivity, 'silentForMs' | 'hasSilentConnection' | 'poolReplaced' | 'describe'>
+  activity?: Pick<PoolActivity, 'silentForMs' | 'hasSilentConnection' | 'stalledTurns' | 'poolReplaced' | 'describe'>
   /** Liveness probe cadence. Default: `DATABASE_HEALTHCHECK_INTERVAL_MS` (10s). */
   intervalMs?: number
   /** Per-probe timeout before it counts as a failure. Default 5s. */
@@ -288,6 +288,10 @@ export interface ResilientClientOptions {
  * - **Full**: answers keep arriving, so waiting callers are being served. It is left alone.
  * - **Full, with a connection silent for the whole time**: that connection may be dead while others
  *   work. New work goes to a new pool at once, and the old one gets a grace period to finish.
+ *
+ * One hang never fills the pool: callers that take turns (`PoolActivity.inTurn`) wait without a
+ * connection behind a transaction that gets no answer. So each round also ends such a transaction,
+ * after the same time.
  *
  * The returned value is the Proxy (typed as `postgres.Sql`). It additionally
  * carries a non-enumerable `__stopHealthWatchdog()` (reachable only via property
@@ -351,6 +355,26 @@ export function createResilientClient(opts: ResilientClientOptions): postgres.Sq
     }
   }
 
+  /**
+   * End transactions that get no answer while callers queue behind them. The limit is the shortest
+   * time N failed probes take, so the queue moves on as soon as a pool full of waiters used to be
+   * destroyed. Only the silent connection is closed; the rest of the pool keeps working.
+   */
+  function endStalledTurns(): void {
+    const limit = (failuresBeforeSwap - 1) * intervalMs + probeTimeoutMs
+    for (const stalled of activity?.stalledTurns(limit) ?? []) {
+      const detail = report()
+      if (stalled.end()) {
+        log.error(`${stalled.message} — closing its connection${detail}`)
+      } else if (consecutiveFailures === 0 && now() >= nextSwapAllowedAt) {
+        // It never got an answer to its first statement, so its connection is not known. Probes got
+        // one meanwhile, so it is not waiting its turn for a full pool: only a new pool frees it.
+        log.error(`${stalled.message} — recreating the pool${detail}`)
+        swap(0)
+      }
+    }
+  }
+
   function handleUnresponsivePool(): void {
     const t = now()
     const answering = isAnswering()
@@ -369,8 +393,6 @@ export function createResilientClient(opts: ResilientClientOptions): postgres.Sq
     if (answering) log.error(`pool full, with a connection that does not answer — replacing it gradually${report()}`)
     else log.error(`pool unresponsive for ~${approxDownSeconds}s — recreating${report()}`)
     swap(answering ? REPLACED_POOL_GRACE_SECONDS : 0)
-    const backoff = Math.min(baseBackoffMs * 2 ** (swapCount - 1), maxBackoffMs)
-    nextSwapAllowedAt = t + backoff
   }
 
   /** Replace the pool. The old one takes no new work and is destroyed after `graceSeconds`. */
@@ -390,12 +412,14 @@ export function createResilientClient(opts: ResilientClientOptions): postgres.Sq
     activity?.poolReplaced()
     consecutiveFailures = 0
     swapCount++
+    nextSwapAllowedAt = now() + Math.min(baseBackoffMs * 2 ** (swapCount - 1), maxBackoffMs)
   }
 
   async function runProbe(): Promise<void> {
     // Never overlap probes: a single outstanding probe means we never swap while
     // a probe that might yet succeed is in flight.
     if (stopped || probeOutstanding) return
+    endStalledTurns()
     probeOutstanding = true
     const instance = state.current
     try {

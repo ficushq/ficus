@@ -1,6 +1,5 @@
 import { sql } from 'drizzle-orm'
-import { checkPoolUseInTransaction, db, type DbTx } from '../../../db'
-import { KeyedSerialQueue } from '../../../lib/infra/inflight'
+import { db, transactionInTurn, type DbTx } from '../../../db'
 
 /**
  * Serializes infrequent human trust and API RBAC writes, including links whose
@@ -24,8 +23,6 @@ export async function lockGitHubTrustAuthority(tx: DbTx): Promise<void> {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(438, 5)`)
 }
 
-const authorityTransactions = new KeyedSerialQueue()
-
 /**
  * Open a transaction whose first statement takes the authority lock.
  *
@@ -33,12 +30,11 @@ const authorityTransactions = new KeyedSerialQueue()
  * a connection each, and a burst of events then starves every other query of this process and, behind
  * PgBouncer, of the other one too. So they queue here, in order, before they ask for a connection.
  * The queue protects nothing by itself: `run` must still take the lock, which also covers the other
- * process and the transactions that take it later on.
+ * process and the transactions that take it later on. When the one in front gets no answer from the
+ * database, the pool's watchdog ends it (`endStalledTurns` in db/connection.ts).
  */
 export function gitHubAuthorityTransaction<T>(run: (tx: DbTx) => Promise<T>): Promise<T> {
-  // The transaction ahead may need the connection this caller already holds.
-  checkPoolUseInTransaction('a GitHub authority transaction')
-  return authorityTransactions.run('authority', () => db.transaction(run))
+  return transactionInTurn('GitHub authority', run)
 }
 
 /** The same for an event of any integration: only GitHub events take the lock. */

@@ -69,6 +69,14 @@ export function checkPoolUseInTransaction(wanted: string): void {
   poolActivity.checkNestedUse(() => wanted)
 }
 
+/**
+ * Run a transaction after every earlier one of the same queue, waiting without a connection. For
+ * transactions that a database lock lets run only one at a time anyway.
+ */
+export function transactionInTurn<T>(queue: string, run: (tx: DbTx) => Promise<T>): Promise<T> {
+  return poolActivity.inTurn(queue, () => db.transaction(run))
+}
+
 /** Test seam: start `work` outside the open transaction of this async context (test-utils/another-caller.ts). */
 export function runAsAnotherCallerForTest<T>(work: () => T): T {
   return poolActivity.runOutsideTransaction(work)

@@ -13,6 +13,7 @@ import {
   withDedicatedConnectionSlot,
 } from './connection'
 import type postgres from 'postgres'
+import type { StalledTurn } from './pool-activity'
 import { RDS_CA_PATH, resolveDatabaseTls } from './tls'
 
 // Never connects — postgres.js is lazy, so constructing against an unreachable
@@ -672,6 +673,7 @@ describe('pool liveness watchdog (createResilientClient)', () => {
       state,
       silentForMs: () => state.now - state.answeredAt,
       hasSilentConnection: () => state.silentConnection,
+      stalledTurns: () => [] as StalledTurn[],
       poolReplaced: () => {
         state.replaced++
         state.answeredAt = state.now

@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import * as net from 'node:net'
 import { eq, sql } from 'drizzle-orm'
 import { db, withDedicatedDbTransaction } from './index'
 import { createPostgresConnection, createResilientClient, getConnectionString } from './connection'
@@ -250,6 +251,184 @@ describe('replacing a full pool that has a silent connection', () => {
       await client.end({ timeout: 0 })
     }
   })
+})
+
+// Callers that take turns wait without a connection, so a hang of the one in front never fills the
+// pool, and the probes never fail. The watchdog has to look at the queue itself.
+describe('a transaction that hangs while others wait for their turn', () => {
+  /** A pool whose server answers can be withheld: a connection goes silent once it sends `trigger`. */
+  async function withHangingPool(
+    work: (pool: {
+      db: ReturnType<typeof drizzle>
+      activity: PoolActivity
+      inTurn: (
+        run: (tx: Parameters<Parameters<ReturnType<typeof drizzle>['transaction']>[0]>[0]) => Promise<unknown>
+      ) => Promise<unknown>
+      hangOn: (trigger: string) => void
+      /** Run the watchdog's rounds until `done`, as its timer would. */
+      watchUntil: (done: () => boolean) => Promise<void>
+      builds: () => number
+    }) => Promise<void>
+  ) {
+    const database = new URL(getConnectionString())
+    let trigger: string | undefined
+    const sockets = new Set<net.Socket>()
+    const proxy = net.createServer((client) => {
+      const server = net.connect(Number(database.port), database.hostname)
+      let silent = false
+      client.on('data', (data) => {
+        if (trigger && data.includes(trigger)) {
+          silent = true
+          trigger = undefined
+        }
+        server.write(data)
+      })
+      server.on('data', (data) => void (silent || client.write(data)))
+      for (const socket of [client, server]) {
+        sockets.add(socket)
+        const close = () => [client, server].forEach((each) => each.destroy())
+        socket.on('close', close).on('error', close)
+      }
+    })
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve))
+    const target = new URL(database)
+    target.hostname = '127.0.0.1'
+    target.port = String((proxy.address() as net.AddressInfo).port)
+    let builds = 0
+    // What a running instance does with nested use: nothing but a log line.
+    const activity = new PoolActivity({ onNestedUse: logNestedPoolUse(() => {}) })
+    const client = createResilientClient({
+      build: () => {
+        builds++
+        return createPostgresConnection(target.toString(), { max: 4, onnotice: () => {} })
+      },
+      activity,
+      intervalMs: 100,
+      probeTimeoutMs: 1_000,
+      failuresBeforeSwap: 3,
+      scheduleInterval: () => ({}),
+      clearScheduledInterval: () => {},
+    })
+    const pool = drizzle(withPoolActivity(client, activity))
+    try {
+      // Connections that are open and answering, as in a running process.
+      await Promise.all([1, 2, 3, 4].map(() => pool.transaction(async (tx) => tx.execute(sql`select pg_sleep(0.05)`))))
+      await work({
+        db: pool,
+        activity,
+        inTurn: (run) => activity.inTurn('test', () => pool.transaction(run)),
+        hangOn: (text) => (trigger = text),
+        watchUntil: async (done) => {
+          const deadline = Date.now() + 4_000
+          while (!done()) {
+            if (Date.now() > deadline) throw new Error('the queue never moved on')
+            await (client as unknown as { __probeOnce(): Promise<void> }).__probeOnce()
+            await Bun.sleep(20)
+          }
+        },
+        builds: () => builds,
+      })
+    } finally {
+      await client.end({ timeout: 0 })
+      sockets.forEach((socket) => socket.destroy())
+      await new Promise((resolve) => proxy.close(resolve))
+    }
+  }
+  const lock = sql`select pg_advisory_xact_lock(2202, 1)`
+
+  test('is ended alone, reported with its queue, and the callers behind it finish', async () => {
+    await withHangingPool(async ({ db: pool, activity, inTurn, hangOn, watchUntil, builds }) => {
+      const held = Promise.withResolvers<void>()
+      const gate = Promise.withResolvers<void>()
+      const other = pool.transaction(async (tx) => {
+        await gate.promise
+        await tx.execute(sql`select 1`)
+        return 'finished'
+      })
+      hangOn('hang_here')
+      const holder = inTurn(async (tx) => {
+        await tx.execute(lock)
+        held.resolve()
+        await tx.execute(sql`select 1 as hang_here`)
+      }).then(
+        () => 'finished',
+        () => 'failed'
+      )
+      await held.promise
+      let finished = 0
+      const waiting = Array.from({ length: 12 }, () => inTurn((tx) => tx.execute(lock)).then(() => finished++))
+      expect(activity.describe()).toMatch(
+        /test queue: 12 waiting without a connection behind transaction .*db\/pool-activity\.test\.ts:.*longest/
+      )
+      await watchUntil(() => finished === 12)
+      await Promise.all(waiting)
+      expect(await holder).toBe('failed')
+      // The rest of the pool never noticed.
+      gate.resolve()
+      expect(await other).toBe('finished')
+      expect(builds()).toBe(1)
+    })
+  }, 15_000)
+
+  test('is ended by a new pool when even its begin got no answer', async () => {
+    await withHangingPool(async ({ inTurn, hangOn, watchUntil, builds }) => {
+      hangOn('begin')
+      const holder = inTurn((tx) => tx.execute(lock)).then(
+        () => 'finished',
+        () => 'failed'
+      )
+      let finished = 0
+      const waiting = [1, 2, 3].map(() => inTurn((tx) => tx.execute(lock)).then(() => finished++))
+      await watchUntil(() => finished === 3)
+      await Promise.all(waiting)
+      expect(await holder).toBe('failed')
+      expect(builds()).toBe(2)
+    })
+  }, 15_000)
+
+  test('is ended when it waits for its own nested turn', async () => {
+    await withHangingPool(async ({ inTurn, watchUntil }) => {
+      let nested: Promise<unknown> | undefined
+      const outer = inTurn(async (tx) => {
+        await tx.execute(lock)
+        nested = inTurn((inner) => inner.execute(lock)).then(() => 'finished')
+        await nested
+      }).then(
+        () => 'finished',
+        () => 'failed'
+      )
+      let settled: string | undefined
+      void outer.then((outcome) => (settled = outcome))
+      await watchUntil(() => settled !== undefined)
+      expect(settled).toBe('failed')
+      expect(await nested).toBe('finished')
+      expect(await inTurn((tx) => tx.execute(lock))).toBeDefined()
+    })
+  }, 15_000)
+
+  test('is left alone when nobody waits, or when it keeps getting answers', async () => {
+    await withHangingPool(async ({ activity, inTurn, watchUntil }) => {
+      const start = Date.now()
+      const alone = inTurn((tx) => tx.execute(sql`select pg_sleep(1.6)`)).then(() => 'finished')
+      await watchUntil(() => Date.now() - start > 1_500)
+      expect(await alone).toBe('finished')
+
+      const busy = inTurn(async (tx) => {
+        for (let index = 0; index < 16; index++) await tx.execute(sql`select pg_sleep(0.1)`)
+        return 'finished'
+      })
+      const behind = inTurn((tx) => tx.execute(lock))
+      while (!activity.describe().includes('test queue: 1 waiting')) await Bun.sleep(1)
+      let settled = false
+      void busy.then(
+        () => (settled = true),
+        () => (settled = true)
+      )
+      await watchUntil(() => settled)
+      expect(await busy).toBe('finished')
+      await behind
+    })
+  }, 15_000)
 })
 
 describe('the test preload', () => {
