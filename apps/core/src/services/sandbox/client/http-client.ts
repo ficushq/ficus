@@ -164,10 +164,16 @@ export class BashOutcomeUnknownError extends Error {
 
   constructor(
     readonly invocationId: string,
-    readonly failureClass: SandboxTransportKind | 'protocol_truncated',
+    /** `deadline`: Core stopped waiting; the box had not answered long after the command's own limit. */
+    readonly failureClass: SandboxTransportKind | 'protocol_truncated' | 'deadline',
     cause?: unknown
   ) {
-    super('Bash invocation outcome is unknown: the stream ended before an exit code', { cause })
+    super(
+      failureClass === 'deadline'
+        ? "Bash invocation outcome is unknown: no exit code arrived within the command's time limit"
+        : 'Bash invocation outcome is unknown: the stream ended before an exit code',
+      { cause }
+    )
     this.name = 'BashOutcomeUnknownError'
   }
 }

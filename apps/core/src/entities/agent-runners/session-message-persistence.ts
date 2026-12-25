@@ -5,6 +5,7 @@ import type { StreamBuffer } from '../../services/streaming/buffer'
 import { collectedContent, type StreamEventCollector } from '../../services/streaming/events'
 import type { Agent } from '../Agent'
 import { createLogger } from '../../lib/infra/logger'
+import { scheduleTimeout, withDeadline, type Schedule } from '../../lib/infra/deadline'
 import { withoutDelta } from '../../services/execution/usage-delta'
 import { db } from '../../db'
 import { executions, messages } from '../../db/schema'
@@ -15,6 +16,12 @@ import { sessionDeliveryStreamGroup, type SessionDeliveryOwner } from '../../ser
 import { messageEventData } from '../message-event'
 
 const log = createLogger('runner')
+
+/**
+ * How long one save may hold up the ones behind it, and with them the end of the run. Longer than
+ * the pool takes to replace a dead connection, so it only passes a save whose answer never comes.
+ */
+export const PERSISTENCE_TASK_DEADLINE_MS = 2 * 60_000
 
 type PersistedMessageEvent = Extract<AgentSessionEvent, { type: 'session_message_persisted' }>
 
@@ -31,6 +38,8 @@ export interface SessionMessagePersistenceDeps {
   executionId: string
   deliveryOwner: SessionDeliveryOwner
   agent: Pick<Agent, 'id' | 'recordMessage' | 'confirmSessionDelivery' | 'update'>
+  /** Schedules each save's deadline; tests pass their own clock. */
+  schedule?: Schedule
 }
 
 export interface SessionMessagePersistenceBindings {
@@ -115,11 +124,30 @@ export class SessionMessagePersistence {
     return this.turnRowIds.get(this.currentStreamGroupId) ?? []
   }
 
-  /** Every persistence side effect goes through this one serialized chain. */
-  protected enqueue(task: () => Promise<void>): void {
-    this.chain = this.chain.then(task).catch((err) => {
-      log.error(`Failed to handle persisted session message:`, err)
-    })
+  /**
+   * Every persistence side effect goes through this one serialized chain. A task that outlasts its
+   * deadline is given up like a failed one; `current` then tells it not to touch shared state.
+   */
+  protected enqueue(task: (current: () => boolean) => Promise<void>): void {
+    this.chain = this.chain
+      .then(() => this.runBounded(task))
+      .catch((err) => {
+        log.error(`Failed to handle persisted session message:`, err)
+      })
+  }
+
+  private async runBounded(task: (current: () => boolean) => Promise<void>): Promise<void> {
+    let current = true
+    try {
+      await withDeadline(
+        `Saving a session message of execution ${this.deps.executionId}`,
+        PERSISTENCE_TASK_DEADLINE_MS,
+        () => task(() => current),
+        this.deps.schedule ?? scheduleTimeout
+      )
+    } finally {
+      current = false
+    }
   }
 
   /**
@@ -171,7 +199,7 @@ export class SessionMessagePersistence {
     } else if (message.role === 'user') {
       this.bound.collector.reset()
     }
-    this.enqueue(() => this.handleSessionMessagePersisted(event, blocks))
+    this.enqueue((current) => this.handleSessionMessagePersisted(event, blocks, current))
   }
 
   /** The last assistant row written this run (updated by tool-result patches too). */
@@ -206,7 +234,11 @@ export class SessionMessagePersistence {
     return sessionUsage
   }
 
-  private async handleSessionMessagePersisted(event: PersistedMessageEvent, blocks: ContentBlock[]): Promise<void> {
+  private async handleSessionMessagePersisted(
+    event: PersistedMessageEvent,
+    blocks: ContentBlock[],
+    current: () => boolean
+  ): Promise<void> {
     const { message } = event
     if (message.role === 'user') {
       this.bound.buffer.push({ type: 'flush_agent' })
@@ -225,7 +257,7 @@ export class SessionMessagePersistence {
     }
 
     if (message.role === 'assistant') {
-      await this.persistAssistantMessage(message, blocks)
+      await this.persistAssistantMessage(message, blocks, current)
       await this.persistSessionUsage('assistant message persisted')
       return
     }
@@ -238,7 +270,8 @@ export class SessionMessagePersistence {
 
   private async persistAssistantMessage(
     message: PersistedMessageEvent['message'],
-    blocks: ContentBlock[]
+    blocks: ContentBlock[],
+    current: () => boolean
   ): Promise<void> {
     const toolCallIds = this.getPersistedToolCalls(message).map((call) => call.id)
     const flushed = collectedContent(blocks) ?? this.persistedAssistantFromMessage(message)
@@ -247,7 +280,7 @@ export class SessionMessagePersistence {
     const aborted = 'stopReason' in message && message.stopReason === 'aborted'
     const flushedMetadata = aborted
       ? this.markToolCallsAbortedInMetadata(flushed.metadata, new Set(toolCallIds))
-      : flushed.metadata
+      : this.withoutResults(flushed.metadata, new Set(toolCallIds))
     const streamGroupId = this.currentStreamGroupId
     const metadata: MessageMetadata = {
       ...(flushedMetadata ?? {}),
@@ -259,11 +292,30 @@ export class SessionMessagePersistence {
       content: flushed.response,
       metadata,
     })
+    // Saved after its deadline: newer rows may already be the last and the active one.
+    if (!current()) return
     this.lastPersistedAssistantState = { response: flushed.response, metadata, messageId: saved.id }
     this.recordTurnRowId(saved.id)
 
     if (toolCallIds.length > 0 && !aborted) {
       this.activeToolMessage = { messageId: saved.id, pendingToolCallIds: new Set(toolCallIds), blocks, streamGroupId }
+    }
+  }
+
+  /**
+   * The row is saved before its tools' results, which each follow with their own update. When the save
+   * lags, the live blocks already hold streamed partial output; saved as a result, it would make an
+   * unanswered call look answered (see services/fleet-alerts/overdue-tool-calls.ts).
+   */
+  private withoutResults(metadata: MessageMetadata | undefined, toolCallIds: Set<string>): MessageMetadata | undefined {
+    if (!metadata?.content || toolCallIds.size === 0) return metadata
+    return {
+      ...metadata,
+      content: metadata.content.map((block) =>
+        block.type === 'tool_use' && toolCallIds.has(block.toolCall.toolCallId)
+          ? { ...block, toolCall: { ...block.toolCall, result: '', isError: false } }
+          : block
+      ),
     }
   }
 
@@ -284,7 +336,7 @@ export class SessionMessagePersistence {
    * Rejects if the save fails.
    */
   markActiveToolAborted(reason = 'Command aborted'): Promise<void> {
-    const run = this.chain.then(() => this.abortActiveToolMessage(reason))
+    const run = this.chain.then(() => this.runBounded(() => this.abortActiveToolMessage(reason)))
     this.chain = run.catch(() => {})
     return run
   }

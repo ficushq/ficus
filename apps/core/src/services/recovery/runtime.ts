@@ -8,6 +8,8 @@ import {
 } from '../../tools/metadata'
 import { recoveryInvocationKey, recoveryOperationKey } from './operation'
 import { ToolFeedbackError } from '../../tools/tool-feedback'
+import { ToolDeadlineError } from '../../tools/tool-deadline'
+import { scheduleTimeout, withDeadline, type Schedule } from '../../lib/infra/deadline'
 import { createHash } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
@@ -35,6 +37,21 @@ import {
 import { toolRecoveryContext, type ToolRecoveryContext } from './context'
 import { createLogger } from '../../lib/infra/logger'
 const log = createLogger('recovery-boundary')
+
+/**
+ * How long one accounting step may hold a tool call. Accounting already fails open when the database
+ * reports an error; a query that never answers must do the same instead of keeping a finished
+ * command's result from the agent.
+ */
+export const RECOVERY_ACCOUNTING_DEADLINE_MS = 10_000
+
+export interface RecoveryAccounting {
+  observeProgress: (origin: RecoveryOrigin) => Promise<void>
+  retryDelay: typeof recoveryRetryDelay
+  recordFailure: typeof recordRecoveryFailure
+  settle: typeof settleRecoveryOperation
+  schedule: Schedule
+}
 
 function attemptedAction(name: string): string {
   if (name === 'bash' || name === 'squad_bash') return 'run the requested command'
@@ -122,20 +139,31 @@ function allowedDuringHold(name: string, params: unknown): boolean {
   return typeof command === 'string' && SLOT_RELEASE_COMMAND.test(command)
 }
 
-const activeOperations = new Set<string>()
+const activeOperations = new Map<string, symbol>()
 
 class RecoveryBusyError extends Error {
   constructor() {
     super('This operation is already running; inspect its result rather than starting a duplicate.')
   }
 }
-async function exclusiveOperation<T>(key: string, run: () => Promise<T>): Promise<T> {
+async function exclusiveOperation<T>(key: string, signal: AbortSignal | undefined, run: () => Promise<T>): Promise<T> {
   if (activeOperations.has(key)) throw new RecoveryBusyError()
-  activeOperations.add(key)
+  const owner = Symbol(key)
+  activeOperations.set(key, owner)
+  const release = () => {
+    if (activeOperations.get(key) === owner) activeOperations.delete(key)
+  }
+  // A call Core gave up on may never return. The agent was told its outcome is unknown and decides
+  // whether to run it again, so it must not stay "already running" until the next restart.
+  const abandoned = () => {
+    if (signal?.reason instanceof ToolDeadlineError) release()
+  }
+  signal?.addEventListener('abort', abandoned, { once: true })
   try {
     return await run()
   } finally {
-    activeOperations.delete(key)
+    signal?.removeEventListener('abort', abandoned)
+    release()
   }
 }
 
@@ -146,9 +174,20 @@ async function exclusiveOperation<T>(key: string, run: () => Promise<T>): Promis
  */
 export function wrapToolWithRecovery<T extends ToolDefinition>(
   tool: T,
-  origin: () => RecoveryOrigin | undefined
+  origin: () => RecoveryOrigin | undefined,
+  overrides: Partial<RecoveryAccounting> = {}
 ): Omit<ClassifiedToolDefinition<T>, 'execute'> & { execute: ToolDefinition['execute'] } {
   const execute: ToolDefinition['execute'] = tool.execute.bind(tool)
+  const accounting: RecoveryAccounting = {
+    observeProgress: observeModelProgress,
+    retryDelay: recoveryRetryDelay,
+    recordFailure: recordRecoveryFailure,
+    settle: settleRecoveryOperation,
+    schedule: scheduleTimeout,
+    ...overrides,
+  }
+  const bounded = <R>(what: string, step: () => Promise<R>) =>
+    withDeadline(what, RECOVERY_ACCOUNTING_DEADLINE_MS, step, accounting.schedule)
   const classified = withToolMetadata(tool)
   const harmlessInterruption = (error: unknown) =>
     replayIsHarmless(classified.ficus.replay) && !restartContextForCommandError(error) && interruptedMidCall(error)
@@ -157,26 +196,31 @@ export function wrapToolWithRecovery<T extends ToolDefinition>(
     execute: async (...args: Parameters<ToolDefinition['execute']>) => {
       const source = origin()
       if (!source) return execute(...args)
-      await observeModelProgress(source)
+      await bounded('recording model progress', () => accounting.observeProgress(source)).catch((error) => {
+        modelProgress.delete(source.executionId)
+        log.warn('Unable to record model progress in time', error)
+      })
       const [toolCallId, params, signal] = args
       const operation = recoveryOperationKey(tool.name, params)
       const invocation = recoveryInvocationKey(tool.name, params)
-      return exclusiveOperation(`${source.agentId}:${invocation}`, async () => {
+      return exclusiveOperation(`${source.agentId}:${invocation}`, signal, async () => {
         let ordinal = 0
         const observed = new Set<unknown>()
         const context: ToolRecoveryContext = {
           beforeAttempt: async () => {
             signal?.throwIfAborted()
             for (;;) {
-              const wait = await recoveryRetryDelay(source, operation).catch((error) => {
-                if (error instanceof RecoveryHeldError) {
-                  if (!error.record || !allowedDuringHold(tool.name, params)) throw error
-                  context.held = error.record
+              const wait = await bounded('the recovery check', () => accounting.retryDelay(source, operation)).catch(
+                (error) => {
+                  if (error instanceof RecoveryHeldError) {
+                    if (!error.record || !allowedDuringHold(tool.name, params)) throw error
+                    context.held = error.record
+                    return 0
+                  }
+                  log.warn('Recovery preflight unavailable; preserving the tool operation', error)
                   return 0
                 }
-                log.warn('Recovery preflight unavailable; preserving the tool operation', error)
-                return 0
-              })
+              )
               if (!wait) break
               await delay(wait, undefined, { signal })
             }
@@ -186,14 +230,17 @@ export function wrapToolWithRecovery<T extends ToolDefinition>(
             if (harmlessInterruption(error)) return undefined
             // Nor may a failed release or notice open a second hold for someone to decide.
             if (context.held) return undefined
-            const record = await recordRecoveryFailure(source, {
-              operationKey: operation,
-              attempted: attemptedAction(tool.name),
-              invocationId:
-                bashOutcomeUnknownForError(error)?.invocationId ??
-                createHash('sha256').update(`${source.executionId}:${toolCallId}:${ordinal++}`).digest('hex'),
-              error,
-            }).catch((accountingError) => {
+            const invocationId =
+              bashOutcomeUnknownForError(error)?.invocationId ??
+              createHash('sha256').update(`${source.executionId}:${toolCallId}:${ordinal++}`).digest('hex')
+            const record = await bounded('recording the recovery outcome', () =>
+              accounting.recordFailure(source, {
+                operationKey: operation,
+                attempted: attemptedAction(tool.name),
+                invocationId,
+                error,
+              })
+            ).catch((accountingError) => {
               log.error('Unable to persist recovery outcome', accountingError)
               return undefined
             })
@@ -212,6 +259,8 @@ export function wrapToolWithRecovery<T extends ToolDefinition>(
           },
         }
         await context.beforeAttempt()
+        // Core may have ended this call while a check above was still waiting: do not start it now.
+        if (signal?.reason instanceof ToolDeadlineError) throw signal.reason
         return toolRecoveryContext.run(context, async () => {
           let result: Awaited<ReturnType<ToolDefinition['execute']>>
           try {
@@ -286,9 +335,9 @@ export function wrapToolWithRecovery<T extends ToolDefinition>(
           const outcome = result as { isError?: boolean; structuredContent?: { exit_code?: number } }
           const exitCode = outcome.structuredContent?.exit_code
           if (!outcome.isError && (!Number.isInteger(exitCode) || exitCode === 0))
-            await settleRecoveryOperation(source, operation, `${source.executionId}:${toolCallId}:success`).catch(
-              (error) => log.error('Unable to settle confirmed recovery outcome', error)
-            )
+            await bounded('settling the recovery outcome', () =>
+              accounting.settle(source, operation, `${source.executionId}:${toolCallId}:success`)
+            ).catch((error) => log.error('Unable to settle confirmed recovery outcome', error))
           return result
         })
       })

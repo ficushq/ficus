@@ -49,6 +49,7 @@ import {
 } from '../services/security/tool-output-redaction'
 import { wrapToolsWithFirewall } from '../services/decisions/tool-firewall'
 import { wrapShellToolsWithCreatedLinks } from '../tools/shell-created-links'
+import { wrapToolsWithDeadline } from '../tools/tool-deadline'
 import { PrecompactionController, type PrecompactionDeps } from '../services/agent/precompaction/controller'
 import {
   createFitCompactionFallback,
@@ -197,21 +198,25 @@ export class AgentSession {
     // secrets; it fails open, so a tool never fails because of it.
     // Between the two, a shell command that created a PR or work stream gets `details.createdLinks` from its
     // redacted output, ahead of the firewall rewriting that output for the model.
+    // Outermost, a sandbox tool call that gets no answer from any of this ends by itself.
     const recoveryOrigin = () => {
       const attribution = usage?.attribution?.()
       return storage?.agentId && attribution?.executionId
         ? { agentId: storage.agentId, executionId: attribution.executionId }
         : undefined
     }
-    const customTools = wrapToolsWithFirewall(
-      wrapShellToolsWithCreatedLinks(
-        wrapToolsWithOutputRedaction(
-          [...(tools?.core ?? []), ...filterToolsByPolicy(tools?.available ?? [], tools?.allow, tools?.deny)].map(
-            (tool) => wrapToolWithRecovery(tool, recoveryOrigin)
-          ),
-          getContentSafetyRegistry(),
-          onStoredToolResult
-        )
+    const customTools = wrapToolsWithDeadline(
+      wrapToolsWithFirewall(
+        wrapShellToolsWithCreatedLinks(
+          wrapToolsWithOutputRedaction(
+            [...(tools?.core ?? []), ...filterToolsByPolicy(tools?.available ?? [], tools?.allow, tools?.deny)].map(
+              (tool) => wrapToolWithRecovery(tool, recoveryOrigin)
+            ),
+            getContentSafetyRegistry(),
+            onStoredToolResult
+          )
+        ),
+        { agentId: storage?.agentId }
       ),
       { agentId: storage?.agentId }
     )

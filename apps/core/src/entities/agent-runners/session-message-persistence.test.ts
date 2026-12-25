@@ -1,7 +1,12 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'bun:test'
 import type { MessageMetadata } from '@ficus/shared'
 import { and, asc, eq, inArray } from 'drizzle-orm'
-import { SessionMessagePersistence, type SessionMessagePersistenceDeps } from './session-message-persistence'
+import {
+  PERSISTENCE_TASK_DEADLINE_MS,
+  SessionMessagePersistence,
+  type SessionMessagePersistenceDeps,
+} from './session-message-persistence'
+import { manualSchedule } from '../../test-utils/manual-schedule'
 import { StreamBuffer } from '../../services/streaming/buffer'
 import { StreamEventCollector } from '../../services/streaming/events'
 import { eventEmitter } from '../../lib/infra/event-emitter'
@@ -104,6 +109,23 @@ describe('SessionMessagePersistence chain', () => {
     })
     await p.waitForAll()
     expect(order).toEqual([2])
+  })
+
+  it('a save whose answer never arrives does not hold up later saves or the end of the run', async () => {
+    const clock = manualSchedule()
+    const p = new TestPersistence(makeDeps({ schedule: clock.schedule }))
+    const order: number[] = []
+    p.push(() => new Promise<never>(() => {}))
+    p.push(async () => {
+      order.push(2)
+    })
+    const settled = p.waitForAll()
+    await clock.advance(PERSISTENCE_TASK_DEADLINE_MS - 1)
+    expect(order).toEqual([])
+    await clock.advance(1)
+    await settled
+    expect(order).toEqual([2])
+    expect(clock.pending).toBe(0)
   })
 
   it('waitForAll covers tasks enqueued while earlier tasks were still running', async () => {
