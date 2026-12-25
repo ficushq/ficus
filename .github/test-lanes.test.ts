@@ -97,6 +97,17 @@ describe('a lane that stops blocking stops counting', () => {
     conditional.jobs['test-gates']!.if = false
     expect(uncoveredTestFiles(conditional, all)).toEqual(expect.arrayContaining(shared))
   })
+
+  test('the subprocess and local setup suites count only while `test` waits for them', () => {
+    for (const [need, files] of [
+      ['subprocess-tests', ['apps/core/src/worker.test.ts', 'apps/core/src/services/execution/pickup.test.ts']],
+      ['local-setup', ['.github/local-setup-integration.test.ts', 'scripts/pm2-name.test.ts', 'scripts/setup.test.ts']],
+    ] as const) {
+      const dropped = structuredClone(workflow)
+      dropped.jobs.test!.needs = [dropped.jobs.test!.needs!].flat().filter((job) => job !== need)
+      expect(uncoveredTestFiles(dropped, all)).toEqual(expect.arrayContaining([...files]))
+    }
+  })
 })
 
 test('Core files are split between the core lane and the subprocess lane, with none counted twice or lost', () => {

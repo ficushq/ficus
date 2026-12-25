@@ -233,7 +233,10 @@ describe('real AMTP upload trace', () => {
       'sqlite-close:start',
       'sqlite-close:done',
     ])
-  })
+    // Two real CLI processes run in turn, each with its own 5s budget. Under the
+    // default 5s for the whole test, a slow start cut the second one off early
+    // and lost which phase had stalled.
+  }, 15_000)
 })
 
 describe('runBoundedCleanupPhases', () => {
