@@ -20,6 +20,8 @@ timeout = 5000
 preload = [
   # The runtime guard imports no application/React modules and must run before setup.
   "./scripts/check-bun-test-runtime.ts",
+  # Makes toMatchObject compare dates, which Bun does not do.
+  "./scripts/test-date-matching.ts",
   # Must run before another workspace preload caches hoisted root React.
   "./apps/web/src/test-setup.ts",
   "./apps/core/src/test-setup.ts",

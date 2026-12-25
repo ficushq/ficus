@@ -1,4 +1,4 @@
 [test]
 # Trusted SVG/PNG fixtures only; no application or database preloads.
-preload = ["../check-bun-test-runtime.ts"]
+preload = ["../check-bun-test-runtime.ts", "../test-date-matching.ts"]
 timeout = 5000

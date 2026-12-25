@@ -1,2 +1,3 @@
 [test]
+preload = ["../../scripts/test-date-matching.ts"]
 timeout = 5000

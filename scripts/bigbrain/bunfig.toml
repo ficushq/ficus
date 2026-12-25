@@ -1,2 +1,2 @@
 [test]
-preload = ["../check-bun-test-runtime.ts"]
+preload = ["../check-bun-test-runtime.ts", "../test-date-matching.ts"]
