@@ -519,13 +519,15 @@ describe('review fixes', () => {
     const agentId = await deliveryAgent(id)
     await db
       .insert(executions)
-      .values({ agentId, status: 'failed', failureReason: 'Turn died', endedAt: minutesAgo(GRACE + 1) })
+      .values({ agentId, status: 'failed', failureReason: 'Turn died', endedAt: minutesAgo(GRACE + 2) })
     await runSquadAdmissionMaintenance(squadId, { removeSandbox })
     expect(await statusOf(id)).toBe('active')
     const { computeDerivedStates } = await import('./derived-state')
     expect((await computeDerivedStates([await WorkStream.mustFind(id)])).get(id)?.derivedState).toBe('execution_failed')
 
-    await db.insert(executions).values({ agentId, status: 'completed', endedAt: minutesAgo(GRACE) })
+    // Newer than the failed turn, and past the grace by a minute, not exactly on it: the database's
+    // clock decides, and it can run slightly behind this host's.
+    await db.insert(executions).values({ agentId, status: 'completed', endedAt: minutesAgo(GRACE + 1) })
     await runSquadAdmissionMaintenance(squadId, { removeSandbox })
     expect(await statusOf(id)).toBe('queued')
   })
