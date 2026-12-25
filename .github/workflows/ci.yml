@@ -1451,6 +1451,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
+      # Must stay the first step. Some hosted runners already have a listener of their own on :443
+      # (the image's egress-outbound-proxy.service on 127.0.0.2); the acceptance run leaves out
+      # exactly the sockets recorded here, before the job has started anything.
+      - name: Record the runner's own HTTPS listeners
+        run: |
+          set -euo pipefail
+          sudo ss -Htlnpe 'sport = :443' | tee "$RUNNER_TEMP/https-before.txt"
+
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -1529,7 +1537,7 @@ jobs:
         run: |
           set -o pipefail
           status=0
-          out=$(sudo /usr/local/bin/bun scripts/bigbrain/linux-acceptance.ts "$RUNNER_TEMP/release" "$RUNNER_TEMP/previous-release" "$RUNNER_TEMP/bigbrain-native" 2>&1) || status=$?
+          out=$(sudo /usr/local/bin/bun scripts/bigbrain/linux-acceptance.ts "$RUNNER_TEMP/release" "$RUNNER_TEMP/previous-release" "$RUNNER_TEMP/bigbrain-native" "$RUNNER_TEMP/https-before.txt" 2>&1) || status=$?
           printf '%s\n' "${out}"
           tail -n 1 <<<"${out}" | grep -Eq '^[0-9]+ passed, 0 failed$' || {
             echo '::error::containment acceptance did not end with a clean "N passed, 0 failed" summary.'
