@@ -13,6 +13,7 @@ import {
   type FleetIncidentAudience,
 } from './audience-policy'
 import { sanitizeProviderRecord } from './cause'
+import { stalledWorkDetails, type StalledWork } from './stalled-work'
 
 const PROVIDER_ALERT_WINDOW_MS = 15 * 60 * 1000
 const DEAD_FLEET_ALERT_WINDOW_MS = 30 * 60 * 1000
@@ -76,6 +77,8 @@ export type DeadFleetObservation =
       status: 'stalled'
       squadId: string
       demandCount: number
+      /** The agents and streams the stall is about, longest first. */
+      stalled?: readonly StalledWork[]
       /** Proven by the current executable demand routes and routing cooldown. */
       providerCause?: ProviderHealthRecord
       firstDemandAt: Date
@@ -434,6 +437,7 @@ export async function observeDeadFleet(
     const details = {
       demandCount: input.demandCount,
       oldestDemandAt: input.firstDemandAt.toISOString(),
+      ...stalledWorkDetails(input.stalled ?? []),
       ...(providerCause
         ? {
             provider: providerCause.provider,

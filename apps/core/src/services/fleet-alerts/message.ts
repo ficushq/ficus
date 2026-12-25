@@ -1,14 +1,20 @@
-import { providerLabel, type InboxPushPresentation } from '@ficus/shared'
+import { entityReferenceHref, providerLabel, type InboxPushPresentation } from '@ficus/shared'
 import type { ProviderHealthKind } from '@ficus/shared/provider-health'
 import { SLOT_KEY_PATTERN } from '../slots/types'
 import { SANDBOX_OVERLOAD_STALE_MS } from './audience-policy'
 import type { FleetIncidentNotificationClaim } from './store'
+import { parseStalledWork } from './stalled-work'
 
 /** Display names resolved at delivery time, so a rename is reflected and no raw ID reaches a reader. */
 export interface FleetIncidentNames {
   squadName?: string
   /** The agent whose sandbox degraded, for agent-scoped sandboxes. */
   agentName?: string
+  /** What this alert's readers may see of the agents and streams a stall is about, by ID. */
+  stalled?: {
+    agents: ReadonlyMap<string, string>
+    workStreams: ReadonlyMap<string, { number: number | null; title: string }>
+  }
 }
 
 export interface FleetIncidentMessage {
@@ -105,6 +111,39 @@ function overloadReading(details: Record<string, unknown>) {
   }
 }
 
+/** Link text from a name or title someone wrote: one line, no Markdown, bounded. */
+function linkText(value: string): string {
+  const line = value.replace(/\s+/g, ' ').trim()
+  const short = line.length > 80 ? `${line.slice(0, 79)}…` : line
+  return short.replace(/[\\`*_[\]<>()~|!#]/g, '\\$&')
+}
+
+/** The agents and streams of a stall as linked lines, or only their number for readers who may not see them. */
+function stalledLines(details: Record<string, unknown>, names: FleetIncidentNames, now: Date): string[] {
+  const { items, count } = parseStalledWork(details)
+  if (!items.length) return []
+  const visible = names.stalled
+  const named = items.flatMap((item) => {
+    const agent = item.agentId ? visible?.agents.get(item.agentId) : undefined
+    const stream = item.workStreamId ? visible?.workStreams.get(item.workStreamId) : undefined
+    if (!agent && !stream) return []
+    const streamLink = stream
+      ? `[${stream.number ? `#${stream.number} ` : ''}${linkText(stream.title)}](${entityReferenceHref('ws', String(stream.number ?? item.workStreamId))})`
+      : undefined
+    const agentLink = agent
+      ? `[${linkText(agent)} ${item.agentId!.slice(0, 8)}](${entityReferenceHref('agent', item.agentId!)})`
+      : undefined
+    const since = `${item.since.toISOString().slice(0, 16).replace('T', ' ')} UTC`
+    return [
+      `- ${[agentLink, streamLink].filter(Boolean).join(' on ')}: no progress since ${since} (${formatFleetDuration(now.getTime() - item.since.getTime())})` +
+        (item.toolName ? `, in a \`${item.toolName}\` call far past its time limit` : ''),
+    ]
+  })
+  if (!named.length) return [`Stuck: ${count === 1 ? '1 agent or work stream' : `${count} agents or work streams`}`]
+  const more = count - named.length
+  return ['Stuck:', ...named, ...(more > 0 ? [`- and ${more} more`] : [])]
+}
+
 /**
  * Render a fleet incident for its reader from allowlisted incident facts and resolved names.
  * Free-form details are never echoed; unknown causes fall back to the sanitized stored summary.
@@ -124,6 +163,7 @@ export function renderFleetIncidentMessage(
   let cause = claim.causeSummary
   let remediation = claim.remediation
   const facts: string[] = []
+  let stuck: string[] = []
 
   if (claim.incidentKind === 'provider_unhealthy') {
     const problem = providerProblem(claim.causeCode, claim.provider)
@@ -165,6 +205,7 @@ export function renderFleetIncidentMessage(
         `Waiting: ${count === 1 ? '1 work item' : `${count} work items`}` +
           (oldest ? `, the oldest for ${formatFleetDuration(now.getTime() - oldest.getTime())}` : '')
       )
+    if (alert) stuck = stalledLines(details, names, now)
   } else if (claim.incidentKind === 'slot_capacity_wait') {
     // "heavy-work slot", or plain "slot" if the stored key is not a valid pool key.
     const slot =
@@ -223,7 +264,8 @@ export function renderFleetIncidentMessage(
     : [`Earlier cause: ${cause}`]
   return {
     subject,
-    content: `${headline}\n\n${lines.join('\n')}`,
+    // Last, after a blank line, so the text that follows is not read as part of the list.
+    content: [headline, lines.join('\n'), ...(stuck.length ? [stuck.join('\n')] : [])].join('\n\n'),
     push: {
       title: subject.slice(0, 120),
       body: headline.slice(0, 300),

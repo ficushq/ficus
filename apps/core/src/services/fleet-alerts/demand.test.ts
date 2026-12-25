@@ -1166,6 +1166,72 @@ describe('actionable squad demand', () => {
     expect(snapshots.get(targetSquadId)).toMatchObject({ count: 0, firstDemandAt: null })
     expect(snapshots.get(crossSquadId)).toMatchObject({ count: 0, firstDemandAt: null })
   })
+  describe('a tool call far past its limit', () => {
+    async function addRunningCall(input: { result?: string; startedAt?: Date; runStartedAt?: Date; timeout?: number }) {
+      const [execution] = await db
+        .insert(executions)
+        .values({
+          agentId: liveTargetAgentId,
+          status: 'running',
+          startedAt: at(600),
+          runStartedAt: input.runStartedAt ?? at(600),
+        })
+        .returning()
+      await db.insert(messages).values({
+        agentId: liveTargetAgentId,
+        role: 'assistant',
+        content: '',
+        createdAt: input.startedAt ?? at(550),
+        metadata: {
+          executionId: execution!.id,
+          content: [
+            {
+              type: 'tool_use',
+              id: 'call-1',
+              toolCall: {
+                toolCallId: 'call-1',
+                toolName: 'squad_bash',
+                args: JSON.stringify({ command: 'git push', ...(input.timeout ? { timeout: input.timeout } : {}) }),
+                result: input.result ?? '',
+                isError: false,
+              },
+            },
+          ],
+        },
+      })
+    }
+    const snapshot = async () => (await getSquadDemandSnapshots({ now: NOW })).get(targetSquadId)!
+
+    test('is demand by itself, from saved rows alone, and names the agent and tool', async () => {
+      await addRunningCall({})
+      expect(await snapshot()).toMatchObject({
+        count: 1,
+        unservedSince: at(550),
+        stalled: [{ agentId: liveTargetAgentId, since: at(550), toolName: 'squad_bash' }],
+      })
+    })
+
+    test('is listed once, on its work stream', async () => {
+      const id = await addWorkStream({ agentIds: [liveTargetAgentId], createdAt: at(700) })
+      await addRunningCall({})
+      expect(await snapshot()).toMatchObject({
+        count: 1,
+        stalled: [{ agentId: liveTargetAgentId, workStreamId: id, since: at(550), toolName: 'squad_bash' }],
+      })
+    })
+
+    test('does not include an answered call, a long command within its hour, or a run resumed since', async () => {
+      await addRunningCall({ result: 'done' })
+      expect((await snapshot()).count).toBe(0)
+      await db.delete(executions).where(eq(executions.agentId, liveTargetAgentId))
+      await addRunningCall({ startedAt: at(65), timeout: 3600 })
+      expect((await snapshot()).count).toBe(0)
+      await db.delete(executions).where(eq(executions.agentId, liveTargetAgentId))
+      await addRunningCall({ runStartedAt: at(20) })
+      expect((await snapshot()).count).toBe(0)
+    })
+  })
+
   test('suppresses all squad demand while the instance is maintenance-paused', async () => {
     const [prior] = await db.select().from(instanceMaintenanceState).where(eq(instanceMaintenanceState.id, 'global'))
     await db
