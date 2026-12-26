@@ -121,6 +121,24 @@ async function latestAttempt(sandboxId: string): Promise<Attempt | undefined> {
   return row
 }
 
+/** The class of the attempt before `current`. A capacity wait carries the count of
+ * the attempt before it and did no work, so it is skipped. */
+async function lastFailureBesidesCapacity(current: Attempt): Promise<string | null> {
+  const [row] = await db
+    .select({ failureClass: attempts.failureClass })
+    .from(attempts)
+    .where(
+      and(
+        eq(attempts.sandboxId, current.sandboxId),
+        lt(attempts.id, current.id),
+        sql`COALESCE(${attempts.failureClass}, '') NOT LIKE 'capacity:%'`
+      )
+    )
+    .orderBy(desc(attempts.id))
+    .limit(1)
+  return row?.failureClass ?? null
+}
+
 function sharedFailure(row: Attempt): never {
   const retryCode =
     row.failureClass === 'abandoned' || row.failureClass === 'interrupted'
@@ -274,9 +292,7 @@ export async function coalesceVmProvision<T>(
         const capacityWait = retryCode === 'machine_capacity'
         // A first setup failure is retried at once. One that repeats waits longer
         // each time, like a physical failure, without inheriting its count.
-        const repeatedSetup =
-          latest?.failureClass === SETUP_FAILURE_CLASS ||
-          (latest?.failureClass?.startsWith('capacity:') === true && latest.failureCount > 0)
+        const repeatedSetup = setup && (await lastFailureBesidesCapacity(current)) === SETUP_FAILURE_CLASS
         // Stop proof has not started physical provisioning; do not inherit an
         // old physical failure streak that would outlive its execution budget.
         const failureCount = capacityWait

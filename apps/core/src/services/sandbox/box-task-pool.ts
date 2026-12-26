@@ -5,8 +5,12 @@
  * Each lane works on a few boxes at a time. A task that runs for longer than
  * `slowAfterMs` keeps running, but gives its place in the lane to the next box,
  * and {@link run} no longer waits for it. Its box is left out, in every lane,
- * until it settles. At most `maxRunning` tasks of a lane run at once; entries
- * beyond that wait for the loop's next pass. With an infinite `slowAfterMs`,
+ * until it settles, and goes last the next time.
+ *
+ * `maxRunning` is one limit for all lanes together, slow tasks included: every
+ * task uses the process's four query connections and its SSH connections. One
+ * place of it is only for the `stop` lane, so that slow setups cannot hold up
+ * stops. Boxes that find no place wait for the loop's next pass. With an infinite `slowAfterMs`,
  * {@link run} waits for every task.
  */
 export class BoxTaskPool {
@@ -14,13 +18,15 @@ export class BoxTaskPool {
   private readonly concurrency: number
   private readonly slowAfterMs: number
   private readonly maxRunning: number
+  /** Boxes whose last task was slow. */
+  private readonly wasSlow = new Set<string>()
   private stopped = false
   private changed = Promise.withResolvers<void>()
 
   constructor(options: { concurrency?: number; slowAfterMs?: number; maxRunning?: number } = {}) {
     this.concurrency = options.concurrency ?? 3
     this.slowAfterMs = options.slowAfterMs ?? 20_000
-    this.maxRunning = options.maxRunning ?? 16
+    this.maxRunning = options.maxRunning ?? 4
   }
 
   /** `task` handles its own errors: a rejection only ends that box's task. */
@@ -31,11 +37,20 @@ export class BoxTaskPool {
     task: (entry: T) => Promise<unknown>
   ): Promise<void> {
     const started: string[] = []
-    for (const entry of entries) {
+    const limit = lane === 'stop' ? this.maxRunning : Math.max(1, this.maxRunning - 1)
+    const slowLast = [...entries].sort(
+      (a, b) => Number(this.wasSlow.has(sandboxIdOf(a))) - Number(this.wasSlow.has(sandboxIdOf(b)))
+    )
+    for (const entry of slowLast) {
       const sandboxId = sandboxIdOf(entry)
-      while (!this.stopped && this.count(lane, true) >= this.concurrency) await this.changed.promise
-      if (this.stopped || this.count(lane) >= this.maxRunning) break
       if (this.tasks.has(sandboxId)) continue
+      // Wait for a place while a task of this lane may still free one soon.
+      for (;;) {
+        const active = this.active(lane)
+        if (this.stopped || (active < this.concurrency && this.tasks.size < limit) || active === 0) break
+        await this.changed.promise
+      }
+      if (this.stopped || this.tasks.size >= limit) break
       this.start(lane, sandboxId, () => task(entry))
       started.push(sandboxId)
     }
@@ -55,16 +70,15 @@ export class BoxTaskPool {
     clearTimeout(timer)
   }
 
-  private count(lane: string, waitedFor = false): number {
-    let n = 0
-    for (const entry of this.tasks.values()) if (entry.lane === lane && !(waitedFor && entry.slow)) n++
-    return n
+  private active(lane: string): number {
+    return [...this.tasks.values()].filter((entry) => entry.lane === lane && !entry.slow).length
   }
 
   private start(lane: string, sandboxId: string, task: () => Promise<unknown>): void {
     const entry = { lane, slow: false, done: Promise.resolve() }
     const becomeSlow = () => {
       entry.slow = true
+      this.wasSlow.add(sandboxId)
       this.notify()
     }
     const timer = Number.isFinite(this.slowAfterMs) ? setTimeout(becomeSlow, this.slowAfterMs) : undefined
@@ -77,6 +91,7 @@ export class BoxTaskPool {
       .then(() => {
         clearTimeout(timer)
         this.tasks.delete(sandboxId)
+        if (!entry.slow) this.wasSlow.delete(sandboxId)
         this.notify()
       })
   }

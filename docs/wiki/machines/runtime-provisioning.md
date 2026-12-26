@@ -406,7 +406,9 @@ Start, stop, restart, Bun adoption and operator unit control run through
 `withBoxHostLock`, which gives the whole command **one** time limit: five seconds less
 than its caller waits (25 of 30, 115 of 120). The lock wait and every `systemctl` call
 come out of it. A call to a box's own manager that is interrupted, or does not answer in
-half of what is left, is repeated once in the rest. At the limit root ends the command
+half of what is left, is repeated once in the rest. A repeated stop or start joins the
+job systemd already runs; a restart that systemd already took up is repeated as a start,
+so a slow restart is neither begun again nor broken off. At the limit root ends the command
 on the machine, also after SSH transport loss, and the lock is free: what the command
 started does not inherit the lock's descriptor. Core reports the box, the unit and the
 reason, and retries the start like an SSH timeout. A job that systemd already accepted

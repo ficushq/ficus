@@ -143,7 +143,7 @@ function makeFakeRunner(
       if (command.includes('box-provision.sh') && command.includes('--remove')) events.push('remove')
       else if (command.includes('--write-server-env')) events.push('env')
       else if (command.includes('box-provision.sh')) events.push('provision')
-      else if (command.includes('systemctl') && command.includes('restart')) events.push('restart')
+      else if (command.includes('systemctl') && / restart \S+\.service/.test(command)) events.push('restart')
       else if (command.includes('systemctl') && command.includes('stop')) events.push('stop')
       else if (command.includes('tar czf')) events.push('archive')
       const reply = handler?.(command)
@@ -5859,7 +5859,7 @@ describe('a start that fails names the box, the unit and the reason', () => {
   it('when another step has the lock, and is retried', async () => {
     const error = await start({ exitCode: 73, stdout: '', stderr: 'FICUS_BOX_LOCK_TIMEOUT holder_pid=7' })
     expect(startupRetryCode(error)).toBe('box_lock_timeout')
-    expect(error.message).toContain('squad_names')
+    expect(error.message).toContain('starting ficus-sandbox-server.service for squad_names')
     expect(error.message).toContain('holder_pid=7')
   })
 

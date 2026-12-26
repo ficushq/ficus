@@ -2556,7 +2556,9 @@ exec "$@"
       expect(restore.exitCode).toBe(73)
       expect(restore.stderr).toContain('FICUS_BOX_LOCK_TIMEOUT')
       expect(existsSync(fixture.chownLog)).toBe(false)
-      await expect(restart(BOX_USER, 2_000)).rejects.toThrow('timed out waiting for its lock')
+      await expect(restart(BOX_USER, 2_000)).rejects.toThrow(
+        'starting ficus-sandbox-server.service for squad_manual on machine boot-test timed out waiting for its lock'
+      )
       expect(existsSync(controls)).toBe(false)
       await expect(restart('box_bbbbbbbbbbbb')).resolves.toBe('http://127.0.0.1:50100')
       const beforeRelease = readFileSync(controls, 'utf8')

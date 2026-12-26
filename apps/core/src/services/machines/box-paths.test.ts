@@ -232,13 +232,14 @@ describe('box unit commands on the host (executed)', () => {
     )
   })
 
-  /** The user manager's systemctl misbehaves as `behave` says; `n` counts its calls. */
-  async function runMisbehaving(behave: string, prefix = '') {
+  /** The user manager's systemctl misbehaves as `behave` says; `n` counts its calls.
+   *  `show` answers its queries, which are not counted; by default it knows nothing. */
+  async function runMisbehaving(behave: string, prefix = '', show = 'exit 0') {
     const ctl = boxUnitControl({ sandboxId: 'squad_s1', unixUser: 'box_x' })
     const dir = stubs()
     writeFileSync(
       join(dir, 'systemctl'),
-      `#!/bin/sh\n[ "$1" = --user ] || exit 0\necho x >>"${dir}/n"\nn=$(wc -l <"${dir}/n")\n${behave}\n`
+      `#!/bin/sh\n[ "$1" = --user ] || exit 0\nif [ "$2" = show ]; then ${show}; fi\necho x >>"${dir}/n"\nn=$(wc -l <"${dir}/n")\n${behave}\n`
     )
     const proc = Bun.spawn(['bash', '-c', `${prefix}${ctl.systemctl} restart ${ctl.unit}`], {
       env: { PATH: `${dir}:/usr/bin:/bin` },
@@ -264,6 +265,24 @@ describe('box unit commands on the host (executed)', () => {
     )
     const refused = await runMisbehaving('echo "Unit is masked." >&2; exit 1')
     expect(refused).toEqual({ exitCode: 1, stdout: '', stderr: 'Unit is masked.\n', calls: 1 })
+  })
+
+  it('user mode repeats a restart as a start once systemd took up the first one', async () => {
+    const now = Math.round(Number((await Bun.file('/proc/uptime').text()).split(' ')[0]) * 1e6)
+    for (const [job, startedAt, verb] of [
+      ['77', 0, 'start'], // still running
+      ['0', now + 60e6, 'start'], // finished since
+      ['', now - 60e6, 'restart'], // never arrived
+    ] as const) {
+      const result = await runMisbehaving(
+        '[ "$n" -gt 1 ] || kill -KILL $$; echo "$2 $3"',
+        '',
+        `case "$*" in *" Job "*) echo ${job} ;; *) echo ${startedAt} ;; esac; exit 0`
+      )
+      expect([result.exitCode, result.stdout]).toEqual([0, `${verb} ficus-sandbox-server.service\n`])
+    }
+    const unknown = await runMisbehaving('[ "$n" -gt 1 ] || kill -KILL $$; echo "$2"', '', 'exit 1')
+    expect([unknown.exitCode, unknown.stdout]).toEqual([124, ''])
   })
 
   it('user mode shares the time limit of the locked command between a call and its repeat', async () => {

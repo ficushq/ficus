@@ -30,13 +30,12 @@ export interface RunningStartup {
   failing?: boolean
 }
 
-/** The startups that occupy a slot. A slow one gives its slot back, so that it
- * cannot hold up the others, but at most as many as the host has slots: twice
- * the limit is the most that ever runs at once. */
-export function startupsInSlots(starting: readonly RunningStartup[], limit: number): Set<string> {
-  const slow = new Set(starting.filter((start) => start.slow).map((start) => start.sandboxId))
-  const released = new Set([...slow].slice(0, limit))
-  return new Set(starting.map((start) => start.sandboxId).filter((id) => !released.has(id)))
+/** The startups that occupy a slot. One slow startup, whichever it is, does not
+ * count, so that it cannot hold up the others. Only one: the limit protects the
+ * host's memory, and limit + 1 is the most that ever runs at once. */
+export function startupsInSlots(starting: readonly RunningStartup[]): Set<string> {
+  const released = starting.find((start) => start.slow)?.sandboxId
+  return new Set(starting.map((start) => start.sandboxId).filter((id) => id !== released))
 }
 
 /** CPU quotas are ceilings, not exclusive reservations. Squads share the host. */
@@ -81,7 +80,7 @@ export function withHostStartupCapacity(
   const total = capacity.startupLimit!
   const running = new Set(starting.map((start) => start.sandboxId))
   const added = new Set(incoming.filter((sandboxId) => !running.has(sandboxId)))
-  const current = startupsInSlots(starting, total)
+  const current = startupsInSlots(starting)
   const failing = new Set(starting.filter((start) => start.failing).map((start) => start.sandboxId))
   const limit = total - (options.background || options.failing ? 1 : 0)
   const allowed =

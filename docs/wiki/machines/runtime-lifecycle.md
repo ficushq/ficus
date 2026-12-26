@@ -115,7 +115,9 @@ Per-box work (parks, removals, setup recovery, spec reconciles, warmups) runs in
 lanes of three boxes at a time (`services/sandbox/box-task-pool.ts`). A box that
 takes longer than 20 seconds goes on in the background and gives its place to the
 next one, so it delays neither the other boxes nor the rest of the tick; later
-ticks leave it out until it is done. At most 16 boxes per lane run at once. Setup
+ticks leave it out until it is done and take it last after that. All lanes together
+run at most four boxes at once, slow ones included, and one of these places is only
+for parks. Setup
 recovery leaves out boxes in their provisioning cooldown and takes those that
 failed less often first. The steps:
 

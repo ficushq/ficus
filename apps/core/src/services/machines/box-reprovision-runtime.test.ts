@@ -162,7 +162,7 @@ it('reaches the box user manager without opening a logind session', async () => 
   // runtime directory, without the caller's session bus.
   const userctl = captureRuntimeCommand(squad)
     .replaceAll(`'\\''`, `'`)
-    .match(/^userctl\(\) \{.*?"\$@"; \}$/ms)?.[0]
+    .match(/^userctl\(\) \{.*?(?=^boxctl\(\))/ms)?.[0]
   expect(userctl).toBeDefined()
   const dir = await mkdtemp(join(tmpdir(), 'reprovision-userctl-'))
   try {

@@ -26,7 +26,7 @@ export interface HostResource {
 /** `startup` is set while the claim's physical generation runs. Never stored. */
 type Claim = typeof machineCapacityClaims.$inferInsert & { startup?: RunningStartup }
 
-/** The oldest generations first: they are the first to give their slot back. */
+/** The oldest generations first. */
 function runningStartups(claims: Claim[], machineId: string): RunningStartup[] {
   return claims
     .filter((claim) => claim.startup && claim.machineId === machineId)
@@ -302,7 +302,7 @@ export async function readHostCapacity(
   const capacity = evaluateHostBoxCounts(machine?.capabilities.cpus, current, projected)
   return {
     ...capacity,
-    startingBoxes: startupsInSlots(runningStartups(claims, machineId), capacity.startupLimit!).size,
+    startingBoxes: startupsInSlots(runningStartups(claims, machineId)).size,
   }
 }
 

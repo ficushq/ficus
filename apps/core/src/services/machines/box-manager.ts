@@ -1488,7 +1488,7 @@ export async function startBoxAndAwaitHealth(
     throw new SshTimeoutError(`${starting} did not finish: ${restartRes.stderr.trim() || 'no message'}`, timeoutMs)
   }
   if (restartRes.exitCode === BOX_LOCK_TIMEOUT_EXIT_CODE) {
-    throw new BoxLockTimeoutError(sandboxId, machine.name, restartRes.stderr)
+    throw new BoxLockTimeoutError(sandboxId, machine.name, restartRes.stderr, `starting ${ctl.unit}`)
   }
   if (restartRes.exitCode === BOX_PORT_BUSY_EXIT_CODE) {
     throw new BoxPortBusyError(sandboxId, machine.name, port, restartRes.stderr, 'resume')

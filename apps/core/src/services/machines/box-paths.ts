@@ -169,19 +169,31 @@ export function boxUnitControl(input: { sandboxId: string; unixUser: string }): 
  * is involved. box-provision.sh's `sysu` reaches the manager the same way.
  *
  * Both calls share `<seconds>` (120 when empty). A call that was interrupted or
- * did not answer in the first half is repeated once in what is left: every verb
- * used here can be repeated, and systemd keeps working on a job whose client is
- * gone. `timeout`, as root, ends the client; systemctl says nothing then, so the
+ * did not answer in the first half is repeated once in what is left. systemd keeps
+ * working on a job whose client is gone, and a repeated stop or start joins that
+ * job. A repeated restart would begin a start in progress again, so it is sent as
+ * a start when systemd already took up the first one. `timeout`, as root, ends the client; systemctl says nothing then, so the
  * script names the box, the call and the reason, and exits 124 for both.
  */
 export const BOX_USER_SYSTEMCTL_SCRIPT = `u=$1; t=\${2:-120}; shift 2; uid=$(id -u -- "$u") || exit 1
 [ "$t" -ge 1 ] || { echo "box $u: systemctl --user $*: no time was left for this call" >&2; exit 124; }
 s=$(date +%s); m=$(((t + 1) / 2)); again=1
+read -r b _ </proc/uptime; b=\${b%.*}\${b#*.}
 left() { l=$((s + m - $(date +%s))); [ "$l" -ge 1 ] || l=1; }
+user() { left; timeout -k 1s "\${l}s" runuser -u "$u" -- env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user "$@"; }
+taken_up() {
+job=$(user show -p Job --value "$1") && at=$(user show -p InactiveExitTimestampMonotonic --value "$1") || return 2
+case $job in ''|0) [ "$((\${at:-0} / 10000))" -ge "$b" ] ;; esac
+}
 while :; do
 rc=0; left; timeout -k 1s "\${l}s" systemctl start "user@$uid.service" || rc=$?
 if [ "$rc" = 0 ]; then
-left; timeout -k 1s "\${l}s" runuser -u "$u" -- env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user "$@" || rc=$?
+if [ "$again" = 0 ] && [ "$1" = restart ]; then
+known=0; taken_up "$2" || known=$?
+[ "$known" != 2 ] || { rc=124; break; }
+[ "$known" = 1 ] || { shift; set -- start "$@"; }
+fi
+user "$@" || rc=$?
 fi
 [ "$rc" = 124 ] || [ "$rc" -gt 128 ] || exit "$rc"
 [ "$again" = 1 ] && [ $((s + t - $(date +%s))) -ge 2 ] || break

@@ -85,20 +85,21 @@ describe('shared host admission', () => {
     }
   })
 
-  test('slow startups give their slots back, up to as many as the host has', () => {
+  test('one slow startup gives its slot back, and no more than one', () => {
     for (const cpus of [2, 8]) {
       const capacity = evaluateHostCapacity(cpus, [], ['agent_a'])
       const limit = hostStartupLimit(cpus)
       const slow = Array.from({ length: limit }, (_, i) => ({ sandboxId: `slow_${i}`, slow: true }))
-      const quick = Array.from({ length: limit - 1 }, (_, i) => ({ sandboxId: `quick_${i}` }))
-      expect(withHostStartupCapacity(capacity, slow, ['agent_next'])).toMatchObject({ allowed: true, startingBoxes: 0 })
-      expect(withHostStartupCapacity(capacity, [...slow, ...quick], ['agent_next']).allowed).toBe(true)
-      // Never more than twice the limit at once.
-      const all = [...slow, ...quick, { sandboxId: 'slow_more', slow: true }]
-      expect(withHostStartupCapacity(capacity, all, ['agent_next'])).toMatchObject({
-        allowed: false,
-        startingBoxes: limit,
+      expect(withHostStartupCapacity(capacity, slow, ['agent_next'])).toMatchObject({
+        allowed: true,
+        startingBoxes: limit - 1,
       })
+      // limit + 1 run now, however many of them are slow.
+      for (const next of [{ sandboxId: 'agent_next' }, { sandboxId: 'agent_next', slow: true }])
+        expect(withHostStartupCapacity(capacity, [...slow, next], ['agent_more'])).toMatchObject({
+          allowed: false,
+          startingBoxes: limit,
+        })
     }
   })
 

@@ -584,7 +584,19 @@ test('a setup that keeps failing waits longer each time, also after a capacity w
   const setupFailure = new VmPostProvisionSetupError(new Error('synthetic asset failure'))
   const noCapacity = Object.assign(new Error('no slot'), { name: 'HostCapacityUnavailableError', result: {} })
   const outcomes: { count: number; delay: number }[] = []
-  for (const failure of [setupFailure, setupFailure, setupFailure, noCapacity, setupFailure]) {
+  const physical = new Error('synthetic physical failure')
+  // The physical count must not reach the setup count through a capacity wait.
+  for (const failure of [
+    physical,
+    physical,
+    noCapacity,
+    setupFailure,
+    noCapacity,
+    setupFailure,
+    setupFailure,
+    noCapacity,
+    setupFailure,
+  ]) {
     await expect(
       coalesceVmProvision(
         id,
@@ -606,6 +618,10 @@ test('a setup that keeps failing waits longer each time, also after a capacity w
       .where(eq(attempts.id, row!.id))
   }
   expect(outcomes).toEqual([
+    { count: 1, delay: 30 },
+    { count: 2, delay: 60 },
+    { count: 2, delay: 0 },
+    { count: 0, delay: 0 },
     { count: 0, delay: 0 },
     { count: 1, delay: 30 },
     { count: 2, delay: 60 },

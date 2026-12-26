@@ -37,19 +37,42 @@ describe('BoxTaskPool', () => {
     expect(seen).toEqual(['slow', 'x', 'y', 'slow'])
   })
 
-  test('slow boxes never exceed the total of a lane, and do not count in another', async () => {
-    const pool = new BoxTaskPool({ concurrency: 1, slowAfterMs: 1, maxRunning: 2 })
+  test('all lanes share one limit, slow boxes included, and one place is kept for stops', async () => {
+    const pool = new BoxTaskPool({ slowAfterMs: 1 })
     const release = Promise.withResolvers<void>()
     const seen: string[] = []
     const task = async (box: string) => {
       seen.push(box)
       await release.promise
     }
-    await pool.run('a', ['1', '2', '3'], id, task)
-    expect(seen).toEqual(['1', '2'])
-    await pool.run('b', ['4'], id, task)
-    expect(seen).toEqual(['1', '2', '4'])
+    await pool.run('setup', ['1', '2', '3', '4'], id, task)
+    await pool.run('warm-squads', ['5'], id, task)
+    expect(seen).toEqual(['1', '2', '3'])
+    await pool.run('stop', ['6', '7'], id, task)
+    expect(seen).toEqual(['1', '2', '3', '6'])
     release.resolve()
+    await pool.stop()
+  })
+
+  test('boxes that were slow go last the next time, so that they cannot keep the others out', async () => {
+    const pool = new BoxTaskPool({ slowAfterMs: 5 })
+    const boxes = ['s1', 's2', 's3', 's4', 'ok']
+    let release = Promise.withResolvers<void>()
+    const seen: string[] = []
+    const task = async (box: string) => {
+      seen.push(box)
+      if (box !== 'ok') await release.promise
+    }
+    await pool.run('stop', boxes, id, task)
+    expect(seen).toEqual(['s1', 's2', 's3', 's4'])
+    release.resolve()
+    await Bun.sleep(1)
+    release = Promise.withResolvers<void>()
+    seen.length = 0
+    await pool.run('stop', boxes, id, task)
+    expect(seen[0]).toBe('ok')
+    release.resolve()
+    await pool.stop()
   })
 
   test('stopping starts nothing more and waits a bounded time for what runs', async () => {
