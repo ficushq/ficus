@@ -24,6 +24,16 @@ The same job runs `bun run test` in `packages/shared`, `packages/client-core`,
 `apps/docs` tests, but only for changes to docs paths, and it is not a required
 check.
 
+It is also the only lane for `scripts/machine/nix-cache.test.sh`, which runs the
+shared Nix cache functions against real Git repositories. The step fails unless
+all 11 checks pass and nothing else is printed.
+
+`test / core` keeps its PostgreSQL data in memory (`--tmpfs`), as
+`docker-compose.test.yml` does locally. With the data on the runner's disk, every
+commit waits for a flush. On 26 December 2026 the disk probably stalled for about
+ten seconds: the Nix cache suite, which then also ran in this job, and a database
+test that normally takes 5 ms both reached the 5-second limit, one after the other.
+
 ### What blocks a merge
 
 The ruleset for `main` requires three checks: `lint`, `test` and `CLA Check`.

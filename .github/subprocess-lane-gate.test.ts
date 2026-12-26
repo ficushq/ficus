@@ -402,4 +402,11 @@ describe('subprocess lane PostgreSQL pull retry', () => {
     const image = (run: string) => run.match(/paradedb\/paradedb\S*/)![0]
     expect(image(lane.run)).toBe(image(test.run))
   })
+
+  test('the test-core database lives in memory, like the local test database', () => {
+    const compose = Bun.YAML.parse(readFileSync(join(REPO_ROOT, 'docker-compose.test.yml'), 'utf8')) as any
+    const [dataDirectory] = compose.services.postgres.tmpfs
+    expect(dataDirectory).toBe('/var/lib/postgresql')
+    expect(workflowStep('test-core', 'Start PostgreSQL').run).toContain(`--tmpfs ${dataDirectory} `)
+  })
 })

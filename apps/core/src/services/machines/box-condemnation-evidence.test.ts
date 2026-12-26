@@ -1,19 +1,29 @@
 import { afterEach, describe, expect, it } from 'bun:test'
-import { eq } from 'drizzle-orm'
+import { randomUUID } from 'crypto'
+import { eq, inArray } from 'drizzle-orm'
 import { boxCondemnationEvidence, db } from '../../db'
 import { persistBoxCondemnationEvidence } from './box-condemnation-evidence'
 
-const sandboxId = 'squad_11111111-1111-1111-1111-111111111111'
+// Every test gets its own box. A test that times out while its insert is still
+// committing leaves a row that no cleanup can see yet, and a shared box would
+// hand that row to the next test as an extra generation.
+const createdSandboxIds: string[] = []
 
-async function clearEvidence() {
-  await db.delete(boxCondemnationEvidence).where(eq(boxCondemnationEvidence.sandboxId, sandboxId))
+function newSandboxId(): string {
+  const sandboxId = `squad_${randomUUID()}`
+  createdSandboxIds.push(sandboxId)
+  return sandboxId
 }
 
-afterEach(clearEvidence)
+afterEach(async () => {
+  await db
+    .delete(boxCondemnationEvidence)
+    .where(inArray(boxCondemnationEvidence.sandboxId, createdSandboxIds.splice(0)))
+})
 
 describe('persistBoxCondemnationEvidence', () => {
   it('leaves the complete condemnation reason answerable from the DB after the box is gone', async () => {
-    await clearEvidence()
+    const sandboxId = newSandboxId()
     const observedAt = new Date('2026-08-21T16:00:00.000Z')
     await persistBoxCondemnationEvidence({
       sandboxId,
@@ -69,7 +79,7 @@ describe('persistBoxCondemnationEvidence', () => {
   })
 
   it('allocates a monotonic generation for later condemnation episodes', async () => {
-    await clearEvidence()
+    const sandboxId = newSandboxId()
     const base = {
       sandboxId,
       machineId: '11111111-1111-4111-8111-111111111111',

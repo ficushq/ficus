@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const workflow = readFileSync(join(import.meta.dir, 'workflows/ci.yml'), 'utf8')
@@ -125,6 +126,35 @@ describe('setup helper CI gate', () => {
     expect(step).toContain('FICUS host-migration e2e section: ENABLED')
     expect(step).not.toContain('continue-on-error')
     expect(step).not.toContain('if:')
+  })
+})
+
+describe('shared Nix cache suite CI gate', () => {
+  const jobs = (Bun.YAML.parse(workflow) as { jobs: Record<string, { steps: Array<Record<string, string>> }> }).jobs
+  const step = jobs['test-gates']!.steps.find((candidate) => candidate.name === 'Run shared Nix cache suite')!
+
+  /** Runs the real step against a stand-in for the suite. */
+  function runStep(suite: string): number {
+    const dir = mkdtempSync(join(tmpdir(), 'nix-cache-gate-'))
+    try {
+      mkdirSync(join(dir, 'scripts/machine'), { recursive: true })
+      writeFileSync(join(dir, 'scripts/machine/nix-cache.test.sh'), suite)
+      return Bun.spawnSync(['bash', '-e', '-c', step.run!], { cwd: dir }).exitCode
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  // No other lane runs this suite, so the step has to hold everything it proves.
+  test('passes only a complete, clean run that exits 0', () => {
+    const done = "echo '11 cache integration checks passed'"
+    expect(step['continue-on-error']).toBeUndefined()
+    expect(step.if).toBeUndefined()
+    expect(runStep(`echo 'PASS one'\n${done}\n`)).toBe(0)
+    expect(runStep("echo 'PASS one'\n")).not.toBe(0)
+    expect(runStep("echo 'PASS one'\necho '10 cache integration checks passed'\n")).not.toBe(0)
+    expect(runStep(`echo 'PASS one'\necho 'fatal: bad object' >&2\n${done}\n`)).not.toBe(0)
+    expect(runStep(`echo 'PASS one'\n${done}\nexit 3\n`)).not.toBe(0)
   })
 })
 

@@ -3239,6 +3239,8 @@ describe('box-provision.sh unit modes (--print-units dry run)', () => {
   })
 })
 
+// The cache functions themselves run against real Git repositories in
+// scripts/machine/nix-cache.test.sh, a step of CI's `test / gates` job.
 describe('shared machine Nix cache', () => {
   it('cleans successful and failed installs without changing their exit status', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ficus-nix-install-'))
@@ -3274,21 +3276,6 @@ describe('shared machine Nix cache', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
-  })
-
-  it.skipIf(process.platform !== 'linux')('reuses public objects while preserving private cache state', async () => {
-    const proc = Bun.spawn(['bash', join(repoRoot, 'scripts/machine/nix-cache.test.sh')], {
-      stdout: 'pipe',
-      stderr: 'pipe',
-      stdin: 'ignore',
-    })
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ])
-    expect({ code, stderr }).toEqual({ code: 0, stderr: '' })
-    expect(stdout).toContain('11 cache integration checks passed')
   })
 })
 
