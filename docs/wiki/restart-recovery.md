@@ -798,6 +798,11 @@ stream. Deterministic client regressions advance a mocked clock through ten quie
 minutes, then deliver a split terminal SSE frame; separate fixtures inject timeout,
 reset and truncated-EOF outcomes. `quiet-command.integration.test.ts` runs a silent command
 through the real client, SSH tunnel, socket proxy and box server with Bun's limit shortened.
-None of them verify a live network or deployed executor version. The reported long-foreground losses do not
-establish silence, a specific duration limit or restart as their cause. No timeout
-redesign or live restart/deployment is part of this recovery-accounting repair.
+None of them verify a live network or deployed executor version.
+
+The long foreground commands that were reported lost with failure class `timeout` were quiet ones: Bun's
+300-second limit ended their connections, which the heartbeat now prevents. A loss is logged as
+`Bash command lost its outcome`. There, `sinceLastFrameMs` is the time since the last data of the command
+and `sinceLastByteMs` the time since anything arrived, heartbeats included. If only the first one is
+long, the connection worked and the command was quiet; if both are, the box server or the connection was
+silent.
