@@ -40,6 +40,8 @@ let squadId: string
 let agent: Agent
 let root: string
 let fixtures: Fixture[]
+/** Resolved when the first and the second pickup have opened their session. */
+let opened: Array<ReturnType<typeof Promise.withResolvers<void>>>
 let ran: string[]
 let delivered: Array<[status: string, result: string]>
 let created: AgentRunner[]
@@ -75,6 +77,7 @@ async function controlledSession(toolCalls: ToolCallTracker) {
     }
   }
   fixtures.push(fixture)
+  opened[fixtures.length - 1]?.resolve()
   return new AgentSession(fixture.session)
 }
 
@@ -123,6 +126,7 @@ beforeEach(async () => {
   await maintenanceStore.refresh()
   root = mkdtempSync(join(tmpdir(), 'lost-tool-results-'))
   fixtures = []
+  opened = [Promise.withResolvers<void>(), Promise.withResolvers<void>()]
   ran = []
   delivered = []
   created = []
@@ -149,6 +153,15 @@ afterEach(async () => {
   rmSync(root, { recursive: true, force: true })
 })
 
+/** Read the database until `condition` holds; a state that never comes fails the test instead of hanging it. */
+async function until(condition: () => Promise<boolean>) {
+  for (let turn = 0; turn < 2_000; turn++) {
+    if (await condition()) return
+    await clock.settle()
+  }
+  throw new Error(`Never happened: ${condition}`)
+}
+
 function useRunner(Runner: typeof ControlledRunner | typeof ControlledSubagentRunner) {
   createRunner?.mockRestore()
   createRunner = spyOn(runners, 'createRunner').mockImplementation(async (owner, execution) => {
@@ -162,9 +175,9 @@ function useRunner(Runner: typeof ControlledRunner | typeof ControlledSubagentRu
 async function stuckRun() {
   const execution = await agent.queueExecution({ message: 'do the work' })
   expect(await attemptPickup(execution)).toBe('started')
-  while (!fixtures[0]) await clock.settle()
-  await fixtures[0].waitForRequest(1)
-  fixtures[0].replyWithTools(0, [
+  await opened[0]!.promise
+  await fixtures[0]!.waitForRequest(1)
+  fixtures[0]!.replyWithTools(0, [
     { id: 'call-bash', name: 'squad_bash', arguments: {} },
     { id: 'call-read', name: 'read', arguments: {} },
   ])
@@ -191,25 +204,25 @@ test('the run is continued with the kept results and the waiting steer message, 
   expect(await statusOf(execution)).toBe('running')
   await clock.advance(1)
   await runner
-  while ((await statusOf(execution)) === 'running') await clock.settle()
+  await until(async () => (await statusOf(execution)) !== 'running')
   expect(await statusOf(execution)).toBe('queued')
   expect(getSession(agent.id)).toBeUndefined()
   expect((await rows()).map((row) => row.content)).toContain(TOOL_RESULTS_LOST_NOTICE)
 
   expect(await attemptPickup(await Execution.mustFind(execution.id))).toBe('started')
-  while (!fixtures[1]) await clock.settle()
-  await fixtures[1].waitForRequest(1)
-  expect(toolResults(fixtures[1], 0)).toEqual([
+  await opened[1]!.promise
+  await fixtures[1]!.waitForRequest(1)
+  expect(toolResults(fixtures[1]!, 0)).toEqual([
     ['call-bash', 'squad_bash result'],
     ['call-read', 'read result'],
   ])
-  const prompt = JSON.stringify(fixtures[1].requests[0]!.messages.at(-1))
+  const prompt = JSON.stringify(fixtures[1]!.requests[0]!.messages.at(-1))
   expect(prompt).toContain('their results did not reach you')
   expect(prompt).toContain('look at this first')
   expect(ran.sort()).toEqual(['read', 'squad_bash'])
 
   // The stuck step answers after all. The old session may neither ask the model nor write anything.
-  const file = fixtures[1].session.sessionManager.getSessionFile()!
+  const file = fixtures[1]!.session.sessionManager.getSessionFile()!
   const before = await Bun.file(file).text()
   release()
   await clock.settle()
@@ -217,9 +230,9 @@ test('the run is continued with the kept results and the waiting steer message, 
   expect(await Bun.file(file).text()).toBe(before)
   expect(await statusOf(execution)).toBe('running')
 
-  fixtures[1].reply(0)
+  fixtures[1]!.reply(0)
   await completed.promise
-  while ((await statusOf(execution)) === 'running') await clock.settle()
+  await until(async () => (await statusOf(execution)) !== 'running')
   expect(await statusOf(execution)).toBe('completed')
   const saved = (await rows()).flatMap((row) => (row.metadata as MessageMetadata | null)?.content ?? [])
   const results = saved.flatMap((block) => (block.type === 'tool_use' ? [block.toolCall] : []))
@@ -240,7 +253,7 @@ test('abort-tool continues a stuck run at once, and records nothing as cut off w
     time.mockRestore()
   }
   await runner
-  while ((await statusOf(execution)) === 'running') await clock.settle()
+  await until(async () => (await statusOf(execution)) !== 'running')
   expect(await statusOf(execution)).toBe('queued')
   const entries = SessionManager.continueRecent(root, root).getEntries()
   expect(entries.filter((entry) => entry.type === 'message' && entry.message.role === 'toolResult')).toHaveLength(2)
@@ -254,7 +267,7 @@ test('a person who stops the agent wins over continuing it', async () => {
   await db.update(executions).set({ status: 'stopping' }).where(eq(executions.id, execution.id))
   await clock.advance(LOST_RESULTS_SILENCE_MS)
   await runner
-  while ((await statusOf(execution)) === 'stopping') await clock.settle()
+  await until(async () => (await statusOf(execution)) !== 'stopping')
   expect(await statusOf(execution)).toBe('stopped')
   expect(getSession(agent.id)).toBeUndefined()
 })
@@ -292,10 +305,13 @@ describe.each([
       await runner
       const late = created[0]!
       if (late instanceof ControlledSubagentRunner) late.failLate()
-      await clock.settle()
-      expect(await statusOf(execution)).toBe('running')
+      // Far more database turns than completing the run would take: it must not even begin.
+      for (let turn = 0; turn < 300; turn++) {
+        await clock.settle()
+        expect(await statusOf(execution)).toBe('running')
+      }
       proceed.resolve()
-      while ((await statusOf(execution)) === 'running') await clock.settle()
+      await until(async () => (await statusOf(execution)) !== 'running')
     } finally {
       proceed.resolve()
       held.mockRestore()
@@ -316,7 +332,7 @@ describe.each([
     await runner
     const stopped = async () =>
       (await statusOf(execution)) === 'stopped' && (Runner === ControlledRunner || delivered.length > 0)
-    while (!(await stopped())) await clock.settle()
+    await until(stopped)
     const interrupted = (await rows()).filter((row) => row.content === '[System] Agent was interrupted.')
     expect(interrupted).toHaveLength(1)
     expect(delivered).toEqual(Runner === ControlledRunner ? [] : [['stopped', 'Subagent stopped.']])
@@ -330,7 +346,7 @@ test('a stop that arrives while the run is being continued also tells the parent
   await db.update(executions).set({ status: 'stopping' }).where(eq(executions.id, execution.id))
   await clock.advance(LOST_RESULTS_SILENCE_MS)
   await runner
-  while (delivered.length === 0) await clock.settle()
+  await until(async () => (await statusOf(execution)) === 'stopped' && delivered.length > 0)
   expect(await statusOf(execution)).toBe('stopped')
   expect(delivered).toEqual([['stopped', 'Subagent stopped.']])
   expect((await rows()).map((row) => row.content)).toContain('[System] Agent was interrupted.')
