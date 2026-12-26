@@ -257,7 +257,7 @@ export async function apiFetch(path: string, init: RequestInit = {}): Promise<Re
   })
 }
 
-export async function apiDelete<T = void>(path: string, body?: unknown): Promise<T> {
+export async function apiDelete<T = void>(path: string, body?: unknown, options?: { timeoutMs: number }): Promise<T> {
   const response = await fetch(`${config.apiUrl}${path}`, {
     method: 'DELETE',
     headers: {
@@ -265,6 +265,7 @@ export async function apiDelete<T = void>(path: string, body?: unknown): Promise
       ...getAuthHeaders(),
     },
     body: body ? JSON.stringify(body) : undefined,
+    ...(options && { signal: AbortSignal.timeout(options.timeoutMs) }),
   })
   if (!response.ok) await throwApiError(response)
   if (response.status === 204) return undefined as T

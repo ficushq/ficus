@@ -9,7 +9,7 @@
  * the plan succeeded and said so; otherwise every shard must have succeeded.
  */
 import { appendFile } from 'node:fs/promises'
-import { classifyEvent } from './macos-ci-gate'
+import { changedPaths, classifyEvent } from './macos-ci-gate'
 import { RENDERED_CHECKS, coverageByCheck, planShards, selectChecks } from '../apps/web/scripts/rendered-checks'
 
 export interface Shard {
@@ -33,21 +33,6 @@ export function validatePlanOutcome(planResult: string, run: string, runResult: 
   }
 }
 
-async function changedPaths(range: string): Promise<string[]> {
-  // --no-renames lists both sides of a rename, so a moved component still selects its checks.
-  const child = Bun.spawn(['git', 'diff', '--name-only', '--no-renames', '-z', range], {
-    stdout: 'pipe',
-    stderr: 'pipe',
-  })
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(child.stdout).arrayBuffer(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ])
-  if (exitCode !== 0) throw new Error(`git diff failed (${exitCode}): ${stderr.trim()}`)
-  return new TextDecoder().decode(stdout).split('\0').filter(Boolean)
-}
-
 async function selection(): Promise<{ checks: string[]; reason: string }> {
   const every = RENDERED_CHECKS.map((check) => check.script)
   try {
@@ -59,7 +44,7 @@ async function selection(): Promise<{ checks: string[]; reason: string }> {
         console.warn('::warning::rendered check selection failed closed: invalid-range')
       return { checks: every, reason: decision.reason }
     }
-    const paths = await changedPaths(`${decision.base}${decision.separator}${decision.head}`)
+    const paths = await changedPaths(decision)
     const selected = selectChecks(paths, await coverageByCheck())
     return { checks: selected.checks, reason: selected.all ? `${selected.reason} changed` : 'covered paths changed' }
   } catch (error) {

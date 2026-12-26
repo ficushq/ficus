@@ -38,6 +38,7 @@ import {
   type WorkStreamWaitRow,
 } from '../work-streams/waits'
 import { WorkflowError } from './catalog'
+import { flowMessageStreamId, type FlowMessage } from './flow-message'
 import { currentMergeApproval } from './merge-review'
 import { settledPrimaryKey } from './delivery-passes'
 import {
@@ -507,10 +508,10 @@ async function refusalAlreadySent(key: string) {
 }
 
 /** The agent a refusal goes to: the delivery participant, or the manager when there is none. */
-async function refusalRecipient(run: typeof workStreamFlowRuns.$inferSelect, squadId: string) {
+async function refusalRecipient(run: typeof workStreamFlowRuns.$inferSelect, squadId: string, store: DbHandle = db) {
   const owner = completionDeliveryOwner(run)
   if (owner) return owner.agentId
-  const [squad] = await db.select({ managerId: squads.managerAgentId }).from(squads).where(eq(squads.id, squadId))
+  const [squad] = await store.select({ managerId: squads.managerAgentId }).from(squads).where(eq(squads.id, squadId))
   return squad?.managerId ?? null
 }
 
@@ -562,20 +563,17 @@ async function sendRefusal(
  * version it was refused at, and the recipient is still who it would go to. A parked stream holds it
  * until admission, which hands it over (`deliverMergeRefusal`).
  */
-export async function isCurrentMergeFinishMessage(message: { metadata: unknown; recipientId: string | null }) {
-  const metadata = message.metadata as { workStreamId?: unknown; flowVersion?: unknown; reason?: unknown } | null
+export async function isCurrentMergeFinishMessage(message: FlowMessage, store: DbHandle = db) {
+  const { metadata } = message
   // Owner notices are not crew mail; nothing about them goes stale.
   if (metadata?.reason !== 'refused' && metadata?.reason !== 'decided') return true
-  if (typeof metadata.workStreamId !== 'string' || typeof metadata.flowVersion !== 'number' || !message.recipientId)
-    return false
-  const [stream] = await db.select().from(workStreams).where(eq(workStreams.id, metadata.workStreamId))
-  const [run] = await db
-    .select()
-    .from(workStreamFlowRuns)
-    .where(eq(workStreamFlowRuns.workStreamId, metadata.workStreamId))
+  const workStreamId = flowMessageStreamId(message)
+  if (!workStreamId || typeof metadata.flowVersion !== 'number' || !message.recipientId) return false
+  const [stream] = await store.select().from(workStreams).where(eq(workStreams.id, workStreamId))
+  const [run] = await store.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, workStreamId))
   if (!stream || !run?.activated || stream.status !== 'active' || stream.pause) return false
   if (run.state.status !== 'completion-ready' || run.version !== metadata.flowVersion) return false
-  return (await refusalRecipient(run, stream.squadId)) === message.recipientId
+  return (await refusalRecipient(run, stream.squadId, store)) === message.recipientId
 }
 
 /** On admission: hand a refusal held while the stream was parked to its delivery participant. */

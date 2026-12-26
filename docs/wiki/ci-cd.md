@@ -213,6 +213,34 @@ exclusions live in `apps/web/pwaPrecache.ts`, which `vite.config.ts` also reads,
 so a new exclusion goes there. On success it prints the headroom each entry
 asset has under the limit.
 
+## Checkouts
+
+Jobs check out one commit, the `actions/checkout` default. Only `local-setup`
+uses `fetch-depth: 0`, because it updates a real clone. A job that needs more
+fetches just that, through `.github/fetch-with-retry.sh`:
+
+- The macOS and rendered-check planners fetch the commits and directory listings
+  behind the event's two ends, without file contents (`changedPaths` in
+  `.github/macos-ci-gate.ts`). The merge base and the changed paths are the ones
+  a full clone gives. When the fetch fails, the planners fail closed and select
+  everything.
+- `test / core` and `Managed BigBrain Linux containment` each fetch one older
+  commit by its hash (`test / core` also needs its parent).
+
+On 25 December 2026 a full checkout downloaded 162 MiB, over half of it from other
+branches. One commit is 30 MiB, and the planners' history adds 6 MiB.
+
+Two full checkouts hung that day until the job limit cancelled them. Every
+workflow that checks out now sets `GIT_HTTP_LOW_SPEED_LIMIT` and
+`GIT_HTTP_LOW_SPEED_TIME`, so git gives up on a transfer that stays under 1,000
+bytes a second for 30 seconds. `actions/checkout` and the script make three
+attempts each. Only downloads are repeated, never tests. The limits do not cover
+opening the connection, which curl gives up on after 5 minutes.
+
+Do not add `filter` or `sparse-checkout` to `actions/checkout`: git then
+downloads the files while it writes the working tree, which the action does not
+retry. `.github/checkout.test.ts` checks these rules.
+
 ## Dependency installation
 
 Jobs run `bun install --frozen-lockfile` with no dependency cache. Do not add
@@ -308,7 +336,7 @@ allows the existing **20-second** TERM-to-KILL cleanup grace, and leaves time
 for reports before the target. The 21-minute job timeout is only a hang
 backstop, not a performance allowance: the final wall-time check still fails at
 600 seconds. Setup steps are individually bounded (at most 18 minutes combined),
-with 3 minutes for full-history checkout and 4 minutes for dependency installation
+with 3 minutes for checkout and 4 minutes for dependency installation
 to tolerate a slow package registry. The outer backstop leaves room for diagnostics even
 if setup consumes all those hang limits; an already-expired deadline starts no
 tests and fails with inventory diagnostics rather than waiting for cancellation.

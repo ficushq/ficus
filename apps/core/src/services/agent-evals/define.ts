@@ -196,4 +196,4 @@ export function endsWithChatQuestion(text: string): boolean {
 }
 
 /** Harness fidelity revision; historical recording bytes and verdicts remain unchanged. */
-export const HARNESS_REVISION = '2026-12-16-clean-helper-shell-v12'
+export const HARNESS_REVISION = '2026-12-26-slot-exit-codes-v13'

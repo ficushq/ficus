@@ -25,6 +25,12 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # Give up on a git download that stays under 1,000 bytes a second for 30 seconds.
+  # actions/checkout and .github/fetch-with-retry.sh then try again (docs/wiki/ci-cd.md).
+  GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+  GIT_HTTP_LOW_SPEED_TIME: '30'
+
 jobs:
   migration-numbers:
     name: Drizzle migration numbers
@@ -52,7 +58,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         # The base branch is fetched now rather than taken from the event, so a
         # re-run compares against main as it is at re-run time.
-        run: git fetch --no-tags --depth=1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" "${HEAD_SHA}"
+        run: bash .github/fetch-with-retry.sh --no-tags --depth=1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" "${HEAD_SHA}"
 
       - name: Check drizzle migration numbers
         env:

@@ -94,7 +94,8 @@ incident:
 
 - `ficus system logs` (Settings → Logs) reads the Core API and worker logs from
   their provider, returning at most 5000 lines per component
-  (`MAX_TAIL_LINES` in `apps/core/src/services/system-logs/types.ts`). On a
+  (`MAX_TAIL_LINES` in `apps/core/src/services/system-logs/types.ts`), or the
+  newest matches of a [search over a time range](../system-logs.md#searching-a-time-range). On a
   systemd install those lines come from the journal of the host Core runs on.
 - A local app's own output is appended to
   `.ficus/local-deployments/<id>/logs/current.log` in the squad workspace and is

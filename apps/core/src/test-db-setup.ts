@@ -6,6 +6,7 @@ import { withTestDbLockSync } from '@ficus/shared/testDbLock'
 import { isComposePostgresReady } from '@ficus/shared/testDbReady'
 import { findFreeTestDbPort, testDbPortFile, testDbProjectName } from '@ficus/shared/testDbPort'
 import { expectedCheckConstraints, expectedTableColumns, findSchemaDrift, parseColumnRows } from './db/expected-schema'
+import { DISABLE_JIT_SQL } from './db/jit'
 import { expectedForeignKeys, foreignKeyStatements } from './db/expected-foreign-keys'
 import { runnerTestSchemaCache } from './test-utils/schema-cache'
 import {
@@ -556,6 +557,9 @@ export async function setupTestDatabase(ciDatabaseUrl: string | undefined): Prom
     process.env.DATABASE_URL = TEST_DATABASE_URL
     console.warn(unavailableTestDbBanner(reason))
   } else {
+    // Migrations store this for Core's role on a real instance; this database is push-built.
+    runDdlOrExit(TEST_DATABASE_URL, [DISABLE_JIT_SQL], 'turn JIT compilation off')
+
     // Must happen before the push, in BOTH the local-container and the CI path: on
     // CI the index does not exist yet so this is a no-op, but locally the previous
     // run left it behind and the push would otherwise silently do nothing.

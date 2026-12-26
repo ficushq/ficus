@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY "idx_inbox_agent_undelivered" ON "inbox" USING btree ("recipient_id") WHERE "inbox"."recipient_type" = 'agent' AND "inbox"."read_at" IS NULL AND "inbox"."delivered_at" IS NULL;

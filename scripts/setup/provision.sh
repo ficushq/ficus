@@ -481,7 +481,7 @@ fi
 #                 confirm_scanned_host_key: an operator confirms the scanned
 #                 fingerprint, or a non-interactive run needs
 #                 --host-key-fingerprint, and otherwise refuses.
-VM_KNOWN_HOSTS=$(mktemp)
+VM_KNOWN_HOSTS=$(toolkit_mktemp)
 VM_HOST_KEY=''        # "<type> <base64>" the VM must present
 VM_HOST_KEY_DIR=''    # temp dir holding a generated private host key until the VM is created
 VM_HOST_KEY_PIN=''    # where that key is saved on this machine (hetzner/DO)
@@ -519,7 +519,7 @@ pin_exe_host_keys() {
 # subshell: it sets the globals above.
 VM_USER_DATA=''
 prepare_vm_host_key() {
-  VM_HOST_KEY_DIR=$(mktemp -d)
+  VM_HOST_KEY_DIR=$(toolkit_mktemp -d)
   chmod 700 "${VM_HOST_KEY_DIR}"
   generate_vm_host_key "${VM_HOST_KEY_DIR}"
   VM_HOST_KEY=$(awk '{ print $1 " " $2 }' "${VM_HOST_KEY_DIR}/ssh_host_ed25519_key.pub")
@@ -962,7 +962,7 @@ export COPYFILE_DISABLE=1
   "${SSH_USER}@${VM_HOST}:${REMOTE_DIR}/systemd/"
 
 # Rewrite key paths in the pushed config to their locations on the VM.
-REWRITTEN_CFG=$(mktemp)
+REWRITTEN_CFG=$(toolkit_mktemp)
 cp "${CFG_FILE}" "${REWRITTEN_CFG}"
 if [[ ${SRC_MODE} == git-ssh && -n ${DEPLOY_KEY} ]]; then
   yq -i ".source.deploy_key_path = \"${REMOTE_DIR}/keys/deploy_key\"" "${REWRITTEN_CFG}"
@@ -996,7 +996,7 @@ rm -f "${REWRITTEN_CFG}"
 "${SSH_BASE[@]}" "${SSH_USER}@${VM_HOST}" "chmod 600 ${REMOTE_DIR}/keys/* 2>/dev/null || true"
 
 # Secrets env file (0600, removed after the run).
-SECRETS_TMP=$(mktemp)
+SECRETS_TMP=$(toolkit_mktemp)
 {
   for name in "${FORWARD_ENVS[@]}"; do
     if [[ -n ${!name:-} ]]; then

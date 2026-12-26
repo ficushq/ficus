@@ -1,6 +1,7 @@
 import { SYSTEM_RECIPIENT_ID } from '@ficus/shared'
 import { and, eq, inArray } from 'drizzle-orm'
 import { agents, db, squads, workStreams } from '../../db'
+import type { FleetIncidentKind } from '../../db/schema'
 import { InboxMessage } from '../../entities/InboxMessage'
 import { getUserIdsWithPermission, hasPermission } from '../rbac'
 import { renderFleetIncidentMessage, type FleetIncidentNames } from './message'
@@ -106,6 +107,7 @@ export class FleetIncidentNotifier {
     now: Date
     limit?: number
     incidentIds?: readonly string[]
+    holdAlertsOf?: FleetIncidentKind
   }): Promise<FleetIncidentNotificationClaim[]> {
     return claimDueFleetIncidentNotifications(input)
   }
@@ -119,7 +121,12 @@ export class FleetIncidentNotifier {
     return markFleetIncidentNotificationDelivered(input)
   }
 
-  async drain(input: { now: Date; limit?: number; incidentIds?: readonly string[] }): Promise<void> {
+  async drain(input: {
+    now: Date
+    limit?: number
+    incidentIds?: readonly string[]
+    holdAlertsOf?: FleetIncidentKind
+  }): Promise<void> {
     const claims = await this.claimDue(input)
     await Promise.all(claims.map((claim) => this.deliver(claim, input.now)))
   }

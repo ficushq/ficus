@@ -8,14 +8,15 @@ import { effectiveMachineScripts, type PrebuiltReadOpts } from './machine-prebui
 import { BOX_PROVISION_REMOTE_PATH } from './box-provision-artifact'
 import type { Machine } from './queries'
 import { updateMachine as updateMachineDefault } from './queries'
-import { buildPushFileCommand, defaultSshRunner } from './ssh'
+import { buildScratchFileCommand } from './provision-scratch'
+import { defaultSshRunner } from './ssh'
 import type { SshRunner } from './ssh'
 import { createLogger } from '../../lib/infra/logger'
 
 const log = createLogger('machine-bootstrap')
 
 /**
- * Machine bootstrap: push + run `scripts/machine/bootstrap.sh` over SSH, parse
+ * Machine bootstrap: stream + run `scripts/machine/bootstrap.sh` over SSH, parse
  * the capabilities it reports, and stamp the machine row `ready` with the probed
  * capabilities and a `bootstrapVersion` (the sha256 of the script content — the
  * drift detector a future reconciler compares against). `box-provision.sh` is
@@ -30,8 +31,6 @@ const log = createLogger('machine-bootstrap')
  * bootstrap clears `lastError` back to null when it stamps `ready`.
  */
 
-/** Scratch path the bootstrap script is streamed to before being run. */
-const BOOTSTRAP_REMOTE_PATH = '/tmp/ficus-bootstrap.sh'
 /**
  * Wall-clock bound for the `bootstrap.sh` run (apt + bun + multi-user nix +
  * devbox on a fresh VM). Minutes, not the SSH runner's 30s default. 15 min
@@ -246,20 +245,6 @@ export async function waitForSshReady(
   throw new Error(`machine ${machine.name} SSH did not become ready after ${attempts} attempts`)
 }
 
-async function pushFile(
-  runner: SshRunner,
-  machine: Machine,
-  content: string,
-  remotePath: string,
-  mode: string
-): Promise<void> {
-  const command = buildPushFileCommand(remotePath, mode)
-  const result = await runner.run(machine, command, { stdin: content })
-  if (result.exitCode !== 0) {
-    throw new Error(`push to ${remotePath} failed (exit ${result.exitCode}): ${result.stderr.trim()}`)
-  }
-}
-
 export async function bootstrapMachine(machine: Machine, deps: BootstrapDeps = {}): Promise<MachineCapabilities> {
   const runner = deps.runner ?? defaultSshRunner
   const updateMachine = deps.updateMachine ?? (updateMachineDefault as UpdateMachineFn)
@@ -277,35 +262,43 @@ export async function bootstrapMachine(machine: Machine, deps: BootstrapDeps = {
 
   try {
     // 0. A freshly PROVISIONED VM (exe auto-provision) can return its SSH
-    //    endpoint before sshd is actually accepting, so the very first push
+    //    endpoint before sshd is actually accepting, so the very first command
     //    fails with "Connection closed by remote host" (exit 255) — observed on
     //    the tight background warmup path, which provisions and bootstraps within
     //    seconds. Wait for SSH to answer first. A BYO machine that is already up
     //    passes on the first probe (negligible).
     await waitReady(runner, machine)
 
-    // 1. Push bootstrap.sh (executable) to a scratch path.
-    await pushFile(runner, machine, effectiveBootstrapScript, BOOTSTRAP_REMOTE_PATH, '0755')
-
-    // 2. Run it: creates /opt/ficus, installs base packages + bun, writes the
-    //    manifest, and prints the capabilities marker on its final stdout line.
+    // 1. Stream bootstrap.sh into a private directory and run it from there, in
+    //    one command (see provision-scratch.ts). It creates /opt/ficus,
+    //    installs base packages + bun, writes the manifest, and prints the
+    //    capabilities marker on its final stdout line.
     //    When the machine opts into the egress lockdown, append the activation
     //    flag + one --core-cidr per configured Core CIDR. bootstrap.sh
     //    re-validates each CIDR before it reaches root nft, so shellQuote here is
     //    defence-in-depth, not the sole guard.
-    let runCommand = `bash ${shellQuote(BOOTSTRAP_REMOTE_PATH)} --version ${shellQuote(bootstrapVersion)}`
+    let run = `bash "$file" --version ${shellQuote(bootstrapVersion)}`
     if (machine.egressPolicy) {
       const coreEgressCidrs = deps.coreEgressCidrs ?? parseCoreEgressCidrs(process.env.FICUS_CORE_EGRESS_CIDR)
-      runCommand += ' --egress-lockdown'
+      run += ' --egress-lockdown'
       for (const cidr of coreEgressCidrs) {
-        runCommand += ` --core-cidr ${shellQuote(cidr)}`
+        run += ` --core-cidr ${shellQuote(cidr)}`
       }
     }
     // bootstrap.sh installs apt base packages + bun + multi-user nix + devbox;
     // on a fresh VM that is minutes, far past the SSH runner's 30s default, so
     // give it a generous wall-clock bound (validated against a live exe.dev VM
     // 2026-07-13, where the default 30s timed out mid-nix-install).
-    const result = await runner.run(machine, runCommand, { timeoutMs: BOOTSTRAP_RUN_TIMEOUT_MS })
+    // stdin carries the script, so the run itself reads from /dev/null.
+    const result = await runner.run(
+      machine,
+      buildScratchFileCommand({
+        fileName: 'bootstrap.sh',
+        content: effectiveBootstrapScript,
+        run: `${run} </dev/null`,
+      }),
+      { stdin: effectiveBootstrapScript, timeoutMs: BOOTSTRAP_RUN_TIMEOUT_MS }
+    )
     if (result.exitCode !== 0) {
       throw new Error(
         `bootstrap.sh failed on ${machine.name} (exit ${result.exitCode}): ` +
@@ -317,11 +310,11 @@ export async function bootstrapMachine(machine: Machine, deps: BootstrapDeps = {
     if (capabilities.bunConvergence === 'current')
       capabilities.bunVersion = bunVersionFromBootstrap(effectiveBootstrapScript)
 
-    // 3. Push box-provision.sh into /opt/ficus/bin (root-owned, created by
+    // 2. Push box-provision.sh into /opt/ficus/bin (root-owned, created by
     //    bootstrap.sh) for slice 2 to invoke per box. It is intentionally NOT
-    //    invoked here. Unlike the world-writable /tmp bootstrap push, this
-    //    target requires privilege, so stream it through `sudo install` — this
-    //    assumes the SSH user is a passwordless sudoer, exactly as bootstrap.sh
+    //    invoked here. The target is root-owned, so stream it through
+    //    `sudo install` — this assumes the SSH user is a passwordless sudoer,
+    //    exactly as bootstrap.sh
     //    itself already assumes for its own (root-included) `sudo` steps.
     //    BOX_PROVISION_REMOTE_PATH is a compile-time constant, so single-quoting
     //    it is sufficient (no interpolated user input).

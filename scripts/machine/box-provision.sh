@@ -1168,14 +1168,21 @@ try_box_tmp() {
 # own unit, which a reprovision restarts anyway, except for the tmux scopes
 # below. Docker without containers, D-Bus and the GnuPG services start again on
 # demand. Fails when this cannot be read, so an unreadable slice never counts
-# as idle.
+# as idle. A unit that ends while this looks is gone, not unreadable: systemd
+# removes a tmux scope in the moment its last process ends, and find then fails.
+# Ubuntu's find does so even with -ignore_readdir_race, so its message decides.
 box_manager_work() {
-  local uid manager units unit name
+  local uid manager units errors unit name
   uid="$(box_uid)" || return 1
   manager="${FICUS_HOST_ROOT}/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service"
   [ -d "${manager}" ] || return 1
-  units="$("${SUDO[@]}" find "${manager}" -mindepth 1 -type d \( -name '*.service' -o -name '*.scope' \) -prune -print 2>/dev/null)" || return 1
+  if ! units="$("${SUDO[@]}" env LC_ALL=C find "${manager}" -mindepth 1 -type d \( -name '*.service' -o -name '*.scope' \) -prune -print 2>&1)"; then
+    errors="$(grep '^find: ' <<<"${units}")" || return 1
+    ! grep -qv ': No such file or directory$' <<<"${errors}" || return 1
+  fi
   while IFS= read -r unit; do
+    # Not a path: a message.
+    case "${unit}" in /*) ;; *) continue ;; esac
     name="${unit##*/}"
     case "${name}" in
       '' | init.scope | "${USER_UNIT_NAME}" | "${USER_PROXY_NAME}" | docker.service | dbus.service | dbus-broker.service) continue ;;
@@ -2083,17 +2090,16 @@ sysu() {
 sysu_once() {
   local attempt rc err uid
   uid="$(box_uid)" || return 1
-  err="$(mktemp)"
   for attempt in 1 2 3; do
     rc=0
-    {
+    # stderr is captured in memory, never in a file; stdout passes through fd 3.
+    { err="$({
       "${SUDO[@]}" timeout --kill-after=5s 20s systemctl start "user@${uid}.service" &&
         "${SUDO[@]}" timeout --kill-after=5s 20s runuser -u "${UNIX_USER}" -- \
           env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/${uid}" systemctl --user "$@"
-    } 2>"${err}" || rc=$?
-    if [ "${rc}" = 0 ] || [ "${attempt}" = 3 ] || ! grep -q 'Transport endpoint is not connected' "${err}"; then
-      cat "${err}" >&2
-      rm -f "${err}"
+    } 2>&1 >&3 3>&-)" || rc=$?; } 3>&1
+    if [ "${rc}" = 0 ] || [ "${attempt}" = 3 ] || [[ "${err}" != *'Transport endpoint is not connected'* ]]; then
+      [ -z "${err}" ] || printf '%s\n' "${err}" >&2
       return "${rc}"
     fi
     echo "box-provision.sh: NOTE ${UNIX_USER} user manager bus disconnected during 'systemctl --user $1'; retrying" >&2

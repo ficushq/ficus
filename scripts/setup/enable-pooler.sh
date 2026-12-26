@@ -69,6 +69,10 @@ ENV_FILE="${SRC_DEST}/.env"
 [[ -f ${ENV_FILE} ]] || die "no rendered .env at ${ENV_FILE}"
 [[ -f ${FICUS_DB_CA_PATH} ]] || die "database CA not installed at ${FICUS_DB_CA_PATH}"
 
+# The run's private directory for staged files, removed on every exit.
+trap toolkit_scratch_cleanup EXIT
+require_root_capability
+
 if [[ ${DISABLE} -eq 0 ]]; then
   log_step "enable pooler 1/4: record database.pool in ${CONFIG}"
   as_root yq -i ".database.pool.enabled = true | .database.pool.size = ${SIZE} | .database.pool.reserve = ${RESERVE}" "${CONFIG}"

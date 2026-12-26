@@ -78,6 +78,62 @@ die_permanent() {
   exit "${PROVISION_EXIT_PERMANENT}"
 }
 
+# ------------------------------------------------------------------ temp files
+
+# The toolkit runs as root or as a passwordless sudoer, possibly on a host with
+# other users, so its temporary files never go in /tmp or another
+# world-writable directory. They go under this root-owned directory, which other
+# users cannot enter. The program is the same text as PROVISION_SCRATCH_PROGRAM
+# in apps/core/src/services/machines/provision-scratch.ts (which explains it).
+# The override is a test seam, not a config knob.
+PROVISION_SCRATCH_ROOT="${FICUS_PROVISION_SCRATCH_ROOT:-/var/lib/ficus/provision}"
+PROVISION_SCRATCH_PROGRAM='set -eu
+umask 077
+root=$1 uid=$2 gid=$3
+for path in "${root%/*}" "$root"; do
+  [ ! -L "$path" ] || { echo "refusing linked provisioning directory: $path" >&2; exit 3; }
+done
+[ -d "${root%/*}" ] || install -d -m 0755 -o root -g root "${root%/*}"
+install -d -m 0710 -o root -g "$gid" "$root"
+find "$root" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf -- {} + 2>/dev/null || true
+[ "${4:-}" != prepare ] || exit 0
+dir=$(mktemp -d "$root/run.XXXXXXXX")
+chown "$uid:$gid" "$dir"
+printf "%s\n" "$dir"'
+TOOLKIT_SCRATCH=''
+
+# Give a run its own directory. Every entrypoint that changes the host calls it
+# in its main shell, directly or through require_root_capability, and removes it
+# in its EXIT trap (toolkit_exit_trap or toolkit_scratch_cleanup) with whatever
+# a failed step left in it. world-writable-paths.test.ts checks that.
+toolkit_scratch_init() {
+  [[ -z ${TOOLKIT_SCRATCH} ]] || return 0
+  TOOLKIT_SCRATCH=$(as_root sh -c "${PROVISION_SCRATCH_PROGRAM}" sh "${PROVISION_SCRATCH_ROOT}" "$(id -u)" "${SUDO_GID:-$(id -g)}") ||
+    die "could not create a private directory under ${PROVISION_SCRATCH_ROOT}"
+}
+
+toolkit_scratch_cleanup() {
+  [[ -n ${TOOLKIT_SCRATCH} ]] || return 0
+  as_root rm -rf -- "${TOOLKIT_SCRATCH}" || true
+  TOOLKIT_SCRATCH=''
+}
+
+# mktemp for everything the toolkit writes. Only provision.sh and seed.sh have
+# no run directory: they change nothing on this host, and as an ordinary user
+# they get the platform's default directory. Without one, root's files still go
+# in the root-owned directory.
+# shellcheck disable=SC2120 # the entrypoints pass -d
+toolkit_mktemp() { # [-d]
+  if [[ -n ${TOOLKIT_SCRATCH} ]]; then
+    mktemp "$@" "${TOOLKIT_SCRATCH}/tmp.XXXXXXXX"
+  elif [[ ${EUID} -eq 0 ]]; then
+    sh -c "${PROVISION_SCRATCH_PROGRAM}" sh "${PROVISION_SCRATCH_ROOT}" 0 "${SUDO_GID:-$(id -g)}" prepare || return 1
+    mktemp "$@" "${PROVISION_SCRATCH_ROOT}/tmp.XXXXXXXX"
+  else
+    mktemp "$@"
+  fi
+}
+
 # ------------------------------------------------------------------ basics
 
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -183,7 +239,7 @@ install_pinned_bun() { # VERSION
     return 1
   fi
   log_info "installing bun ${version} (official installer, pinned)"
-  out=$(mktemp "/tmp/ficus-bun-install.XXXXXX")
+  out=$(toolkit_mktemp)
   if ! bun_official_install "${version}" >"${out}" 2>&1; then
     log_error "bun ${version}: the official installer failed (network to bun.sh / GitHub?):"
     tail -n 5 "${out}" >&2
@@ -251,15 +307,18 @@ ensure_system_bun_node() { # RUN_USER SOURCE_BUN
     PATH="${system_bin}:/usr/bin:/bin" test -x "${system_node}" ||
     die "managed Node runtime is not executable by ${run_user}"
 
-  smoke=$(mktemp "/tmp/ficus-node-smoke.XXXXXX")
-  printf '#!/usr/bin/env node\nconsole.log("stable-node-ok")\n' >"${smoke}"
-  chmod 0755 "${smoke}"
+  # The run user has to execute it, so it sits next to the closed directory, in
+  # a parent only root can write to.
+  as_root install -d -m 0755 -o root -g root "${PROVISION_SCRATCH_ROOT%/*}"
+  smoke=$(as_root mktemp "${PROVISION_SCRATCH_ROOT%/*}/node-smoke.XXXXXXXX")
+  printf '#!/usr/bin/env node\nconsole.log("stable-node-ok")\n' | as_root tee "${smoke}" >/dev/null
+  as_root chmod 0755 "${smoke}"
   output=$(as_root runuser -u "${run_user}" -- env -i \
     HOME="${run_home}" PATH="${system_bin}:/usr/bin:/bin" "${smoke}") || {
-    rm -f "${smoke}"
+    as_root rm -f "${smoke}"
     die "managed Node runtime is not executable by ${run_user}"
   }
-  rm -f "${smoke}"
+  as_root rm -f "${smoke}"
   [[ ${output} == stable-node-ok ]] ||
     die "managed Node runtime smoke test returned unexpected output for ${run_user}"
 }
@@ -278,6 +337,7 @@ require_root_capability() {
     have sudo || die "this script needs root for systemd/docker/apt — run as root or install sudo"
     sudo -n true 2>/dev/null || log_warn "sudo may prompt for a password during setup"
   fi
+  toolkit_scratch_init
 }
 
 # ------------------------------------------------ apt on a fresh VM
@@ -411,7 +471,7 @@ fetch_apt_source_file() { # URL DEST WHAT
 # Registers the source only; the caller runs apt_update.
 pgdg_apt_source_install() {
   local key
-  key=$(mktemp)
+  key=$(toolkit_mktemp)
   # shellcheck disable=SC2064
   trap "rm -f '${key}'" RETURN
   fetch_apt_source_file https://www.postgresql.org/media/keys/ACCC4CF8.asc "${key}" 'PGDG'
@@ -427,7 +487,7 @@ pgdg_apt_source_install() {
 # list names with signed-by, so no Debian keyring package is needed for it.
 caddy_apt_source_install() {
   local _key _list
-  _key=$(mktemp) _list=$(mktemp)
+  _key=$(toolkit_mktemp) _list=$(toolkit_mktemp)
   # shellcheck disable=SC2064
   trap "rm -f '${_key}' '${_list}'" RETURN
   fetch_apt_source_file 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' "${_key}" 'caddy: the cloudsmith signing key'
@@ -673,7 +733,7 @@ install_rendered() { # [--check-placeholders] MODE OWNER GROUP DEST RENDER_CMD [
   if [[ -L ${dest} ]]; then
     die "install_rendered: ${dest} is a symlink (a systemd alias?) — refusing to write through it"
   fi
-  tmp=$(mktemp)
+  tmp=$(toolkit_mktemp)
   chmod 600 "${tmp}"
   "$@" >"${tmp}" || {
     rm -f "${tmp}"
@@ -2751,7 +2811,7 @@ caddy_validate_file() { # FILE
 caddy_validate_rendered() { # CONTENT
   local rendered=$1 staged
   [[ -n ${rendered} ]] || die "refusing to validate an empty Caddyfile"
-  staged=$(mktemp)
+  staged=$(toolkit_mktemp)
   chmod 600 "${staged}"
   printf '%s' "${rendered}" >"${staged}"
   if ! caddy_validate_file "${staged}"; then
@@ -2827,8 +2887,8 @@ caddy_write_and_reload() { # CONTENT
     # never left to errexit (see the backup-write note below for why) —
     # `caddy validate` is NOT relied on as a backstop for them: a staging
     # file that silently came out empty or short could still validate.
-    staged=$(mktemp) || die "failed to create a staging file for ${CADDYFILE_PATH}"
-    if ! backup=$(mktemp); then
+    staged=$(toolkit_mktemp) || die "failed to create a staging file for ${CADDYFILE_PATH}"
+    if ! backup=$(toolkit_mktemp); then
       rm -f "${staged}"
       die "failed to create a backup file for ${CADDYFILE_PATH}"
     fi
@@ -3003,7 +3063,7 @@ ensure_swap_fstab_entry() { # PATH
   ' "${fstab}" 2>/dev/null) || return 1
   read -r matching canonical <<<"${counts}"
   [[ ${matching} == 1 && ${canonical} == 1 ]] && return 0
-  temp=$(mktemp "/tmp/ficus-swap-fstab.XXXXXX")
+  temp=$(toolkit_mktemp)
   if ! awk -v path="${path}" '
     $1 == path && $3 == "swap" { if (!written++) print path " none swap sw 0 0"; next }
     { print }
@@ -3327,7 +3387,7 @@ _api_curl_auth_config() {
 api_request() { # METHOD PATH [JSON_BODY]
   local method=$1 path=$2 body=${3:-}
   local tmp rc=0
-  tmp=$(mktemp)
+  tmp=$(toolkit_mktemp)
   local args=(-sS -o "${tmp}" -w '%{http_code}' -X "${method}")
   if [[ -n ${body} ]]; then
     args+=(-H 'Content-Type: application/json' --data-binary @-)
@@ -3387,7 +3447,7 @@ http_bearer_request() { # BASE TOKEN METHOD PATH [JSON_BODY]
   local base=$1 token=$2 method=$3 path=$4 body=${5:-}
   local cmd=${FICUS_SETUP_HTTP_CMD:-curl}
   local tmp rc=0
-  tmp=$(mktemp)
+  tmp=$(toolkit_mktemp)
   local args=(-sS -o "${tmp}" -w '%{http_code}' -X "${method}")
   if [[ -n ${body} ]]; then
     args+=(-H 'Content-Type: application/json' --data-binary @-)
@@ -3931,7 +3991,7 @@ git_env_setup() {
       # this process's environment (the helper file itself holds no secret).
       GIT_AUTH_URL="https://x-access-token@${bare}"
       GIT_CLEAN_URL="https://${bare}"
-      GIT_ASKPASS_HELPER=$(mktemp)
+      GIT_ASKPASS_HELPER=$(toolkit_mktemp)
       cat >"${GIT_ASKPASS_HELPER}" <<'EOF'
 #!/bin/sh
 # Ficus setup GIT_ASKPASS helper — answers git credential prompts from the env.
@@ -6126,12 +6186,14 @@ host_migrate_commit() {
 }
 
 # The one EXIT trap body for the toolkit's entrypoints: the artifact pubkey
-# temp file, the git askpass helper, then the host restore on a failed exit.
+# temp file, the git askpass helper, the host restore on a failed exit, then the
+# run's private directory (last, because the restore renders files in it).
 toolkit_exit_trap() { # RC
   local rc=${1:-0}
   if [[ -n ${ARTIFACT_PUBKEY_FILE:-} ]]; then rm -f -- "${ARTIFACT_PUBKEY_FILE}"; fi
   cleanup_git_askpass
   host_migrate_on_exit "${rc}"
+  toolkit_scratch_cleanup
 }
 
 # Install the traps. Bash runs an EXIT trap with $?=0 when a signal ends the
@@ -6241,7 +6303,7 @@ host_layout_adopt() {
 # replaces anything (a broken drop-in would lock every sudo use out).
 install_sudoers_rule() { # DEST CONTENT
   local tmp
-  tmp=$(mktemp)
+  tmp=$(toolkit_mktemp)
   printf '%s\n' "$2" >"${tmp}"
   if as_root sh -c 'command -v visudo >/dev/null 2>&1'; then
     as_root visudo -cf "${tmp}" >/dev/null || {

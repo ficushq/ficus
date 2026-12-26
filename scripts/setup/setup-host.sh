@@ -1124,7 +1124,7 @@ phase_source() {
     # file. 0600, and the toolkit EXIT trap (host_migrate_install_traps, set
     # before any phase runs) removes it, so no exit path — including a die
     # deep inside the verify — leaves it behind.
-    ARTIFACT_PUBKEY_FILE=$(mktemp)
+    ARTIFACT_PUBKEY_FILE=$(toolkit_mktemp)
     chmod 600 "${ARTIFACT_PUBKEY_FILE}"
     printf '%s' "${FICUS_ARTIFACT_PUBKEY_B64}" | base64 -d >"${ARTIFACT_PUBKEY_FILE}" 2>/dev/null ||
       die "FICUS_ARTIFACT_PUBKEY_B64 is not valid base64"
@@ -1299,9 +1299,9 @@ phase_restore() {
   fi
 
   local workdir passfile archive
-  workdir=$(mktemp -d -t ficus-restore.XXXXXX)
+  workdir=$(toolkit_mktemp -d)
   chmod 700 "${workdir}"
-  passfile=$(mktemp)
+  passfile=$(toolkit_mktemp)
   chmod 600 "${passfile}"
   archive="${workdir}/backup.tar.gz.enc"
   # Clean up the temp dir (unencrypted dump/.env/workspace intermediates AND

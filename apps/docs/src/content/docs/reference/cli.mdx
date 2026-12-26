@@ -144,6 +144,19 @@ Storage scans also run on the worker every 12 hours by default. Configure the in
 
 The API equivalents are `GET /api/system/storage` and `POST /api/system/storage/refresh`, with the same permissions and persisted results. `GET /api/system/storage/files` (also `system:logs`) returns per-squad totals of attachments and images stored by Ficus, compared with the attachment quota, on every runtime. Cleanup actions in **Settings → Storage** use `DELETE /api/squads/:id/agents/:agentId` (make dormant), `GET /api/squads/:id/idle-consultants?days=N` and `POST /api/squads/:id/idle-consultants/dormant` (`agents:terminate`), and `POST /api/system/storage/dormant-agents/remove` (`system:cleanup`; returns 202 and removes the accepted agents in the background). See [disk troubleshooting](/self-host/troubleshooting/#find-what-is-using-disk-space) for measurement limits.
 
+### Search the server logs
+
+`ficus system logs` streams the API and worker logs. Add a time range or a pattern to search further back than the newest lines:
+
+```sh
+ficus system logs -c api --since 24h --grep 'error|timeout'
+ficus system logs --since 2026-12-25T08:00Z --until 2026-12-25T09:00Z --tail 5000
+```
+
+`--since` and `--until` take a duration (`30m`, `24h`, `7d`) or an ISO time, which is UTC unless it names a zone. `--grep` takes an extended regular expression. The search runs on the server and prints the newest `--tail` matching lines (500 by default, at most 5,000 per component). The summary on stderr says how many lines matched and whether anything was cut off.
+
+One search covers at most 7 days, runs for at most 45 seconds and returns at most 4 MB. You can run one at a time. It works with the systemd, file, Docker and Kubernetes log providers, not with PM2, and requires the `system:logs` permission.
+
 ### Remove a dormant agent and its box
 
 `ficus agent delete` refuses squad agents and `ficus squad unspawn` refuses an agent that is already dormant; both errors point here. To remove a dormant agent now instead of waiting for the dormant-retention period, preview the removal and then run it:

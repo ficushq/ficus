@@ -96,6 +96,8 @@ Rules for which commands a claim covers:
 - A command that is **still running** when its claim ends is not a leftover
   and is left alone, like for every trigger. What it leaves running is stopped
   by the other triggers (its attempt, the agent's dormancy, its stream).
+  `ficus slot run` releases its claim while its own Bash command still runs, so
+  this rule applies to it. If its claim is lost, it stops its command itself.
 - Only processes are stopped. Containers started through the Docker daemon
   (for example a test database from `docker compose up -d`) do not run in the
   command's leaf or session, so the owner still stops those, for example with

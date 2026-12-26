@@ -264,6 +264,10 @@ fi
 [[ ${EUID} -eq 0 ]] ||
   die "retarget-origin.sh must run as root (EUID=${EUID}) — it rewrites root-owned Caddy TLS material and restarts the ${HL_UNIT_API}/${HL_UNIT_WORKER} systemd units; run it as root directly (sudo is not supported here)"
 
+# The run's private directory for staged files, removed on every exit.
+trap toolkit_scratch_cleanup EXIT
+toolkit_scratch_init
+
 # ============================================================ 1. back up
 
 # backup_file (lib.sh) prints the backup path on stdout so a caller can

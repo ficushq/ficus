@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'bun:test'
 import type { AccountStoreV1 } from '../agent/account-store'
 import { buildProviderChains, FleetAlertRuntime } from './runtime'
+import { SnapshotTimeLimitError } from './snapshot-time-limit'
 import { providerHealth, resetProviderHealthForTests } from '../provider-health/registry'
 
 describe('FleetAlertRuntime', () => {
@@ -121,6 +122,44 @@ describe('FleetAlertRuntime', () => {
     await runtime.stop()
 
     expect(calls).toEqual(['provider', 'dead', 'overload@2026-09-24T00:00:00.000Z', 'slots', 'notify'])
+  })
+
+  it('skips only the stall check when the demand snapshot hits its time limit, and holds its alerts', async () => {
+    const calls: unknown[] = []
+    let snapshots = 0
+    let tick!: () => void
+    const now = new Date('2026-09-24T00:00:00Z')
+    const runtime = new FleetAlertRuntime({
+      now: () => now,
+      getEnabledChains: async () => [],
+      getHealth: () => ({ records: [] }),
+      getDemand: async () => {
+        if (++snapshots === 1) throw new SnapshotTimeLimitError(10_000)
+        return new Map()
+      },
+      reconcileProvider: async () => {
+        calls.push('provider')
+        return { fleetStarved: false }
+      },
+      reconcileDeadFleet: async () => void calls.push('dead'),
+      reconcileSandboxOverload: async () => void calls.push('overload'),
+      reconcileSlotCapacity: async () => void calls.push('slots'),
+      drainNotifications: async (input) => void calls.push(input),
+      setIntervalFn: (callback) => {
+        tick = callback
+        return 1
+      },
+      clearIntervalFn: () => {},
+    })
+
+    runtime.start()
+    await runtime.stop()
+    expect(calls).toEqual(['provider', 'overload', 'slots', { now, holdAlertsOf: 'squad_dead_fleet' }])
+
+    calls.length = 0
+    tick()
+    await runtime.stop()
+    expect(calls).toEqual(['provider', 'dead', 'overload', 'slots', { now }])
   })
 
   it('maps enabled model chains to exact usable stored accounts and provider-wide runtime credentials', () => {

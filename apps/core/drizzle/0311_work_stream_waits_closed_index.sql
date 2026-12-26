@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY "idx_work_stream_waits_stream_closed" ON "work_stream_waits" USING btree ("work_stream_id","closed_at") WHERE "work_stream_waits"."closed_at" IS NOT NULL;

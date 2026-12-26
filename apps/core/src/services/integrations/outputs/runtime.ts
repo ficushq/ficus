@@ -1320,7 +1320,9 @@ export async function isCurrentIntegrationNotification(store: Store, agentId: st
     const workStreamId = typeof message.metadata.workStreamId === 'string' ? message.metadata.workStreamId : undefined
     const creation = message.metadata.integrationCreationNotice === true
     const [stream] =
-      creation && workStreamId ? await store.select().from(workStreams).where(eq(workStreams.id, workStreamId)) : []
+      creation && workStreamId && z.uuid().safeParse(workStreamId).success
+        ? await store.select().from(workStreams).where(eq(workStreams.id, workStreamId))
+        : []
     if (creation && (!stream || stream.ownerAgentId !== agentId || !['active', 'queued'].includes(stream.status)))
       return false
     const content =

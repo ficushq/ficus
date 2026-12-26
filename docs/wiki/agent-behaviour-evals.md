@@ -15,7 +15,7 @@ The running product's model calls must still use its metered inference paths.
 
 For the corrected baseline premises, original trace classification and remaining live-validation
 requirements, see [baseline repair](./agent-behaviour-eval-baseline-repair.md). New runs declare
-harness revision `2026-12-16-clean-helper-shell-v12`; historical verdicts are not rewritten.
+harness revision `2026-12-26-slot-exit-codes-v13`; historical verdicts are not rewritten.
 
 ## What a scenario is
 
@@ -160,6 +160,10 @@ was refused as unsupported syntax, which is the most likely cause of `automerge-
 fixture squad, and a call it cannot parse now reads as a usage error to fix, not as a delivery
 refusal to stop at. Dry runs, wrong pull requests, streams, squads or heads, and raw GitHub merges
 still fail. A head passed through a shell variable is still read literally, and so it fails.
+
+Revision `2026-12-26-slot-exit-codes-v13` gives `slot-queued` each ref's own exit code with its own
+queued text, and answers `ficus slot run` (an unknown command on a ref without it). The grader counts
+`ficus slot run` as claiming, because it does not start the work while queued.
 
 To compare just the routing scenarios, pin both commits and run from the candidate's checkout with
 an authorized environment-only provider key that serves both configured tiers:

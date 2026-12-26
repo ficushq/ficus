@@ -8,9 +8,9 @@
  */
 import { sql } from 'drizzle-orm'
 import type { ContentBlock } from '@ficus/shared'
-import { db } from '../../db'
 import { createLogger } from '../../lib/infra/logger'
 import { TOOL_DEADLINE_MARGIN_MS, toolTimeLimitMs } from '../../tools/tool-deadline'
+import { SnapshotTimeLimit } from './snapshot-time-limit'
 
 const log = createLogger('overdue-tool-calls')
 
@@ -71,7 +71,8 @@ export function overdueCandidatesQuery(now: Date) {
     SELECT execution.id AS "executionId", execution.agent_id AS "agentId", agent.squad_id AS "squadId",
       latest.created_at AS since, latest.content
     FROM executions AS execution
-    JOIN agents AS agent ON agent.id = execution.agent_id
+    -- OFFSET 0 keeps this a lookup by ID; as a join, Postgres may read every agent there is.
+    CROSS JOIN LATERAL (SELECT squad_id FROM agents WHERE id = execution.agent_id OFFSET 0) AS agent
     JOIN LATERAL (
       SELECT message.created_at, message.metadata->'content' AS content
       FROM messages AS message
@@ -88,8 +89,8 @@ export function overdueCandidatesQuery(now: Date) {
   `
 }
 
-export async function findOverdueToolCalls(now: Date): Promise<OverdueToolCall[]> {
-  const rows = await db.execute<CandidateRow>(overdueCandidatesQuery(now))
+export async function findOverdueToolCalls(now: Date, limit = new SnapshotTimeLimit()): Promise<OverdueToolCall[]> {
+  const rows = await limit.read<CandidateRow>(overdueCandidatesQuery(now))
   const overdue = rows.flatMap((row) => {
     const since = new Date(row.since)
     const call = overdueCall(row.content, now.getTime() - since.getTime())

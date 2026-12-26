@@ -34,6 +34,12 @@ describe('redactHttpLogCredentials', () => {
     )
   })
 
+  test('a log search pattern is not written to the log it searches', () => {
+    expect(redactHttpLogCredentials('--> GET /ws/system/logs?component=api&since=24h&grep=pool%20freeze 101 1ms')).toBe(
+      '--> GET /ws/system/logs?component=api&since=24h&grep=[REDACTED] 101 1ms'
+    )
+  })
+
   test('ordinary parameters, including ones that merely end in a sensitive name, are left alone', () => {
     const line = '--> GET /api/feed?limit=20&cursor=abc&postcode=1&status=ok 200 3ms'
     expect(redactHttpLogCredentials(line)).toBe(line)

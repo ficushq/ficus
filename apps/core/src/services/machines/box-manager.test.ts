@@ -69,6 +69,7 @@ import {
   queryTransientSharedMachineStatus,
 } from './queries'
 import type { Machine, MachineBox } from './queries'
+import { buildScratchFileCommand } from './provision-scratch'
 import type { SshResult, SshRunner, SshStreamer } from './ssh'
 import { SshTimeoutError } from './ssh'
 import { BOX_PORT_BUSY_EXIT_CODE, BoxPortBusyError } from './box-port-busy'
@@ -2727,7 +2728,7 @@ describe('restorePrivateArchive', () => {
     return { runner, calls }
   }
 
-  it('reads the archive, pushes the bytes to a scratch path, then runs box-provision --restore', async () => {
+  it('streams the archive into a private directory and runs box-provision --restore, in one command', async () => {
     const machine = makeMachine()
     const { runner, calls } = makeRawRunner()
     const archiveBytes = new TextEncoder().encode('tar-bytes')
@@ -2741,21 +2742,21 @@ describe('restorePrivateArchive', () => {
     })
 
     expect(reads).toEqual(['/tmp/archive-root/sb-1-1234/private.tar.gz'])
-    expect(calls).toHaveLength(3)
-    // (b) the bytes land at a machine-side scratch path, root-installed 0600 so
-    // no co-located box user can read the private tree in transit.
-    expect(calls[0].command).toBe(`sudo install -m 0600 /dev/stdin '/tmp/ficus-restore-sb-1.tar.gz'`)
+    expect(calls).toHaveLength(1)
     expect(calls[0].stdin).toBe(archiveBytes)
-    // (c) box-provision extracts the scratch tar into the box home.
-    expect(calls[1].command).toBe(
-      `sudo bash /opt/ficus/bin/box-provision.sh --unix-user '${boxUnixUser('sb-1')}' ` +
-        `--restore '/tmp/ficus-restore-sb-1.tar.gz' --lock-wait-seconds 7`
-    )
-    // (d) the scratch tar (a full copy of the private tree) never lingers.
-    expect(calls[2].command).toBe(`sudo rm -f '/tmp/ficus-restore-sb-1.tar.gz'`)
+    // Root stores, uses and removes it: the whole command runs under sudo.
+    const inner = buildScratchFileCommand({
+      fileName: 'restore.tar.gz',
+      content: archiveBytes,
+      run:
+        `bash /opt/ficus/bin/box-provision.sh --unix-user '${boxUnixUser('sb-1')}' ` +
+        `--restore "$file" --lock-wait-seconds 7 </dev/null`,
+    })
+    expect(calls[0].command).toBe(`sudo bash -c '${inner.replace(/'/g, `'\\''`)}'`)
+    expect(calls[0].command).not.toContain('sb-1')
   })
 
-  it('throws when the --restore command exits non-zero (but still removes the scratch tar)', async () => {
+  it('throws when the --restore command exits non-zero', async () => {
     const machine = makeMachine()
     const { runner, calls } = makeRawRunner((command) =>
       command.includes('--restore')
@@ -2768,11 +2769,7 @@ describe('restorePrivateArchive', () => {
         readArchiveFile: async () => new TextEncoder().encode('tar-bytes'),
       })
     ).rejects.toThrow(/box-provision --restore failed for sb-1 \(exit 1\): tar: broken/)
-
-    // Best-effort scratch cleanup runs on the failure path too.
-    expect(calls.map((c) => c.command).filter((c) => c.startsWith('sudo rm -f'))).toEqual([
-      `sudo rm -f '/tmp/ficus-restore-sb-1.tar.gz'`,
-    ])
+    expect(calls).toHaveLength(1)
   })
 
   it('is a no-op when the archive file is ABSENT: no push, no throw', async () => {

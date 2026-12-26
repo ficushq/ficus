@@ -46,6 +46,7 @@ export * from './work-stream-routing'
 export * from './status-presentation'
 export * from './pending-action-wording'
 export * from './sandbox-processes'
+export * from './slot-exit-codes'
 export * from './theme-schema'
 export * from './periodic-runner'
 export * from './platform-updates'
@@ -174,3 +175,5 @@ export * from './workflow-run-brief'
 export * from './public-voice-progress'
 
 export * from './ghcr-pull'
+
+export * from './log-search'

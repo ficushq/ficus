@@ -1,9 +1,11 @@
 import { appendFile } from 'node:fs/promises'
+import { join } from 'node:path'
 
 export const MACOS_RELEVANT_PATTERNS = [
   '.github/workflows/ci.yml',
   '.github/macos-ci-gate.ts',
   '.github/macos-ci-gate.test.ts',
+  '.github/fetch-with-retry.sh',
   '.github/actions/**',
   '.github/bunfig.toml',
   '.github/exe-lifecycle-*.ts',
@@ -74,6 +76,34 @@ export function classifyEvent(eventName: string, payload: any): EventDecision {
   return { mode: 'diff', base, head, separator }
 }
 
+async function run(command: string[], cwd: string): Promise<string> {
+  // Errors, and each repeated download, go straight to the job log.
+  const child = Bun.spawn(command, { cwd, env: process.env, stdout: 'pipe', stderr: 'inherit' })
+  const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited])
+  if (exitCode !== 0) throw new Error(`${command.join(' ')} failed (${exitCode})`)
+  return stdout
+}
+
+/**
+ * The paths an event's diff touches.
+ *
+ * CI checks out one commit, so this first fetches every commit and directory listing behind the
+ * two ends, without file contents: the merge base is then the one a full clone finds, and comparing
+ * names needs nothing else. --no-renames keeps it that way (rename detection reads contents) and
+ * lists both sides of a move, so a moved file still counts at its old path.
+ */
+export async function changedPaths(
+  { base, head, separator }: Extract<EventDecision, { mode: 'diff' }>,
+  cwd = process.cwd()
+): Promise<string[]> {
+  if ((await run(['git', 'rev-parse', '--is-shallow-repository'], cwd)).trim() === 'true') {
+    const fetch = ['--quiet', '--no-tags', '--unshallow', '--filter=blob:none', 'origin', base, head]
+    await run(['bash', join(import.meta.dir, 'fetch-with-retry.sh'), ...fetch], cwd)
+  }
+  const names = await run(['git', 'diff', '--name-only', '--no-renames', '-z', `${base}${separator}${head}`], cwd)
+  return names.split('\0').filter(Boolean)
+}
+
 export function validateRequiredOutcome(classifierResult: string, runMacos: string, macosResult: string): Outcome {
   if (classifierResult === 'success' && runMacos === 'false' && macosResult === 'skipped') return { ok: true }
   if (classifierResult === 'success' && runMacos === 'true' && macosResult === 'success') return { ok: true }
@@ -104,15 +134,7 @@ async function runClassifier(): Promise<void> {
       return
     }
 
-    const range = `${decision.base}${decision.separator}${decision.head}`
-    const child = Bun.spawn(['git', 'diff', '--name-only', '-z', range], { stdout: 'pipe', stderr: 'pipe' })
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(child.stdout).arrayBuffer(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ])
-    if (exitCode !== 0) throw new Error(`git diff failed (${exitCode}): ${stderr.trim()}`)
-    const paths = new TextDecoder().decode(stdout).split('\0').filter(Boolean)
+    const paths = await changedPaths(decision)
     const runMacos = classifyPaths(paths)
     await appendOutput(runMacos, runMacos ? 'relevant-path' : 'irrelevant-paths')
   } catch (error) {
