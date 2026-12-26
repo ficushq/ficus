@@ -2056,31 +2056,17 @@ proxy_wait_command() {
 # failed the whole ensure). That error is about the connection, not the verb:
 # retry it briefly. Every other failure, and stdout, pass through unchanged.
 #
-# The client runs as the box, so a process of the box can stop or end it. A call
-# that ran out of time or was ended by a signal is repeated with the box paused, except for its manager.
 # Every failure ends with one line that names the box, the call with its unit,
 # and the reason; systemctl alone says nothing when it is stopped at the limit.
 sysu() {
-  local rc=0 kind=manager err="" reason
-  case " $* " in *" docker.service "*) kind=docker ;; esac
-  {
-    if [ ! -e "$(box_pause_file disturbed)" ]; then
-      err="$(sysu_once "$@" 2>&1 >&3 3>&-)" || rc=$?
-    else
-      rc=124
-    fi
-    # 124: stopped at the limit. Above 128: ended by a signal. Any other status
-    # is systemctl's own answer, which a repeat would not change.
-    if [ "${rc}" = 124 ] || { [ "${rc}" -gt 128 ] && [ "${rc}" -le 192 ]; }; then
-      rc=0
-      err="$(undisturbed "${kind}" sysu_once "$@" 2>&1 >&3 3>&-)" || rc=$?
-    fi
-  } 3>&1
+  local rc=0 err="" reason
+  { err="$(sysu_once "$@" 2>&1 >&3 3>&-)" || rc=$?; } 3>&1
   [ -z "${err}" ] || printf '%s\n' "${err}" >&2
   [ "${rc}" != 0 ] || return 0
+  # 124: stopped at the limit. Above 128: ended by a signal.
   case "${rc}" in
-    124 | 137) reason='the user manager or the unit did not answer in time, also with the other processes of the box paused' ;;
-    129 | 1[3-8]? | 19[0-2]) reason="signal $((rc - 128)) ended the call, also with the other processes of the box paused" ;;
+    124 | 137) reason='the user manager or the unit did not answer in time' ;;
+    129 | 1[3-8]? | 19[0-2]) reason="signal $((rc - 128)) ended the call" ;;
     *) reason="exit ${rc}: $(printf '%s\n' "${err:-systemctl gave no message}" | tail -n 1)" ;;
   esac
   echo "box-provision.sh: box ${UNIX_USER}: 'systemctl --user $*' (user@$(box_uid).service) failed: ${reason}" >&2
@@ -2221,11 +2207,10 @@ run_as_box() {
 #   - Whatever stands where a needed file or directory belongs is renamed to
 #     <name>.replaced-<random> and reported, never deleted and never followed
 #     out of the home.
-#   - A step that fails or takes too long is repeated once with every other
-#     process of the box paused (undisturbed) and with the box's own mounts
-#     taken off the paths the script needs (detach_box_mounts). The rest of the
-#     run then pauses them for each step from the start. A run in which every
-#     step works the first time pauses and detaches nothing.
+#   - When a step fails and a mount the box made covers a path the script needs,
+#     the mount is detached (detach_box_mounts) and the step repeated once.
+# Every step has a time limit, so a box that stops its own processes only makes
+# its own provision fail.
 #
 # Paths are relative to the home. exists, read and foreign answer "no" with
 # status 10, which box_home returns as 1. Actions:
@@ -2339,217 +2324,33 @@ case "$action" in
 esac'
 
 box_home() { # ACTION ARGS...
-  local content="" rc=0 first="${BOX_COMMAND_TIMEOUT:-15}" again="${BOX_COMMAND_TIMEOUT:-60}"
+  local content="" rc=0
   # A second attempt needs the content again. It stays in memory, and the x
   # keeps the trailing newlines.
   if [ "$1" = write ]; then
     content="$(cat; printf x)"
     content="${content%x}"
   fi
-  if [ -e "$(box_pause_file disturbed)" ]; then
-    printf '%s' "${content}" | undisturbed files box_home_once "${again}" "$@" || rc=$?
-  else
-    printf '%s' "${content}" | box_home_once "${first}" "$@" || rc=$?
-  fi
+  printf '%s' "${content}" | box_home_once "$@" || rc=$?
   case "${rc}" in
     0) return 0 ;;
     10) return 1 ;;
   esac
-  echo "box-provision.sh: NOTE a step in the home of ${UNIX_USER} did not work ($1, exit ${rc}); repeating it with the box's processes paused" >&2
-  rc=0
-  printf '%s' "${content}" | undisturbed files box_home_repeat "${again}" "$@" || rc=$?
-  [ "${rc}" != 10 ] || rc=1
+  if [ -n "$(box_mounts needed | tr '\0' '\n')" ] && detach_box_mounts needed </dev/null; then
+    rc=0
+    printf '%s' "${content}" | box_home_once "$@" || rc=$?
+    case "${rc}" in
+      0) return 0 ;;
+      10) return 1 ;;
+    esac
+  fi
+  echo "box-provision.sh: box ${UNIX_USER}: a step in its home failed ($1, exit ${rc})" >&2
   return "${rc}"
 }
 
-box_home_once() { # SECONDS ACTION ARGS...
-  local limit="$1"
-  shift
-  BOX_COMMAND_TIMEOUT="${limit}" run_as_box bash -c "${BOX_HOME_PROGRAM}" box-home "$(user_home)" "$@"
+box_home_once() { # ACTION ARGS...
+  run_as_box bash -c "${BOX_HOME_PROGRAM}" box-home "$(user_home)" "$@"
 }
-
-box_home_repeat() { # SECONDS ACTION ARGS...
-  detach_box_mounts needed </dev/null || true
-  box_home_once "$@"
-}
-
-# --- Pausing a box ------------------------------------------------------------
-#
-# A process of the box may stop, kill or outrun any command that runs as the
-# box, from a cron job or a user unit that no restart of the box server ends.
-# undisturbed runs a command while the box's other processes are paused with
-# SIGSTOP, and resumes exactly those afterwards, however it ends. A run that was
-# killed outright leaves its record, and the next run of this box resumes them
-# (settle_box_pause).
-#
-# "The box's processes" are those with the box's uid, or one of its subordinate
-# uids, as any of their ids: a process in the box's own user namespace has
-# rights over the box's files under those too.
-BOX_PAUSE_DIR="${FICUS_HOST_ROOT}/run/ficus-box-paused"
-
-box_pause_file() { # paused|disturbed
-  printf '%s/%s.%s' "${BOX_PAUSE_DIR}" "${UNIX_USER}" "$1"
-}
-
-# Every line of /proc/PID/stat behind its file name, so that a process name,
-# which may hold a newline, cannot pass for another process.
-process_stats() {
-  grep -asH '' "${FICUS_HOST_ROOT}/proc/"[0-9]*/stat 2>/dev/null || true
-}
-
-# What one pass has to do, from one look at all processes (a box may have
-# thousands, so nothing here starts a command for each). $1 is this run's own
-# process: its descendants are left out, and resumed when the box stopped them.
-# $2 lists other PIDs to leave alone. Prints
-#   record PID START   what to resume later
-#   stop PID           what to pause; "running" when one of them was not waiting
-#                      for the disk (that one stops as soon as it is back)
-#   wake PID           an own command that was stopped
-box_pause_plan() {
-  local uid ranges
-  uid="$(box_uid)" || return 1
-  [ "${uid}" -ge 1000 ] || return 1
-  ranges="$(sed -n "s/^${UNIX_USER}:\([0-9]*\):\([0-9]*\)$/\1 \2/p" "${SUBUID_FILE}" 2>/dev/null | paste -sd' ' -)" || ranges=""
-  {
-    grep -asH '^Uid:' "${FICUS_HOST_ROOT}/proc/"[0-9]*/status 2>/dev/null || true
-    process_stats
-  } | awk -v uid="${uid}" -v ranges="${ranges}" -v own="$1" -v keep="$2" -v skip="${#FICUS_HOST_ROOT}" '
-    BEGIN {
-      n = split(ranges, r, " ")
-      count = split(keep, k, " ")
-      for (i = 1; i <= count; i++) kept[k[i]] = 1
-    }
-    function boxed(id,  i) {
-      if (id == uid) return 1
-      for (i = 1; i < n; i += 2) if (id >= r[i] && id < r[i] + r[i + 1]) return 1
-      return 0
-    }
-    {
-      line = substr($0, skip + 7)
-      pid = line + 0
-      line = substr(line, index(line, "/") + 1)
-      if (line ~ /^status:/) {
-        split(line, ids, /[ \t]+/)
-        if (boxed(ids[2]) || boxed(ids[3]) || boxed(ids[4]) || boxed(ids[5])) box[pid] = 1
-      } else if (sub(/^.*\) /, "", line)) {
-        split(line, f, " ")
-        state[pid] = f[1]; parent[pid] = f[2]; start[pid] = f[20]
-      }
-    }
-    END {
-      for (pid in state) {
-        for (up = pid; up in parent && up != own && up > 1; up = parent[up]);
-        if (up == own) {
-          if (pid != own && state[pid] == "T") print "wake", pid
-          continue
-        }
-        if (!(pid in box) || pid in kept || state[pid] ~ /^[TtZX]$/) continue
-        print "record", pid, start[pid]
-        # sudo and runuser stop themselves when their child stops. Resuming a
-        # process that runs does nothing.
-        up = parent[pid]
-        if (up > 1 && up in state && state[up] != "T" && !(up in noted)) { noted[up] = 1; print "record", up, start[up] }
-        print "stop", pid
-        if (state[pid] != "D") running = 1
-      }
-      if (running) print "running"
-    }'
-}
-
-# One pass: pauses what runs. Returns 0 when nothing of the box ran any more.
-pause_box_pass() { # OWN PID, PIDS TO LEAVE ALONE
-  local plan stop wake
-  plan="$(box_pause_plan "$1" "$2")" || return 1
-  [ -n "${plan}" ] || return 0
-  # Recorded first, so that no interruption leaves a process paused for good.
-  printf '%s\n' "${plan}" | sed -n 's/^record //p' >>"$(box_pause_file paused)" || return 1
-  stop="$(printf '%s\n' "${plan}" | sed -n 's/^stop //p')"
-  wake="$(printf '%s\n' "${plan}" | sed -n 's/^wake //p')"
-  # shellcheck disable=SC2086 # one argument for each PID; kill goes on after one that is gone
-  [ -z "${stop}" ] || kill -s STOP ${stop} 2>/dev/null || true
-  # shellcheck disable=SC2086
-  [ -z "${wake}" ] || kill -s CONT ${wake} 2>/dev/null || true
-  case "${plan}" in *running) return 1 ;; esac
-}
-
-resume_box_processes() {
-  local record pids
-  record="$(box_pause_file paused)"
-  [ -f "${record}" ] || return 0
-  # Only a process that is still the recorded one: same PID and start time.
-  pids="$({
-    sed 's/^/record /' "${record}"
-    process_stats
-  } | awk -v skip="${#FICUS_HOST_ROOT}" '
-    $1 == "record" { if (!(($2, $3) in seen)) { seen[$2, $3] = 1; pid[++n] = $2; want[n] = $3 }; next }
-    {
-      line = substr($0, skip + 7); id = line + 0
-      if (sub(/^.*\) /, "", line)) { split(line, f, " "); start[id] = f[20] }
-    }
-    END { for (i = 1; i <= n; i++) if (pid[i] > 1 && want[i] != "" && start[pid[i]] == want[i]) print pid[i] }')"
-  # shellcheck disable=SC2086
-  [ -z "${pids}" ] || kill -s CONT ${pids} 2>/dev/null || true
-  rm -f "${record}"
-}
-
-# Once per run, under the box lock.
-settle_box_pause() {
-  [ ! -L "${BOX_PAUSE_DIR}" ] || return 1
-  install -d -m 0700 "${BOX_PAUSE_DIR}" || return 1
-  resume_box_processes
-  rm -f "$(box_pause_file disturbed)"
-}
-
-cgroup_processes() { # DIRECTORY
-  find "$1" -name cgroup.procs -exec cat {} + 2>/dev/null | paste -sd' ' -
-}
-
-# Runs a command with the box paused. Its stdin and status pass through.
-#   files    pauses everything, and also what starts meanwhile (a cron job)
-#   manager  for a command to the box's user manager: leaves that process
-#            running, and does not pause what the command starts
-#   docker   the same, and leaves rootless Docker and its containers running: a
-#            paused container cannot stop cleanly when its daemon restarts
-undisturbed() ( # files|manager|docker COMMAND...
-  kind="$1"
-  shift
-  own="${BASHPID}" keeper="" pass=0 keep="" needed="" docker=""
-  # The status of the command stays the status of this subshell.
-  trap 'set +e; [ -z "${keeper}" ] || { kill "${keeper}"; wait "${keeper}"; } 2>/dev/null; resume_box_processes; true' EXIT
-  trap 'exit 129' HUP
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-  : >"$(box_pause_file disturbed)" || exit 1
-  if [ "${kind}" != files ]; then
-    uid="$(box_uid)"
-    pid="$(unit_main_pid "user@${uid}.service")" || pid=""
-    if [[ "${pid}" =~ ^[0-9]+$ ]] && [ "${pid}" -gt 1 ]; then needed="${pid}"; fi
-  fi
-  if [ "${kind}" = docker ]; then
-    docker="${FICUS_HOST_ROOT}/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/ficus.slice/ficus-docker.slice"
-    needed="${needed} $(cgroup_processes "${docker}/docker.service")"
-    keep="$(cgroup_processes "${docker}")"
-  fi
-  until pause_box_pass "${own}" "${needed} ${keep}" || [ "${pass}" -ge 40 ]; do
-    pass=$((pass + 1))
-    sleep 0.05
-  done
-  # The box may have paused its manager or Docker's daemon itself, and the
-  # command needs them. Its containers stay as they are.
-  # shellcheck disable=SC2086
-  [ -z "${needed// /}" ] || kill -s CONT ${needed} 2>/dev/null || true
-  if [ "${kind}" = files ]; then
-    # Not the lock descriptors: they belong to the run, not to this helper.
-    (
-      trap - EXIT HUP INT TERM
-      while sleep 0.5; do pause_box_pass "${own}" "" || true; done
-    ) </dev/null >/dev/null 2>&1 200>&- 203>&- &
-    keeper=$!
-  fi
-  rc=0
-  "$@" || rc=$?
-  exit "${rc}"
-)
 
 # --- A box's own mounts ---------------------------------------------------------
 #
@@ -2625,7 +2426,7 @@ detach_box_mounts() { # needed|all
 claim_box_home() { # HOME
   claim_box_home_entry "$1" 2>/dev/null && return 0
   # Root is refused by a mount of the box on the home itself.
-  undisturbed files detach_box_mounts needed </dev/null || true
+  detach_box_mounts needed </dev/null || true
   claim_box_home_entry "$1"
 }
 
@@ -2791,11 +2592,6 @@ verify_box_cgroup() {
 # children (containerd/shims) inherit its cgroup; systemd-created payload scopes
 # live in the same slice. Even an explicit container --cgroup-parent can only
 # select another descendant of this user's manager, still under the box cap.
-docker_cgroup_info() { # UID
-  BOX_COMMAND_TIMEOUT=25 run_as_box timeout --kill-after=5s 15s docker \
-    --host="unix:///run/user/$1/docker.sock" info --format '{{.CgroupDriver}} {{.CgroupVersion}}'
-}
-
 verify_docker_cgroup() {
   local uid manager slice daemon info
   uid="$(box_uid)" || return 1
@@ -2804,7 +2600,8 @@ verify_docker_cgroup() {
   [ "${slice}" = "${manager}/ficus.slice/ficus-docker.slice" ] || return 1
   daemon="$(sysu show -p ControlGroup --value docker.service)" || return 1
   [ "${daemon}" = "${slice}/docker.service" ] || return 1
-  if ! info="$(docker_cgroup_info "${uid}")" && ! info="$(undisturbed docker docker_cgroup_info "${uid}")"; then
+  if ! info="$(BOX_COMMAND_TIMEOUT=25 run_as_box timeout --kill-after=5s 15s docker \
+    --host="unix:///run/user/${uid}/docker.sock" info --format '{{.CgroupDriver}} {{.CgroupVersion}}')"; then
     echo "box-provision.sh: box ${UNIX_USER}: docker.service did not answer 'docker info'" >&2
     return 1
   fi
@@ -3122,10 +2919,6 @@ recover_docker_state() (
   exit 0
 )
 
-install_docker_unit() {
-  BOX_COMMAND_TIMEOUT=75 run_as_box timeout --kill-after=5s 60s dockerd-rootless-setuptool.sh install --skip-iptables
-}
-
 docker_unit_exec() {
   box_home read .config/systemd/user/docker.service 2>/dev/null | sed -n 's/^ExecStart=//p' | head -n1 || true
 }
@@ -3162,20 +2955,14 @@ provision_docker() {
   # FATALs ("Module nf_tables not found"). Without the flag that false-negative
   # check aborts install ("Missing system requirements"), no unit is written,
   # and the box's docker.service never exists (observed live on exe 2026-07-14).
-  #
-  # Repeated with the box paused when it failed and left no unit to work with.
   local installed=0
-  if [ -e "$(box_pause_file disturbed)" ]; then
-    undisturbed docker install_docker_unit >&2 || installed=$?
-  else
-    install_docker_unit >&2 || installed=$?
-    if [ "${installed}" != 0 ] && [ -z "$(docker_unit_exec)" ]; then
-      installed=0
-      undisturbed docker install_docker_unit >&2 || installed=$?
-    fi
-  fi
+  BOX_COMMAND_TIMEOUT=75 run_as_box timeout --kill-after=5s 60s \
+    dockerd-rootless-setuptool.sh install --skip-iptables >&2 || installed=$?
   [ "${installed}" = 0 ] ||
     echo "box-provision.sh: dockerd-rootless-setuptool.sh returned ${installed} for ${UNIX_USER} (may already be installed)" >&2
+  # The tool leaves the mode to the umask and to a default ACL of /home. Without
+  # a unit there is nothing to change, and the checks below decide.
+  run_as_box chmod 644 -- "$(user_home)/.config/systemd/user/docker.service" 2>/dev/null || true
 
   # The flag's catch: when (and only when) that pre-flight check tripped, the
   # setuptool bakes `--iptables=false` into the unit's ExecStart — which disables
@@ -3793,9 +3580,7 @@ restore_stream() {
   # migrateBox sanitizes managed plaintext before its immutable source scan.
   # Do not filter here: staged/final manifests must match that source exactly.
   # --same-permissions is root's default only, and this runs as the box user.
-  # Paused throughout: a stream cannot be repeated, and no work runs in a box
-  # that is still being restored.
-  BOX_COMMAND_TIMEOUT="${BOX_RESTORE_TIMEOUT}" undisturbed files run_as_box tar -x "$(tar_codec_flag)" --no-same-owner --same-permissions --no-overwrite-dir -f - -C "${staging}"
+  BOX_COMMAND_TIMEOUT="${BOX_RESTORE_TIMEOUT}" run_as_box tar -x "$(tar_codec_flag)" --no-same-owner --same-permissions --no-overwrite-dir -f - -C "${staging}"
 
   # Unquoted on purpose: STATE_DIRS is a space-separated list, and arg
   # validation has already proved it non-empty and made every entry a plain path
@@ -3874,7 +3659,7 @@ restore_box() {
 extract_restore_tar() { # HOME
   local home="$1"
   "${SUDO[@]}" cat "${RESTORE_TAR}" |
-    BOX_COMMAND_TIMEOUT="${BOX_RESTORE_TIMEOUT}" undisturbed files run_as_box tar xzf - --no-same-owner --same-permissions --exclude='*/.ficus/agent-secrets.env' --anchored --exclude='workspace/.ficus/.env' --no-anchored -C "${home}"
+    BOX_COMMAND_TIMEOUT="${BOX_RESTORE_TIMEOUT}" run_as_box tar xzf - --no-same-owner --same-permissions --exclude='*/.ficus/agent-secrets.env' --anchored --exclude='workspace/.ficus/.env' --no-anchored -C "${home}"
 }
 
 # useradd, usermod and friends lock the host account files (/etc/passwd,
@@ -4647,7 +4432,6 @@ if [ "${PREPARE_NIX_CACHE}" != true ] && [ "${RECOVER_DOCKER_STATE}" != true ]; 
       bash "${BASH_SOURCE[0]}" "${ORIGINAL_ARGS[@]}"
   fi
   acquire_box_lock || exit $?
-  settle_box_pause || exit $?
 fi
 
 if [ "${PREPARE_NIX_CACHE}" = true ]; then

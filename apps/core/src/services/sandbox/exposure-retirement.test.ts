@@ -70,8 +70,8 @@ test('restoring an old VM archive excludes retired managed files but preserves e
     const result = Bun.spawnSync([
       'bash',
       '-c',
-      // The line reads the archive from stdin. This test has no box to pause and no user to switch to.
-      `undisturbed() { shift; "$@"; }; run_as_box() { "$@"; }; home=$2; ${extraction} < "$1"`,
+      // The line reads the archive from stdin. This test has no box user to switch to.
+      `run_as_box() { "$@"; }; home=$2; ${extraction} < "$1"`,
       'restore',
       archive,
       home,

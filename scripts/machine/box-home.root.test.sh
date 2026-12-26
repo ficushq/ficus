@@ -92,7 +92,6 @@ step() { # MODE COMMANDS...
   FICUS_HOST_ROOT="$W/host" bash -c 'steps=$1 mode=$2 commands=$3 box=$4
     set -- --unix-user "$box" --unit-mode "$mode" --port 50100
     source "$steps"
-    settle_box_pause
     eval "$commands"' step "$W/steps.sh" "$1" "$2" "$BOX" >"$W/out" 2>&1 || RC=$?
 }
 describe() { stat -c '%F %U %a %h' "$1" 2>/dev/null || echo missing; }
@@ -290,52 +289,35 @@ runuser -u "$OTHER" -- bash -c 'cd /; while :; do
   cat "$1"/.ficus/server.env "$1"/.ficus/.ficus-write.* "$2" 2>/dev/null
   cat /proc/[0-9]*/cmdline 2>/dev/null | tr "\0" "\n" | grep "synthetic[-]value"
 done' look "$H" "$COPY" >"$W/seen" 2>/dev/null &
-completed=0
+completed=0 named=0
 for _ in $(seq 1 60); do
   write_env system
-  [ "$RC" = 0 ] && completed=$((completed + 1))
+  if [ "$RC" = 0 ]; then
+    completed=$((completed + 1))
+  elif grep -q "box $BOX: a step in its home failed" "$W/out"; then
+    named=$((named + 1))
+  fi
   step user 'ensure_dirs "$(user_home)" && write_host_env' || true
 done
 pkill -KILL -u "$BOX" || true
 pkill -KILL -u "$OTHER" || true
 wait 2>/dev/null || true
-expect_eq 'changing paths: every run completes all the same' "$completed" 60
+# Such a box can make its own runs fail, but not without a word.
+echo "changing paths: $completed runs succeeded, $named failed and said so"
+expect_eq 'changing paths: every run succeeds or names the box' "$((completed + named))" 60
 expect_eq 'changing paths: nothing outside the home changed' "$(outside)" "$before"
 expect_eq 'changing paths: another box saw no content' "$(cat "$W/seen")" ''
 write_env system
 expect_eq 'changing paths: the next run repairs the box' "$RC $(describe "$H/.ficus/server.env")" "0 regular file $BOX 600 1"
 
-# --- processes of the box that get in the way ------------------------------------
-state_of() { sed -n 's/^State:[[:space:]]*\(.\).*/\1/p' "/proc/$1/status" 2>/dev/null; }
-# A process of the box that pauses whatever else starts to run as the box.
-pause_others() {
-  runuser -u "$BOX" -- bash -c 'cd /; while :; do for d in /proc/[0-9]*; do
-    [ "$d" != "/proc/$$" ] && [ -O "$d" ] && [ "$(tr "\0" " " <"$d/cmdline")" != "sleep 7777 " ] && kill -STOP "${d#/proc/}"
-  done; done' >/dev/null 2>&1 &
-  sleep 0.5
-}
+# --- steps with commands of the box around them -----------------------------------
 fresh
 prepare_copies
-runuser -u "$BOX" -- sleep 7777 &
-sleep 0.2
-work=$(pgrep -u "$BOX" -x sleep)
 write_env system
-expect_eq 'a run without trouble pauses nothing' "$RC $(state_of "$work") $(grep -c 'paused' "$W/out" || true)" '0 S 0'
-# Not through runuser, which would stop with it.
-setpriv --reuid "$BOX" --regid "$BOX" --init-groups bash -c 'kill -STOP $$; sleep 1' &
-sleep 0.2
-own_pause=$(pgrep -u "$BOX" -x bash)
-pause_others
-started=$SECONDS
-for run in 1 2 3; do
-  write_env system "RUN=$run"
-  expect_eq "a process that pauses commands, run $run: succeeds" "$RC $(cat "$H/.ficus/server.env")" "0 RUN=$run"
-done
-expect_eq 'a process that pauses commands: the runs stay within the time Core allows' "$((SECONDS - started < 300))" 1
 step user "$STEPS"
-expect_eq 'a process that pauses commands: every home step succeeds' "$RC" 0
-rm -f "$H/$units/sockets.target.wants/ficus-sandbox-server.socket"
-as_box_quiet() { setpriv --reuid "$BOX" --regid "$BOX" --init-groups "$@" >/dev/null 2>&1; }
+mkdir -p "$H/$units/sockets.target.wants"
+ln -s ../ficus-sandbox-server.socket "$H/$units/sockets.target.wants/ficus-sandbox-server.socket"
+chown -hR "$BOX:$BOX" "$H/$units/sockets.target.wants"
 cat >"$W/deferred.sh" <<'DEFERRED'
 DEFER_SOCKET_START=true
 restart_user_manager() { :; }
@@ -343,15 +325,11 @@ process_tmp_private() { :; }
 unit_main_pid() { echo 1; }
 convert_user_manager x
 DEFERRED
-mkdir -p "$H/$units/sockets.target.wants"
-ln -s ../ficus-sandbox-server.socket "$H/$units/sockets.target.wants/ficus-sandbox-server.socket"
-chown -hR "$BOX:$BOX" "$H/$units/sockets.target.wants"
 step user "source $W/deferred.sh"
-expect_eq 'a process that pauses commands: a deferred start clears its link' \
-  "$RC $(ls -A "$H/$units/sockets.target.wants")" '0 '
-# The setup tool takes a second, like the real one. Everything around it that
-# needs a real systemd or Docker is left out.
-printf '#!/bin/bash\numask 022\nsleep 1\nmkdir -p ~/.config/systemd/user\nprintf "[Service]\\nExecStart=/usr/bin/dockerd-rootless.sh\\n" >~/.config/systemd/user/docker.service\n' \
+expect_eq 'a deferred start clears its link' "$RC $(ls -A "$H/$units/sockets.target.wants")" '0 '
+# The setup tool here leaves the unit writable for the group, which the script
+# corrects. Everything around it that needs a real systemd or Docker is left out.
+printf '#!/bin/bash\numask 002\nmkdir -p ~/.config/systemd/user\nprintf "[Service]\\nExecStart=/usr/bin/dockerd-rootless.sh\\n" >~/.config/systemd/user/docker.service\n' \
   >/usr/local/bin/dockerd-rootless-setuptool.sh
 chmod 755 /usr/local/bin/dockerd-rootless-setuptool.sh
 cat >"$W/docker.sh" <<'DOCKER'
@@ -365,122 +343,31 @@ docker_running_with_stale_flags() { return 1; }
 unit_main_pid() { echo 0; }
 provision_docker
 DOCKER
-for run in 1 2; do
-  rm -f "$H/$units/docker.service"
-  started=$SECONDS
-  step user "source $W/docker.sh"
-  expect_eq "a process that pauses commands, run $run: the Docker unit is installed" "$RC $(describe "$H/$units/docker.service")" "0 regular file $BOX 644 1"
-  expect_eq "a process that pauses commands, run $run: Docker leaves time for the rest" "$((SECONDS - started < 120))" 1
-done
-# The same when it starts only after the home steps, so that the tool itself is
-# the first command to fail.
-rm -f "$H/$units/docker.service"
-step user "INSTALLS=0; $(printf '%s' 'install_docker_unit() { INSTALLS=$((INSTALLS + 1)); [ -e "$(box_pause_file disturbed)" ] || return 124; BOX_COMMAND_TIMEOUT=75 run_as_box dockerd-rootless-setuptool.sh; }'); source $W/docker.sh"
-expect_eq 'a setup tool that failed and left no unit is repeated' "$RC $(describe "$H/$units/docker.service")" "0 regular file $BOX 644 1"
+step user "source $W/docker.sh"
+expect_eq 'the Docker unit is installed as the box' "$RC $(describe "$H/$units/docker.service")" "0 regular file $BOX 644 1"
 rm -f /usr/local/bin/dockerd-rootless-setuptool.sh
-sleep 0.2
-expect_eq 'what was running runs again, and so does its parent' "$(state_of "$work") $(state_of "$(ps -o ppid= -p "$work" | tr -d ' ')")" 'S S'
-expect_eq 'what the box had paused itself stays paused' "$(state_of "$own_pause")" T
-expect_eq 'no record of a pause stays' "$(find "$W/host/run/ficus-box-paused" -name '*.paused' | wc -l)" 0
-pkill -KILL -u "$BOX" || true
-wait 2>/dev/null || true
 
-# Pausing does not take longer for each process of the box.
-as_box_quiet bash -c 'for i in $(seq 700); do sleep 7779 & done; wait' &
-sleep 3
-expect_eq 'many processes: the case is real' "$(($(pgrep -u "$BOX" -fc 'sleep 7779') >= 700))" 1
-started=$(date +%s%N)
-step user 'undisturbed files bash -c "cat /proc/[0-9]*/stat 2>/dev/null | grep -c \"^[0-9]* (sleep) T\""'
-took=$((($(date +%s%N) - started) / 1000000))
-expect_eq 'many processes: all are paused' "$RC $(($(cat "$W/out") >= 700))" '0 1'
-expect_eq "many processes: one pause takes less than 5 seconds (${took} ms)" "$((took < 5000))" 1
-sleep 0.3
-expect_eq 'many processes: all run again' "$(cat /proc/[0-9]*/stat 2>/dev/null | grep -c '^[0-9]* (sleep) T' || true)" 0
-# A process name cannot pass for another process.
-cp /bin/sleep "$W/"$'x) T 1\n'"$$ (y) S"
-as_box_quiet "$W/"$'x) T 1\n'"$$ (y) S" 7780 &
-sleep 0.3
-step user "undisturbed files true; ! grep -q '^$$ ' \$(box_pause_file paused) 2>/dev/null"
-expect_eq 'an odd process name confuses nothing' "$RC $(cat /proc/[0-9]*/stat 2>/dev/null | grep -c ') T ' || true)" '0 1'
-pkill -KILL -u "$BOX" || true
-wait 2>/dev/null || true
+# A step that a process of the box holds up ends at its limit and says so.
+started=$SECONDS
+step user 'BOX_HOME_PROGRAM="kill -STOP \$\$"; BOX_COMMAND_TIMEOUT=2; box_home dirs .ficus 0700'
+expect_eq 'a step that is held up fails and names the box' \
+  "$((RC != 0)) $(grep -c "box $BOX: a step in its home failed (dirs, exit" "$W/out")" '1 1'
+expect_eq 'a step that is held up ends at its limit' "$((SECONDS - started < 20))" 1
 
-# Only the box is paused, with its subordinate uids, and also on a failure.
-inner_uid=30005
-echo "$BOX:30000:100" >"$W/subuid"
-runuser -u "$OTHER" -- sleep 7777 &
-setpriv --reuid "$inner_uid" --regid 65534 --clear-groups sleep 7777 &
-sleep 0.3
-other=$(pgrep -u "$OTHER" -x sleep) inner=$(pgrep -U "$inner_uid" -x sleep)
-cat >"$W/look.sh" <<'LOOK'
-sed -n 's/^State:[[:space:]]*\(.\).*/\1/p' "/proc/$1/status" "/proc/$2/status"
-exit 3
-LOOK
-step user "SUBUID_FILE=$W/subuid; undisturbed files bash $W/look.sh $other $inner"
-expect_eq "another box runs on, the box's own subordinate uid is paused, and the status passes through" \
-  "$RC $(paste -sd' ' "$W/out")" '3 S T'
-expect_eq 'a failed command resumes the box too' "$(state_of "$inner")" S
-# A run that was killed outright: the next one resumes what it had paused.
-step user "kill -STOP $inner; echo $inner \$(proc_start_time $inner) >\$(box_pause_file paused)"
-expect_eq 'a run that was killed can leave a process paused' "$(state_of "$inner")" T
-write_env user
-expect_eq 'the next run resumes it' "$RC $(state_of "$inner")" '0 S'
-# A call to the box's manager that ran out of time is repeated with the box
-# paused, except for that manager. Another failure is not repeated.
-setpriv --reuid "$BOX" --regid "$BOX" --init-groups sleep 7778 &
-manager=$!
-sleep 0.2
-cat >"$W/manager.sh" <<'MANAGER'
-unit_main_pid() { echo "$MANAGER_PID"; }
-sysu_once() {
-  echo "$1 $(for p in "$MANAGER_PID" "$INNER_PID"; do sed -n 's/^State:[[:space:]]*\(.\).*/\1/p' "/proc/$p/status"; done | paste -sd' ' -)"
-  [ -e "$(box_pause_file disturbed)" ] || return "$FIRST"
+# Every failed call to the box's manager names the box, the unit and the reason.
+failed_call() { # STATUS REASON
+  step user "sysu_once() { return $1; }; sysu start ficus-sandbox-server.socket"
+  expect_eq "a failed call to the manager (exit $1) names the box, the unit and the reason" \
+    "$RC $(grep -c "box $BOX: 'systemctl --user start ficus-sandbox-server.socket' (user@$(id -u "$BOX").service) failed: $2\$" "$W/out")" "$1 1"
 }
-sysu show && echo done
-MANAGER
-step user "SUBUID_FILE=$W/subuid MANAGER_PID=$manager INNER_PID=$inner FIRST=124; source $W/manager.sh"
-expect_eq "a call to the box's manager that ran out of time" "$RC $(paste -sd, "$W/out")" '0 show S S,show S T,done'
-cat >"$W/ended.sh" <<'ENDED'
-unit_main_pid() { echo 0; }
-sysu_once() { return 143; }
-sysu start ficus-sandbox-server.socket
-ENDED
-step user "source $W/ended.sh"
-expect_eq 'a call that a signal ends twice names the box, the unit and the reason' \
-  "$RC $(grep -c "box $BOX: 'systemctl --user start ficus-sandbox-server.socket'.* failed: signal 15 ended the call" "$W/out")" '143 1'
-cat >"$W/silent.sh" <<'SILENT'
-unit_main_pid() { echo 0; }
-sysu_once() { return 124; }
-sysu start ficus-sandbox-server.socket
-SILENT
-step user "source $W/silent.sh"
-expect_eq 'a call that never answers names the box, the unit and the reason' \
-  "$RC $(grep -c "box $BOX: 'systemctl --user start ficus-sandbox-server.socket'.* failed: .*did not answer in time" "$W/out")" '124 1'
-for signal in 143 129 137; do
-  step user "SUBUID_FILE=$W/subuid MANAGER_PID=$manager INNER_PID=$inner FIRST=$signal; source $W/manager.sh"
-  expect_eq "a call to the box's manager that a signal ended (exit $signal)" "$RC $(paste -sd, "$W/out")" '0 show S S,show S T,done'
-done
-step user "SUBUID_FILE=$W/subuid MANAGER_PID=$manager INNER_PID=$inner FIRST=5; source $W/manager.sh"
-expect_eq "a call to the box's manager that failed" "$RC $(head -n 1 "$W/out") $(grep -c "box $BOX: 'systemctl --user show' .* failed: exit 5: systemctl gave no message" "$W/out")" '5 show S S 1'
-kill -KILL "$other" "$inner" "$manager"
-cat >/usr/local/bin/systemctl <<'SYSTEMCTL'
-#!/bin/bash
-[ "$1" = --user ] || exit 0
-sleep 0.5
-echo "answered $2"
-SYSTEMCTL
-chmod 755 /usr/local/bin/systemctl
-runuser -u "$BOX" -- bash -c 'cd /; while :; do for d in /proc/[0-9]*; do
-  [ "$d" != "/proc/$$" ] && [ -O "$d" ] && kill -TERM "${d#/proc/}"
-done; done' >/dev/null 2>&1 &
-sleep 0.5
-for run in 1 2; do
-  step user 'unit_main_pid() { echo 0; }; sysu start ficus-sandbox-server.socket'
-  expect_eq "a process that ends commands, run $run: the call to the manager succeeds" "$RC $(grep -c '^answered start$' "$W/out")" '0 1'
-done
-pkill -KILL -u "$BOX" || true
-rm -f /usr/local/bin/systemctl
-wait 2>/dev/null || true
+failed_call 124 'the user manager or the unit did not answer in time'
+failed_call 137 'the user manager or the unit did not answer in time'
+failed_call 143 'signal 15 ended the call'
+failed_call 129 'signal 1 ended the call'
+failed_call 5 'exit 5: systemctl gave no message'
+step user 'sysu_once() { echo value; echo detail >&2; return 5; }; sysu show 2>/dev/null || true; sysu show >/dev/null'
+expect_eq 'a call to the manager keeps its output and its message' \
+  "$RC $(grep -c '^value$' "$W/out") $(grep -c 'failed: exit 5: detail$' "$W/out")" '5 1 1'
 
 # --- mounts of the box in its home -------------------------------------------------
 if ! command -v fuse-overlayfs >/dev/null || ! command -v fusermount3 >/dev/null || ! [ -w /dev/fuse ]; then
@@ -519,7 +406,7 @@ else
   mkdir "$H/disk"
   mount --bind "$OUT/dir" "$H/disk"
   write_env user
-  step user 'undisturbed files detach_box_mounts needed; detach_box_mounts all'
+  step user 'detach_box_mounts needed; detach_box_mounts all'
   expect_eq "an administrator's mount stays, the box's goes when all have to" "$RC $(grep -o " $H/[^ ]*" /proc/self/mountinfo)" "0  $H/disk"
   umount "$H/disk"
   mount_at data

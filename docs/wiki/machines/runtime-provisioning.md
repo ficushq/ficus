@@ -560,17 +560,13 @@ the script with real accounts.
   the files in `~/.ficus`. The first provision after an older Core copies the
   existing `server.env`, so the box keeps its environment until the new one
   arrives. An older Core installs its own unit, which reads `~/.ficus` again.
-- **Processes in the way.** The box user can stop any process that runs as it, so
-  each of these commands has a limit that root enforces, and none inherits the
-  box lock. A step that fails or runs out of time is repeated once while the
-  box's other processes are paused (`SIGSTOP`, its subordinate uids included),
-  and the rest of that run pauses them for each step. They are resumed however
-  the step ends; a run that was killed is settled by the next one. A run in
-  which every step works the first time pauses nothing.
+- **Time limits.** The box user can stop any process that runs as it, so each of
+  these commands has a limit that root enforces, and none inherits the box lock.
+  A box that stops its own setup makes only its own provision fail.
 - **Mounts in the way.** A FUSE mount the box made in its home outlives the
-  process that served it, and then refuses root too. Such mounts are detached
-  when a step fails and they cover a path the script needs, and before a removal
-  archives the home. Mounts made by an administrator are never touched.
+  process that served it, and then refuses root too. When a step fails and such
+  a mount covers a path the script needs, the mount is detached and the step
+  repeated once. A removal detaches all of them before it archives the home. Mounts made by an administrator are never touched.
 - **Failures name the cause.** Every failed call to a box's user manager ends with
   one line: the box, the call with its unit, and the reason, also when it ran out
   of time.
