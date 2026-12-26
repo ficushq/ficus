@@ -393,7 +393,9 @@ describe('subprocess lane PostgreSQL pull retry', () => {
     expect(result.exitCode).not.toBe(0)
     expect(result.calls.filter((call) => call.startsWith('docker pull'))).toHaveLength(3)
     expect(result.calls.some((call) => call.startsWith('docker run'))).toBe(false)
-    expect(result.output).toContain('::error::docker pull paradedb/paradedb:latest-pg18 failed or stalled on all 3 attempts')
+    expect(result.output).toContain(
+      '::error::docker pull paradedb/paradedb:latest-pg18 failed or stalled on all 3 attempts'
+    )
   })
 
   test('the subprocess lane runs the same PostgreSQL image as the test-core job', () => {

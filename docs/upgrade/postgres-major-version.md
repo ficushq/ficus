@@ -151,11 +151,11 @@ The steps write a backup, keep the old volume as a second copy, and load the bac
 3. Write the backup and check that it can be read:
 
    ```bash
-   docker exec "$CONTAINER" pg_dump -U postgres -Fc "$DATABASE" > ficus-before-pg$NEW.dump
+   docker exec "$CONTAINER" pg_dump -U postgres -Fc --exclude-extension=postgis_tiger_geocoder "$DATABASE" > ficus-before-pg$NEW.dump
    docker exec -i "$CONTAINER" pg_restore --list < ficus-before-pg$NEW.dump | grep -c 'TABLE DATA'
    ```
 
-   The second command prints the number of tables, not `0`. Copy the file to another machine.
+   The second command prints the number of tables, not `0`. Copy the file to another machine. The backup leaves out `postgis_tiger_geocoder`: older images added this extension to every database, Ficus does not use it, and the PostgreSQL 19 image does not have it.
 
 4. Stop PostgreSQL, remove the container, and copy the volume:
 
@@ -189,6 +189,8 @@ The steps write a backup, keep the old volume as a second copy, and load the bac
    docker exec "$CONTAINER" createdb -U postgres -T template0 "$DATABASE"
    docker exec -i "$CONTAINER" pg_restore -U postgres --exit-on-error -d "$DATABASE" < ficus-before-pg$NEW.dump
    ```
+
+   If it reports that an extension is not available, the new image lacks something your database has. Go back as described below; do not start Ficus on a half-loaded database.
 
 7. Start Ficus and check your squads and conversations. Ficus finds the new version in the volume and stays on it.
 
