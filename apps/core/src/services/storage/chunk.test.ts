@@ -47,7 +47,8 @@ describe('chunk protocol', () => {
     expect(TOTAL_TIMEOUT_SECONDS).toBe(180)
     expect(TOTAL_SSH_TIMEOUT_MS).toBe((180 + 5 + 15) * 1000)
     expect(TOTAL_COMMAND).toBe(
-      "export LC_ALL=C; df -B1 --output=used,size /home; printf '\\0'; " +
+      'export LC_ALL=C; df -B1 --output=used,size /home; ' +
+        "printf '\\001'; head -c 4096 /var/lib/ficus/nix-store-cleanup/status.json 2>/dev/null; printf '\\0'; " +
         'sudo -n timeout -k 5s 180s nice -n 19 ionice -c 3 xargs -0 -r -n 1 sh -c ' +
         '\'cd -P -- "$1" 2>/dev/null && here="$(/bin/pwd -P; echo x)" && ' +
         '[ "${here%?x}" = "$(cd -P /home && /bin/pwd -P)${1#/home}" ] && ' +
@@ -78,6 +79,18 @@ describe('chunk protocol', () => {
       [false, null, 0],
     ])
     expect(parseChunkOutput('', 1).paths[0]!.complete).toBe(false)
+  })
+
+  test('the Nix store status travels with the df reading and never disturbs it', () => {
+    const status = '{"version":1,"result":"cleaned","checkedAt":1798329600,"storeBytes":5}\n'
+    const output = parseChunkOutput(`Used 1B-blocks\n10 20\n\x01${status}\0#0\0`, 1)
+    expect(output.disk).toEqual({ usedBytes: 10, totalBytes: 20 })
+    expect(output.nixStore).toMatchObject({ result: 'cleaned', bytes: 5 })
+    expect(output.paths[0]!.complete).toBe(true)
+    for (const other of ['', 'garbage 30 40', '{"version":2}']) {
+      const without = parseChunkOutput(`Used 1B-blocks\n10 20\n\x01${other}\0`, 0)
+      expect(without).toMatchObject({ disk: { usedBytes: 10, totalBytes: 20 }, nixStore: null })
+    }
   })
 
   test('du records outside the measured path, malformed, or escaping are ignored', () => {

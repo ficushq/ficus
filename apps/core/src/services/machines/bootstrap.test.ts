@@ -1370,6 +1370,58 @@ describe('bootstrap.sh host memory protection (stubbed host)', () => {
     }
   })
 
+  const cleanupUnit = (root: string, type: string) => join(root, `etc/systemd/system/ficus-nix-store-cleanup.${type}`)
+
+  it('installs the Nix store cleanup as a low-priority service with a timer, once', async () => {
+    const root = makeHost()
+    try {
+      mkdirSync(join(root, 'etc/systemd/system'), { recursive: true })
+      expect((await run(root, 'ensure_nix_store_cleanup')).calls).toEqual([
+        'systemctl daemon-reload',
+        'systemctl enable --now ficus-nix-store-cleanup.timer',
+      ])
+      const service = readFileSync(cleanupUnit(root, 'service'), 'utf8').split('\n')
+      for (const line of [
+        'Type=oneshot',
+        'Environment=FICUS_NIX_CLEANUP_SERVICE=1',
+        'EnvironmentFile=-/etc/ficus/nix-store-cleanup.env',
+        'ExecStart=/bin/bash /opt/ficus/bin/nix-store-cleanup.sh',
+        'CPUSchedulingPolicy=idle',
+        'IOSchedulingClass=idle',
+        'MemoryMax=2G',
+        'TimeoutStartSec=150min',
+        'TimeoutStopSec=30s',
+      ])
+        expect(service).toContain(line)
+      expect(readFileSync(cleanupUnit(root, 'timer'), 'utf8')).toContain('OnUnitInactiveSec=6h')
+      rmSync(join(root, 'calls'))
+      expect((await run(root, 'ensure_nix_store_cleanup')).calls).toEqual([
+        'systemctl enable --now ficus-nix-store-cleanup.timer',
+      ])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('stops the Nix store cleanup before it installs packages', async () => {
+    const root = makeHost()
+    try {
+      const first = await run(root, 'stop_nix_store_cleanup')
+      expect([first.exitCode, first.calls]).toEqual([0, []])
+      mkdirSync(join(root, 'etc/systemd/system'), { recursive: true })
+      writeFileSync(cleanupUnit(root, 'timer'), '')
+      expect((await run(root, 'stop_nix_store_cleanup')).calls).toEqual([
+        'systemctl stop ficus-nix-store-cleanup.timer ficus-nix-store-cleanup.service',
+      ])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+    const main = bootstrapSh.slice(bootstrapSh.indexOf('\nmain() {'))
+    expect(main.indexOf('stop_nix_store_cleanup ||')).toBeGreaterThan(-1)
+    expect(main.indexOf('stop_nix_store_cleanup ||')).toBeLessThan(main.indexOf('install_nix'))
+    expect(main.indexOf('ensure_nix_store_cleanup ||')).toBeGreaterThan(main.indexOf('write_manifest'))
+  })
+
   it('clears failed per-user manager units', async () => {
     const root = makeHost()
     try {

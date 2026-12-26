@@ -2182,7 +2182,7 @@ run_as_box() {
       "XDG_RUNTIME_DIR=${runtime_dir}" \
       "DBUS_SESSION_BUS_ADDRESS=unix:path=${runtime_dir}/bus" \
       "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-      "$@" 200>&- 203>&-
+      "$@" 200>&- 203>&- 205>&-
 }
 
 # --- Files in a box's home ----------------------------------------------------
@@ -3835,6 +3835,19 @@ prepare_nix_cache() {
   done
 }
 
+# The prewarmed tools lose their only GC root with the prewarm box, so give them
+# one of the machine's (see docs/wiki/machines/nix-store-cleanup.md). A newer
+# prewarm of the same role replaces it. Never fatal: without the root, a machine
+# without other boxes only downloads the tools again.
+keep_prewarmed_tools() {
+  local role="${SANDBOX_ID#devbox-prewarm-}" roots="${FICUS_HOST_ROOT:-}/nix/var/nix/gcroots" tools
+  role="${role%%-*}"
+  tools="$(readlink -f "$1/.ficus/devbox/.devbox/nix/profile/default" 2>/dev/null)" || return 0
+  [[ "${tools}" =~ ^/nix/store/[0-9a-z]{32}-[^/]+$ ]] && [ -d "${roots}" ] || return 0
+  install -d -m 0755 "${roots}/ficus" "${roots}/ficus/toolchain" && ln -sfn "${tools}" "${roots}/ficus/toolchain/${role}" ||
+    echo "box-provision.sh: NOTE could not keep the prewarmed ${role} tools" >&2
+}
+
 publish_nix_cache() (
   set -euo pipefail
   # The caller is the Core prewarm path, never a normal/customized agent box.
@@ -3849,6 +3862,7 @@ publish_nix_cache() (
   [ "$(id -u)" -eq 0 ] || exit 2
   init_shared_nix_cache
   home="$(user_home)"
+  keep_prewarmed_tools "${home}"
   exec 8>"${NIX_CACHE_ROOT}/.publish.lock"
   flock -w 120 8
   staging="$(mktemp -d "${NIX_CACHE_ROOT}/.publish.XXXXXX")"
@@ -4405,6 +4419,23 @@ acquire_box_lock() {
   printf '%s\n' "$$" >&200
 }
 
+# Keep the store cleanup (nix-store-cleanup.sh) away for as long as this run
+# lasts. It holds this lock alone while it deletes; box work never waits for it to
+# finish, but stops it, which it is built for (systemd kills it after 30 seconds
+# at the latest). Never fatal: box work matters more than the cleanup.
+hold_nix_store() {
+  local lock="${FICUS_HOST_ROOT}/run/ficus-nix-store.lock"
+  if [ -L "${lock}" ] || ! (umask 077; touch "${lock}") 2>/dev/null; then
+    echo "box-provision.sh: NOTE could not open ${lock}" >&2
+    return 0
+  fi
+  exec 205<>"${lock}"
+  flock -s -n 205 && return 0
+  echo 'box-provision.sh: NOTE stopping the Nix store cleanup' >&2
+  timeout --kill-after=2s 10s systemctl stop --no-block ficus-nix-store-cleanup.service >/dev/null 2>&1 || true
+  flock -s -w 45 205 || echo 'box-provision.sh: NOTE the Nix store cleanup did not stop' >&2
+}
+
 # ExecStartPre cache preparation and Docker recovery are unprivileged and do
 # not provision; they must not wait for provisioning, which may itself start a
 # service invoking them. Publication retains its existing root-only guard
@@ -4432,6 +4463,7 @@ if [ "${PREPARE_NIX_CACHE}" != true ] && [ "${RECOVER_DOCKER_STATE}" != true ]; 
       bash "${BASH_SOURCE[0]}" "${ORIGINAL_ARGS[@]}"
   fi
   acquire_box_lock || exit $?
+  [ "${WRITE_SERVER_ENV}" = true ] || hold_nix_store
 fi
 
 if [ "${PREPARE_NIX_CACHE}" = true ]; then

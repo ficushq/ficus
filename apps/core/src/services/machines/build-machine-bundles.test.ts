@@ -11,6 +11,15 @@ import type { ServerBundle } from './server-bundle'
 const REPO_ROOT = resolveRepoRoot()
 const BOOTSTRAP_SOURCE = join(REPO_ROOT, 'scripts/machine/bootstrap.sh')
 const BOX_PROVISION_SOURCE = join(REPO_ROOT, 'scripts/machine/box-provision.sh')
+const NIX_STORE_CLEANUP_SOURCE = join(REPO_ROOT, 'scripts/machine/nix-store-cleanup.sh')
+const EXPECTED_FILES = [
+  'bootstrap.sh',
+  'box-provision.sh',
+  'ficus.js',
+  'librust_pty.so',
+  'nix-store-cleanup.sh',
+  'server.js',
+]
 
 const SERVER_CONTENT = new TextEncoder().encode('sentinel server.js bytes')
 const SERVER_LIB = new TextEncoder().encode('sentinel librust_pty.so bytes')
@@ -61,7 +70,7 @@ async function makeFakes(overrides: { server?: Partial<ServerBundle>; cli?: Part
 }
 
 describe('buildMachineBundles', () => {
-  it('writes exactly the five expected files with the built/copied bytes', async () => {
+  it('writes exactly the expected files with the built/copied bytes', async () => {
     const outDir = await mkdtemp(join(tmpdir(), 'ficus-build-machine-bundles-test-'))
     try {
       const { buildServer, buildCli, calls } = await makeFakes()
@@ -69,7 +78,7 @@ describe('buildMachineBundles', () => {
       await buildMachineBundles(outDir, { buildServer, buildCli })
 
       const entries = (await readdir(outDir)).sort()
-      expect(entries).toEqual(['bootstrap.sh', 'box-provision.sh', 'librust_pty.so', 'server.js', 'ficus.js'].sort())
+      expect(entries).toEqual(EXPECTED_FILES)
 
       expect(await readFile(join(outDir, 'server.js'))).toEqual(Buffer.from(SERVER_CONTENT))
       expect(await readFile(join(outDir, 'librust_pty.so'))).toEqual(Buffer.from(SERVER_LIB))
@@ -77,6 +86,7 @@ describe('buildMachineBundles', () => {
 
       expect(await readFile(join(outDir, 'bootstrap.sh'))).toEqual(readFileSync(BOOTSTRAP_SOURCE))
       expect(await readFile(join(outDir, 'box-provision.sh'))).toEqual(readFileSync(BOX_PROVISION_SOURCE))
+      expect(await readFile(join(outDir, 'nix-store-cleanup.sh'))).toEqual(readFileSync(NIX_STORE_CLEANUP_SOURCE))
 
       // The prebuiltDir passed to each build fn must exist and be EMPTY — that
       // is what forces the source build (a missing prebuilt file -> null ->
@@ -111,7 +121,7 @@ describe('buildMachineBundles', () => {
       await buildMachineBundles(outDir, { buildServer, buildCli })
 
       const entries = (await readdir(outDir)).sort()
-      expect(entries).toEqual(['bootstrap.sh', 'box-provision.sh', 'librust_pty.so', 'server.js', 'ficus.js'].sort())
+      expect(entries).toEqual(EXPECTED_FILES)
       expect(entries).not.toContain('STALE.txt')
       expect(entries).not.toContain('nested')
     } finally {

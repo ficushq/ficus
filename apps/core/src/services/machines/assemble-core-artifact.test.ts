@@ -93,7 +93,14 @@ async function makeCheckout(): Promise<string> {
   await mkdir(join(root, 'config/agent/extensions/code-ast/node_modules/.bin'), { recursive: true })
   await symlink('../typescript/package.json', join(root, 'config/agent/extensions/code-ast/node_modules/.bin/tsc-link'))
 
-  for (const name of ['server.js', 'librust_pty.so', 'ficus.js', 'bootstrap.sh', 'box-provision.sh']) {
+  for (const name of [
+    'server.js',
+    'librust_pty.so',
+    'ficus.js',
+    'bootstrap.sh',
+    'box-provision.sh',
+    'nix-store-cleanup.sh',
+  ]) {
     await write(join(root, 'machine', name), `machine ${name}\n`)
   }
   for (const name of ['bigbrain-shared.js', 'ficus-bigbrain-host.js', 'provenance.json']) {
@@ -340,6 +347,7 @@ describe('assembleCoreArtifact', () => {
         'machine/bootstrap.sh',
         'machine/box-provision.sh',
         'machine/librust_pty.so',
+        'machine/nix-store-cleanup.sh',
         'machine/server.js',
         'machine/ficus.js',
         'bigbrain/bigbrain-shared.js',

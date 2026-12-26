@@ -1,0 +1,687 @@
+#!/usr/bin/env bash
+#
+# Ficus shared Nix store cleanup
+# ==============================
+# Removes packages from a machine's shared /nix/store that nothing on the
+# machine needs any more, and box archives past their retention. Run by
+# ficus-nix-store-cleanup.timer (installed by bootstrap.sh); delivered to
+# /opt/ficus/bin with box-provision.sh. Design, limits and settings:
+# docs/wiki/machines/nix-store-cleanup.md.
+#
+# Usage (root):
+#   systemctl start ficus-nix-store-cleanup.service   what the timer runs
+#   nix-store-cleanup.sh --dry-run                    check now; delete no package
+#
+# THE RULE: deleting too much breaks every box, so anything unexpected ends
+# without deleting. Only delete_batch deletes packages, only with
+# `nix-store --delete` (which checks the GC roots itself), and only after every
+# reference on the machine was read in this run.
+#
+# Deliberately no `set -e`: it is ignored inside conditions, where most of this
+# runs. Every step that matters is checked, and an unchecked variable is an error.
+# Written for bash 3.2 as well (no associative arrays).
+set -uo pipefail
+export LC_ALL=C
+umask 077
+
+# Test seam: a temp root for every host path. Empty in production.
+FICUS_HOST_ROOT="${FICUS_HOST_ROOT:-}"
+STATE_DIR="${FICUS_HOST_ROOT}/var/lib/ficus/nix-store-cleanup"
+STATUS_FILE="${STATE_DIR}/status.json"
+ROOTS_DIR="${FICUS_HOST_ROOT}/nix/var/nix/gcroots/ficus"
+ARCHIVE_DIR="${FICUS_HOST_ROOT}/opt/ficus/archive"
+BOX_TMP_ROOT="${FICUS_HOST_ROOT}/var/lib/ficus/box-tmp"
+# Held shared by provision, restore and removal (hold_nix_store in
+# box-provision.sh), which also stop this service. Bootstrap stops it too.
+STORE_LOCK="${FICUS_HOST_ROOT}/run/ficus-nix-store.lock"
+NIX_STORE="${FICUS_NIX_STORE_BIN:-/nix/var/nix/profiles/default/bin/nix-store}"
+
+SCAN_SECONDS="${FICUS_NIX_CLEANUP_SCAN_SECONDS:-5400}"
+DELETE_SECONDS="${FICUS_NIX_CLEANUP_DELETE_SECONDS:-1200}"
+LOCK_WAIT_SECONDS="${FICUS_NIX_CLEANUP_LOCK_WAIT_SECONDS:-600}"
+CHECK_INTERVAL_SECONDS=72000 # 20 hours: with a 6-hour timer, about once a day
+FULL_SCAN_SECONDS=2592000    # 30 days
+BATCH_BYTES=1073741824
+BATCH_PATHS=200
+
+DRY_RUN=false
+MANUAL=false # --dry-run: check now, and leave the timer's schedule alone
+INTERRUPTED=false
+CHILD=''
+INCOMPLETE=''
+WORK=''
+STORE_BYTES=null
+STORE_PATHS=null
+UNUSED_BYTES=null
+UNUSED_PATHS=null
+READY_BYTES=null
+ARCHIVES_REMOVED=0
+
+log() { printf 'nix-store-cleanup: %s\n' "$*" >&2; }
+
+# $1 when it is a whole number of at least $3, else the default $2.
+setting() {
+  case "$1" in
+    '' | *[!0-9]* | ??????????*) printf '%s' "$2" ;;
+    *) if [ "$((10#$1))" -ge "$3" ]; then printf '%s' "$((10#$1))"; else printf '%s' "$2"; fi ;;
+  esac
+}
+MODE="${FICUS_NIX_CLEANUP_MODE:-auto}"
+DISK_PERCENT="$(setting "${FICUS_NIX_CLEANUP_DISK_PERCENT:-}" 80 0)"
+MIN_MB="$(setting "${FICUS_NIX_CLEANUP_MIN_MB:-}" 1024 0)"
+UNUSED_DAYS="$(setting "${FICUS_NIX_CLEANUP_UNUSED_DAYS:-}" 3 1)"
+# The same default as prune_box_archives in box-provision.sh.
+ARCHIVE_DAYS="$(setting "${FICUS_ARCHIVE_RETENTION_DAYS:-}" 14 1)"
+
+now() { date +%s; }
+# $1 when it is an epoch second, else 0.
+epoch() {
+  case "$1" in
+    '' | *[!0-9]* | ?????????????*) printf 0 ;;
+    *) printf '%s' "$((10#$1))" ;;
+  esac
+}
+
+# An incomplete picture never deletes. The first reason is kept for the log.
+incomplete() {
+  log "INCOMPLETE $1"
+  [ -n "${INCOMPLETE}" ] || INCOMPLETE="$1"
+}
+
+on_signal() {
+  INTERRUPTED=true
+  [ -z "${CHILD}" ] || kill -TERM "${CHILD}" 2>/dev/null
+}
+
+# Seconds left for reading; never 0, which `timeout` takes as "no limit".
+scan_left() {
+  local left=$((SCAN_UNTIL - $(now)))
+  [ "${left}" -gt 0 ] || left=1
+  printf '%s' "${left}"
+}
+scan_expired() { "${INTERRUPTED}" || [ "$(now)" -ge "${SCAN_UNTIL}" ]; }
+
+# Root opens the local store directly; the daemon is not involved.
+nix_store() { env -u NIX_REMOTE -u NIX_CONFIG "${NIX_STORE}" "$@"; }
+
+# stdin: any bytes. stdout: the 32-character hashes of the store paths named in
+# them. Everything a store path prefix cannot contain becomes a line break first,
+# so a binary without line breaks is not one huge line.
+store_hashes() {
+  tr -cs '0-9a-z/' '\n' | { grep -oE '/nix/store/[0-9a-z]{32}' || [ "$?" -eq 1 ]; } | cut -c12-43 | sort -u
+}
+
+# True when an error file holds only "it is gone": files disappear while a live
+# home is read, and a file that is gone needs nothing.
+only_vanished() {
+  ! grep -vE ': (No such file or directory|Not a directory)$' "$1" | grep -q .
+}
+
+# ---------------------------------------------------------------------------
+# References
+# ---------------------------------------------------------------------------
+
+# Files whose contents can name a package the owner needs (see the design page).
+CONTENT_FILES=(
+  -perm /111 -o -name '*.so' -o -name '*.so.*' -o -name '*.node' -o -name '*.a' -o -name '*.la'
+  -o -name '*.pc' -o -name '*.cmake' -o -name CMakeCache.txt -o -name build.ninja -o -name Makefile
+  -o -name '*.mk' -o -name pyvenv.cfg -o -name '.env*' -o -name '.bash*' -o -name '.profile' -o -name '.zsh*'
+  -o -name '*.service' -o -path '*/.devbox/*' -o -path '*/.ficus/*' -o -path '*/.config/*'
+  -o -path "${FICUS_HOST_ROOT}/etc/*"
+)
+
+# scan_owner <kind> <name> <directory>...: refresh refs/<kind>/<name>.
+#
+# Links are read completely every time. Contents are read completely the first
+# time and every 30 days, and in between only where the inode changed since; what
+# an unchanged file named stays recorded. find never follows a link, and a path
+# swapped for a link between find and cat can only make root read a file whose
+# hashes are then kept.
+scan_owner() {
+  local refs="${STATE_DIR}/refs/$1/$2" started full=0 last=0 newer rc
+  shift 2
+  started="$(now)"
+  [ ! -f "${refs}.scan" ] || read -r full last <"${refs}.scan"
+  full="$(epoch "${full}")"
+  last="$(epoch "${last}")"
+  if [ ! -f "${refs}.content" ] || [ "${last}" -gt "${started}" ] || [ "$((started - full))" -ge "${FULL_SCAN_SECONDS}" ]; then
+    full="${started}"
+    last=0
+  fi
+  # Two minutes of overlap for clocks and files written during the last scan.
+  newer="@$((last > 120 ? last - 120 : 0))"
+  : >"${WORK}/links"
+  : >"${WORK}/files"
+  : >"${WORK}/devbox"
+  timeout "$(scan_left)" find "$@" -xdev \
+    \( -type d \( -path '*/.local/share/docker' -o -path "${ARCHIVE_DIR}" -o -path "${FICUS_HOST_ROOT}/opt/ficus/cache" \) -prune \) \
+    -o \( -type d -name .devbox -fprintf "${WORK}/devbox" '%p\0' \) \
+    -o \( -type l -lname '/nix/store/*' -fprintf "${WORK}/links" '%l\n' \) \
+    -o \( -type f -newerct "${newer}" \( "${CONTENT_FILES[@]}" \) -fprintf "${WORK}/files" '%D:%i %p\0' \) \
+    2>"${WORK}/errors"
+  rc=$?
+  if [ "${rc}" -ne 0 ] && { [ "${rc}" -ne 1 ] || ! only_vanished "${WORK}/errors"; }; then
+    log "find ended with ${rc}: $(head -n 2 "${WORK}/errors" | tr '\n' ' ')"
+    return 1
+  fi
+  # One read per inode: package managers hard-link the same file many times.
+  sort -z -u -t ' ' -k1,1 "${WORK}/files" | cut -z -d ' ' -f 2- >"${WORK}/unique" || return 1
+  timeout "$(scan_left)" xargs -0 -r cat -- <"${WORK}/unique" 2>"${WORK}/errors" | store_hashes >"${WORK}/content"
+  local statuses=("${PIPESTATUS[@]}")
+  if [ "${statuses[1]}" -ne 0 ] ||
+    { [ "${statuses[0]}" -ne 0 ] && { [ "${statuses[0]}" -ne 123 ] || ! only_vanished "${WORK}/errors"; }; }; then
+    log "reading files ended with ${statuses[*]}: $(head -n 2 "${WORK}/errors" | tr '\n' ' ')"
+    return 1
+  fi
+  store_hashes <"${WORK}/links" >"${WORK}/linked" || return 1
+  if [ "${last}" -gt 0 ]; then
+    sort -u "${WORK}/content" "${refs}.content" >"${WORK}/merged" || return 1
+  else
+    cp "${WORK}/content" "${WORK}/merged" || return 1
+  fi
+  mkdir -p "${refs%/*}" &&
+    sort -u "${WORK}/merged" "${WORK}/linked" >"${WORK}/refs" &&
+    mv -f "${WORK}/refs" "${refs}" &&
+    mv -f "${WORK}/merged" "${refs}.content" &&
+    cat "${WORK}/devbox" >>"${WORK}/devbox-dirs" &&
+    printf '%s %s\n' "${full}" "${started}" >"${refs}.scan"
+}
+
+# Every home on the machine, one per line: /home/*, /root, and the home of any
+# login account elsewhere.
+list_homes() {
+  {
+    find "${FICUS_HOST_ROOT}/home/" -mindepth 1 -maxdepth 1 \( -type d -o -type l \) -print | sed 's#//*#/#g'
+    [ "${PIPESTATUS[0]}" -eq 0 ] || exit 1
+    printf '%s\n' "${FICUS_HOST_ROOT}/root"
+    awk -F: -v root="${FICUS_HOST_ROOT}" '$3 >= 1000 && $3 < 65534 && $6 ~ /^\/./ { print root $6 }' \
+      "${FICUS_HOST_ROOT}/etc/passwd"
+  } | sort -u
+}
+
+# The owner name of a home: its base name below /home, else the whole path with
+# + for / (so two homes never share a name). owner_home is the inverse.
+home_owner() {
+  local path="${1#"${FICUS_HOST_ROOT}"}"
+  case "${path#/home/}" in
+    */*) printf '%s' "${path}" | tr / + ;;
+    *) printf '%s' "${path#/home/}" ;;
+  esac
+}
+owner_home() {
+  case "$1" in
+    +*) printf '%s' "${FICUS_HOST_ROOT}" && printf '%s' "$1" | tr + / ;;
+    *) printf '%s' "${FICUS_HOST_ROOT}/home/$1" ;;
+  esac
+}
+
+scan_homes() {
+  local home name kind real
+  list_homes >"${WORK}/homes" || { incomplete 'the homes could not be listed'; return; }
+  while IFS= read -r home; do
+    [ -d "${home}" ] || continue
+    if scan_expired; then incomplete 'time ran out while reading homes'; return; fi
+    name="$(home_owner "${home}")"
+    case "${name}" in
+      '' | *[!A-Za-z0-9._+@-]*) incomplete "unexpected home name ${home}"; continue ;;
+    esac
+    kind=home
+    case "${name}" in box_*) kind=box ;; esac
+    # /home is root's, so a link in it is the operator's.
+    real="$(readlink -f "${home}")" || { incomplete "${home} could not be resolved"; continue; }
+    set -- "${real}"
+    [ "${kind}" = home ] || [ ! -d "${BOX_TMP_ROOT}/${name}" ] || set -- "$@" "${BOX_TMP_ROOT}/${name}"
+    # A home that went away meanwhile looks empty, not unreadable.
+    scan_owner "${kind}" "${name}" "$@" </dev/null && [ -d "${real}" ] ||
+      incomplete "${home} could not be read completely"
+  done <"${WORK}/homes"
+}
+
+scan_machine() {
+  local dir
+  set --
+  for dir in etc usr/local opt srv; do
+    [ ! -d "${FICUS_HOST_ROOT}/${dir}" ] || set -- "$@" "${FICUS_HOST_ROOT}/${dir}"
+  done
+  [ "$#" -gt 0 ] || return 0
+  scan_owner machine host "$@" || incomplete 'the machine configuration could not be read completely'
+}
+
+# Same names and age as prune_box_archives in box-provision.sh, which runs only
+# when a box is removed.
+prune_archives() {
+  [ -d "${ARCHIVE_DIR}" ] || return 0
+  ARCHIVES_REMOVED="$(find "${ARCHIVE_DIR}" -maxdepth 1 -type f -name 'box_*.tar.gz' -mtime "+${ARCHIVE_DAYS}" -print -delete | wc -l | tr -d ' ')"
+  [ "${ARCHIVES_REMOVED}" -eq 0 ] ||
+    log "removed ${ARCHIVES_REMOVED} box archive(s) older than ${ARCHIVE_DAYS} days"
+}
+
+# An archive never changes, so its unpacked content is read once.
+scan_archives() {
+  local file name refs stamp statuses
+  [ -d "${ARCHIVE_DIR}" ] || return 0
+  mkdir -p "${STATE_DIR}/refs/archive" || { incomplete 'state could not be written'; return; }
+  find "${ARCHIVE_DIR}" -mindepth 1 -maxdepth 1 -type f >"${WORK}/archives" ||
+    { incomplete 'the box archives could not be listed'; return; }
+  while IFS= read -r file; do
+    if scan_expired; then incomplete 'time ran out while reading box archives'; return; fi
+    name="${file##*/}"
+    case "${name}" in
+      *[!A-Za-z0-9._+@-]*) incomplete "unexpected archive name ${file}"; continue ;;
+    esac
+    refs="${STATE_DIR}/refs/archive/${name}"
+    stamp="$(stat -c '%s %Y' "${file}" 2>/dev/null)" || continue
+    [ "$(cat "${refs}.scan" 2>/dev/null)" != "${stamp}" ] || continue
+    timeout "$(scan_left)" zcat -f -- "${file}" 2>/dev/null </dev/null | store_hashes >"${WORK}/refs"
+    statuses=("${PIPESTATUS[@]}")
+    if [ "${statuses[1]}" -ne 0 ] || [ "${statuses[0]}" -ne 0 ]; then
+      # Being written, or damaged. A damaged one keeps what could be read, but
+      # does not hold up the machine once nothing can still be writing it.
+      if scan_expired || [ "${statuses[1]}" -ne 0 ] || [ -n "$(find "${file}" -mmin -1440 2>/dev/null)" ]; then
+        incomplete "box archive ${name} could not be read"
+        continue
+      fi
+      log "box archive ${name} is damaged; keeping the packages named in its readable part"
+    fi
+    mv -f "${WORK}/refs" "${refs}" && printf '%s\n' "${stamp}" >"${refs}.scan" ||
+      incomplete 'state could not be written'
+  done <"${WORK}/archives"
+}
+
+# Forget owners that are gone: a box or home without a directory and an account,
+# and a deleted archive. Their packages then become unused, and wait their days.
+forget_removed_owners() {
+  local kind entry name
+  for kind in box home archive; do
+    [ -d "${STATE_DIR}/refs/${kind}" ] || continue
+    for entry in "${STATE_DIR}/refs/${kind}"/*.scan; do
+      [ -e "${entry}" ] || continue
+      name="${entry##*/}"
+      name="${name%.scan}"
+      if [ "${kind}" = archive ]; then
+        [ ! -e "${ARCHIVE_DIR}/${name}" ] || continue
+      else
+        [ ! -e "$(owner_home "${name}")" ] || continue
+        ! cut -d: -f1 "${FICUS_HOST_ROOT}/etc/passwd" | grep -Fxq -- "${name}" || continue
+      fi
+      rm -rf "${ROOTS_DIR:?}/${kind}/${name}"
+      rm -f "${STATE_DIR}/refs/${kind}/${name}" "${STATE_DIR}/refs/${kind}/${name}.content" "${entry}"
+    done
+  done
+}
+
+# ---------------------------------------------------------------------------
+# The store and its roots
+# ---------------------------------------------------------------------------
+
+# db: one line per fact about the valid paths, by base name:
+#   P <path> <size> <deriver or ->      R <path> <path it refers to>
+read_store() {
+  nix_store --dump-db >"${WORK}/dump" || return 1
+  awk '
+    function base(p) { sub(/^\/nix\/store\//, "", p); return p }
+    BEGIN { field = 0 }
+    field == 0 { path = base($0); field = 1; next }
+    field == 1 { field = 2; next }
+    field == 2 { size = $0; field = 3; next }
+    field == 3 { deriver = $0 == "" ? "-" : base($0); field = 4; next }
+    field == 4 {
+      if (path !~ /^[0-9a-z]+-/ || size !~ /^[0-9]+$/ || $0 !~ /^[0-9]+$/) exit 3
+      print "P", path, size, deriver
+      left = $0; field = left > 0 ? 5 : 0; next
+    }
+    { print "R", path, base($0); if (--left == 0) field = 0 }
+    END { if (field != 0) exit 3 }
+  ' "${WORK}/dump" >"${WORK}/db" || return 1
+  awk '$1 == "P" { print $2 }' "${WORK}/db" | sort -u >"${WORK}/valid"
+  [ -s "${WORK}/valid" ] || return 1
+  STORE_PATHS="$(wc -l <"${WORK}/valid" | tr -d ' ')"
+  STORE_BYTES="$(awk '$1 == "P" { sum += $3 } END { printf "%.0f", sum }' "${WORK}/db")"
+}
+
+# add_roots <directory> <file of hashes>: one root per named package that exists.
+# Prints the wanted link names to ${WORK}/wanted.
+add_roots() {
+  mkdir -p "$1" || return 1
+  awk 'FILENAME == ARGV[1] { wanted[$1] = 1; next } substr($0, 1, 32) in wanted' "$2" "${WORK}/valid" >"${WORK}/wanted" || return 1
+  find "$1" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort >"${WORK}/present" || return 1
+  comm -23 "${WORK}/wanted" "${WORK}/present" | sed 's#^#/nix/store/#' | xargs -r ln -s -t "$1" --
+}
+
+sync_roots() {
+  local refs owner
+  for refs in "${STATE_DIR}"/refs/*/*.scan; do
+    [ -e "${refs}" ] || continue
+    refs="${refs%.scan}"
+    owner="${ROOTS_DIR}/${refs#"${STATE_DIR}/refs/"}"
+    add_roots "${owner}" "${refs}" &&
+      comm -13 "${WORK}/wanted" "${WORK}/present" | (cd "${owner}" && xargs -r rm -f --) ||
+      incomplete "the GC roots in ${owner} could not be written"
+  done
+}
+
+# Devbox writes a compiler and build tools into its saved environment without a
+# root. A box can start using them while this runs, so the Devbox state of every
+# box is read again right before each deletion. Only ever adds roots.
+refresh_devbox_roots() {
+  local home
+  {
+    cat "${WORK}/devbox-dirs"
+    for home in "${FICUS_HOST_ROOT}"/home/*/.ficus/devbox/.devbox "${FICUS_HOST_ROOT}"/home/*/.ficus/toolchain/.devbox; do
+      [ ! -d "${home}" ] || printf '%s\0' "${home}"
+    done
+  } | sort -z -u >"${WORK}/devbox-now"
+  # shellcheck disable=SC2016  # expanded by the inner shell
+  xargs -0 -r sh -c 'find "$@" -name virtenv -prune -o -type l -lname "/nix/store/*" -printf "%l\n" -o -type f -size -64M -exec cat {} +' sh \
+    <"${WORK}/devbox-now" 2>"${WORK}/errors" | store_hashes >"${WORK}/now"
+  local statuses=("${PIPESTATUS[@]}")
+  [ "${statuses[1]}" -eq 0 ] && only_vanished "${WORK}/errors" || return 1
+  add_roots "${ROOTS_DIR}/box/current-devbox" "${WORK}/now"
+}
+
+# ---------------------------------------------------------------------------
+# What is unused
+# ---------------------------------------------------------------------------
+
+mb() { awk -v b="$1" 'BEGIN { printf "%.0f MB", b / 1048576 }'; }
+
+# ${STATE_DIR}/unused: "<path> <first seen unused>". A path that was in use in
+# any complete run starts again.
+record_unused() {
+  local time
+  time="$(now)"
+  nix_store --gc --print-dead 2>"${WORK}/errors" | sed -n 's#^/nix/store/##p' | sort -u >"${WORK}/dead"
+  [ "${PIPESTATUS[0]}" -eq 0 ] || { log "$(tail -n 2 "${WORK}/errors" | tr '\n' ' ')"; return 1; }
+  touch "${STATE_DIR}/unused" &&
+    awk -v now="${time}" '
+      # Not NR == FNR: the first file is empty on the first run.
+      FILENAME == ARGV[1] { if ($2 ~ /^[0-9]+$/ && $2 <= now) seen[$1] = $2; next }
+      { print $1, ($1 in seen) ? seen[$1] : now }
+    ' "${STATE_DIR}/unused" "${WORK}/dead" >"${WORK}/unused" &&
+    mv -f "${WORK}/unused" "${STATE_DIR}/unused" || return 1
+  plan_deletion "${time}" || return 1
+
+  UNUSED_PATHS="$(wc -l <"${WORK}/dead" | tr -d ' ')"
+  awk 'NR == FNR { if ($1 == "P") size[$2] = $3; next } { print $1, size[$1] + 0 }' "${WORK}/db" "${WORK}/dead" >"${WORK}/dead-sizes"
+  UNUSED_BYTES="$(awk '{ sum += $2 } END { printf "%.0f", sum }' "${WORK}/dead-sizes")"
+  READY_BYTES="$(awk '{ sum += $2 } END { printf "%.0f", sum }' "${WORK}/plan")"
+
+  log "DRY RUN store: ${STORE_PATHS} paths, $(mb "${STORE_BYTES}")"
+  log "DRY RUN unused: ${UNUSED_PATHS} paths, $(mb "${UNUSED_BYTES}"): not needed by any of $(count_owners box) box(es), $(count_owners home) other home(s), $(count_owners archive) box archive(s), the machine or a running process"
+  log "DRY RUN would delete now: $(wc -l <"${WORK}/plan" | tr -d ' ') paths, $(mb "${READY_BYTES}"): unused for at least ${UNUSED_DAYS} day(s)"
+  # Largest unused packages, all versions of a name together.
+  awk '{ name = substr($1, 34); sub(/-[0-9][^-]*.*$/, "", name); size[name] += $2; n[name]++ }
+       END { for (name in size) printf "%.0f %d %s\n", size[name], n[name], name }' "${WORK}/dead-sizes" |
+    sort -rn | sed -n 1,20p | while read -r bytes paths name; do
+    log "DRY RUN   $(mb "${bytes}") in ${paths} path(s): ${name}"
+  done
+}
+
+count_owners() { find "${STATE_DIR}/refs/$1" -name '*.scan' 2>/dev/null | wc -l | tr -d ' '; }
+
+# ${WORK}/plan: "<path> <size>" for every path unused long enough, each one after
+# all paths that refer to it. A path still referred to by one that stays, stays.
+plan_deletion() {
+  awk -v now="$1" -v wait="$((UNUSED_DAYS * 86400))" '
+    FILENAME == ARGV[1] { if (now - $2 >= wait) { go[$1] = 1; list[++count] = $1 }; next }
+    $1 == "P" {
+      valid[$2] = 1; size[$2] = $3
+      # Nix keeps the derivation of a package that stays, so it counts as a reference.
+      if ($4 != "-" && $4 != $2) edge($2, $4)
+      next
+    }
+    $1 == "R" && $2 != $3 { edge($2, $3) }
+    function edge(from, to) { refs[from] = refs[from] " " to }
+    END {
+      for (path in valid) if (!(path in go)) stack[++top] = path
+      while (top > 0) {
+        path = stack[top--]
+        n = split(refs[path], to, " ")
+        for (i = 1; i <= n; i++) if (to[i] in go) { delete go[to[i]]; stack[++top] = to[i] }
+      }
+      for (path in go) {
+        n = split(refs[path], to, " ")
+        for (i = 1; i <= n; i++) if (to[i] in go) users[to[i]]++
+      }
+      for (c = 1; c <= count; c++) if (list[c] in go && !users[list[c]]) queue[++tail] = list[c]
+      for (head = 1; head <= tail; head++) {
+        path = queue[head]
+        print path, size[path] + 0
+        n = split(refs[path], to, " ")
+        for (i = 1; i <= n; i++) if (to[i] in go && --users[to[i]] == 0) queue[++tail] = to[i]
+      }
+    }
+  ' "${STATE_DIR}/unused" "${WORK}/db" >"${WORK}/plan"
+}
+
+# ---------------------------------------------------------------------------
+# Deletion
+# ---------------------------------------------------------------------------
+
+# True while packages are being installed. The daemon forks one process per
+# connection; a devbox command that changes packages may be between connections.
+# An unreadable process list counts as busy.
+installing() {
+  ps -eo pid=,ppid=,comm=,args= >"${WORK}/processes" 2>/dev/null || return 0
+  awk '
+    $3 == "nix-daemon" { daemon[$1] = 1; parent[$1] = $2 }
+    $3 ~ /^nix(-store|-env|-build|-channel)?$/ { busy = 1 }
+    # Not `devbox run` or `devbox shell`: they stay for as long as what they
+    # started, and their installation shows as a daemon connection.
+    $3 == "devbox" && / (install|add|rm|update|global)( |$)/ { busy = 1 }
+    END {
+      for (pid in daemon) if (parent[pid] in daemon) busy = 1
+      exit !busy
+    }
+  ' "${WORK}/processes"
+}
+
+disk_percent() { df -P "${FICUS_HOST_ROOT}/nix/store" | awk 'NR == 2 { sub(/%/, "", $5); print $5 }'; }
+
+take_store_lock() {
+  local until=$(($(now) + LOCK_WAIT_SECONDS))
+  exec 8>>"${STORE_LOCK}" || return 1
+  while :; do
+    if flock -n -x 8; then
+      installing || return 0
+      # Never make box work wait while this only waits itself.
+      flock -u 8
+    fi
+    [ "$(now)" -lt "${until}" ] && ! "${INTERRUPTED}" || return 1
+    pause 15
+  done
+}
+
+# A sleep that a signal ends.
+pause() {
+  sleep "$1" &
+  CHILD=$!
+  wait "${CHILD}" 2>/dev/null
+  kill "${CHILD}" 2>/dev/null
+  CHILD=''
+}
+
+# delete_batch <file of paths>. Nix deletes the paths that are still unused and
+# stops at the first one that is not; the batch is then reduced to what it still
+# lists as unused.
+delete_batch() {
+  local alive rc
+  for _ in 1 2 3; do
+    [ -s "$1" ] || return 0
+    # shellcheck disable=SC2046  # store paths contain no spaces or patterns
+    nix_store --delete $(sed 's#^#/nix/store/#' "$1") >"${WORK}/output" 2>&1 8>&- &
+    CHILD=$!
+    wait "${CHILD}"
+    rc=$?
+    # A signal ends the wait first; let Nix finish its own clean stop.
+    ! "${INTERRUPTED}" || wait "${CHILD}" 2>/dev/null
+    CHILD=''
+    sed -n "s#^deleting '/nix/store/\\(.*\\)'\$#\\1#p" "${WORK}/output" >>"${WORK}/deleted"
+    [ "${rc}" -ne 0 ] || return 0
+    ! "${INTERRUPTED}" || return 1
+    alive="$(sed -n "s#.*Cannot delete path '/nix/store/\\([^']*\\)' since it is still alive.*#\\1#p" "${WORK}/output" | head -n 1)"
+    if [ -z "${alive}" ]; then
+      log "nix-store --delete ended with ${rc}: $(tail -n 2 "${WORK}/output" | tr '\n' ' ')"
+      return 2
+    fi
+    log "keeping ${alive} and what it needs: it came into use"
+    REFUSED=true
+    nix_store --gc --print-dead 2>/dev/null 8>&- | sed -n 's#^/nix/store/##p' | sort -u >"${WORK}/still-dead"
+    [ "${PIPESTATUS[0]}" -eq 0 ] || return 2
+    # Without the refused one in any case, so that every attempt is a smaller one.
+    sort "$1" | comm -12 - "${WORK}/still-dead" | grep -Fxv -- "${alive}" >"$1.next"
+    mv -f "$1.next" "$1" || return 2
+  done
+  return 0
+}
+
+# Prints nothing; sets RESULT.
+delete_unused() {
+  local until batch rc
+  until=$(($(now) + DELETE_SECONDS))
+  REFUSED=false
+  : >"${WORK}/deleted"
+  awk -v max_bytes="${BATCH_BYTES}" -v max_paths="${BATCH_PATHS}" -v dir="${WORK}" '
+    BEGIN { batch = 1000000 }
+    n > 0 && (n >= max_paths || bytes + $2 > max_bytes) { close(dir "/batch." batch); batch++; n = 0; bytes = 0 }
+    { print $1 > (dir "/batch." batch); n++; bytes += $2 }
+  ' "${WORK}/plan" || { RESULT=failed; return; }
+  RESULT=cleaned
+  for batch in "${WORK}"/batch.*[0-9]; do
+    if "${INTERRUPTED}"; then RESULT=interrupted; break; fi
+    if [ "$(now)" -ge "${until}" ]; then RESULT=partial; break; fi
+    if installing; then
+      log 'stopping: packages are being installed'
+      RESULT=partial
+      break
+    fi
+    if ! refresh_devbox_roots; then RESULT=failed; break; fi
+    delete_batch "${batch}"
+    rc=$?
+    if [ "${rc}" -eq 1 ]; then RESULT=interrupted; break; fi
+    if [ "${rc}" -ne 0 ]; then RESULT=failed; break; fi
+  done
+  [ "${RESULT}" != cleaned ] || ! "${REFUSED}" || RESULT=partial
+  local freed paths
+  sort -u "${WORK}/deleted" >"${WORK}/deleted-paths"
+  paths="$(wc -l <"${WORK}/deleted-paths" | tr -d ' ')"
+  freed="$(awk 'NR == FNR { size[$1] = $2; next } { sum += size[$1] } END { printf "%.0f", sum }' "${WORK}/plan" "${WORK}/deleted-paths")"
+  log "deleted ${paths} paths, $(mb "${freed}")"
+  if [ "${paths}" -gt 0 ]; then
+    printf '%s %s %s\n' "$(now)" "${freed}" "${paths}" >"${STATE_DIR}/last-cleanup"
+    STORE_BYTES="$(awk -v a="${STORE_BYTES}" -v b="${freed}" 'BEGIN { printf "%.0f", a - b }')"
+    STORE_PATHS=$((STORE_PATHS - paths))
+    UNUSED_BYTES="$(awk -v a="${UNUSED_BYTES}" -v b="${freed}" 'BEGIN { printf "%.0f", (a > b ? a - b : 0) }')"
+    UNUSED_PATHS=$((UNUSED_PATHS > paths ? UNUSED_PATHS - paths : 0))
+    READY_BYTES="$(awk -v a="${READY_BYTES}" -v b="${freed}" 'BEGIN { printf "%.0f", (a > b ? a - b : 0) }')"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Status and main
+# ---------------------------------------------------------------------------
+
+# The file Core reads with the disk usage (parseNixStoreStatus in
+# apps/core/src/services/storage/nix-store.ts). World-readable: sizes only.
+write_status() {
+  local at=null freed=null paths=null count bytes
+  [ ! -f "${STATE_DIR}/last-cleanup" ] || read -r at freed paths <"${STATE_DIR}/last-cleanup"
+  count="$(find "${ARCHIVE_DIR}" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')"
+  bytes="$(find "${ARCHIVE_DIR}" -maxdepth 1 -type f -printf '%s\n' 2>/dev/null | awk '{ sum += $1 } END { printf "%.0f", sum }')"
+  printf '{"version":1,"result":"%s","checkedAt":%s,"storeBytes":%s,"storePaths":%s,"unusedBytes":%s,"unusedPaths":%s,"readyBytes":%s,"lastCleanupAt":%s,"lastCleanupBytes":%s,"lastCleanupPaths":%s,"archives":%s,"archiveBytes":%s,"archivesRemoved":%s}\n' \
+    "$1" "$(now)" "${STORE_BYTES}" "${STORE_PATHS}" "${UNUSED_BYTES}" "${UNUSED_PATHS}" "${READY_BYTES}" \
+    "${at}" "${freed}" "${paths}" "${count}" "${bytes}" "${ARCHIVES_REMOVED}" >"${STATUS_FILE}.new" &&
+    chmod 0644 "${STATUS_FILE}.new" && mv -f "${STATUS_FILE}.new" "${STATUS_FILE}"
+  log "result: $1"
+}
+
+# Sets RESULT.
+run() {
+  prune_archives
+  read_store || { RESULT=failed; log 'the Nix database could not be read'; return; }
+  : >"${WORK}/devbox-dirs"
+  scan_machine
+  scan_homes
+  scan_archives
+  if "${INTERRUPTED}"; then RESULT=interrupted; return; fi
+  # Without a complete picture nothing is forgotten, recorded as unused or deleted.
+  if [ -n "${INCOMPLETE}" ]; then RESULT=incomplete; return; fi
+  forget_removed_owners
+  sync_roots
+  # What earlier refreshes added is in the roots of its box by now.
+  [ -n "${INCOMPLETE}" ] || rm -rf "${ROOTS_DIR:?}/box/current-devbox"
+  refresh_devbox_roots || incomplete 'the Devbox state could not be read'
+  if [ -n "${INCOMPLETE}" ]; then RESULT=incomplete; return; fi
+  record_unused || { RESULT=failed; return; }
+  "${MANUAL}" || now >"${STATE_DIR}/last-check"
+
+  RESULT=dry-run
+  if "${DRY_RUN}" || [ ! -s "${WORK}/plan" ]; then return; fi
+  local percent
+  percent="$(disk_percent)"
+  case "${percent}" in '' | *[!0-9]*) RESULT=failed; log 'the disk usage could not be read'; return ;; esac
+  if [ "${percent}" -lt "${DISK_PERCENT}" ]; then
+    log "the disk is ${percent}% full; deleting starts at ${DISK_PERCENT}%"
+    RESULT=below-threshold
+    return
+  fi
+  if awk -v ready="${READY_BYTES}" -v min="${MIN_MB}" 'BEGIN { exit !(ready < min * 1048576) }'; then
+    RESULT=too-little
+    return
+  fi
+  # From here on an early end is retried at the next timer, not the next day.
+  rm -f "${STATE_DIR}/last-check"
+  take_store_lock || { RESULT=busy; ! "${INTERRUPTED}" || RESULT=interrupted; return; }
+  delete_unused
+  flock -u 8
+  [ "${RESULT}" != cleaned ] || now >"${STATE_DIR}/last-check"
+}
+
+main() {
+  case "${1:-}" in
+    '') ;;
+    --dry-run)
+      DRY_RUN=true
+      MANUAL=true
+      ;;
+    *) echo 'usage: nix-store-cleanup.sh [--dry-run]' >&2; return 2 ;;
+  esac
+  [ "$#" -le 1 ] || { echo 'usage: nix-store-cleanup.sh [--dry-run]' >&2; return 2; }
+  case "${MODE}" in
+    auto) ;;
+    off) log 'switched off by FICUS_NIX_CLEANUP_MODE'; return 0 ;;
+    *) DRY_RUN=true ;; # dry-run, and anything unknown
+  esac
+  # Box work ends a deletion by stopping the service, so only the service deletes.
+  if ! "${MANUAL}" && [ "${FICUS_NIX_CLEANUP_SERVICE:-}" != 1 ]; then
+    log 'use --dry-run, or: systemctl start ficus-nix-store-cleanup.service'
+    return 2
+  fi
+  [ "$(id -u)" -eq 0 ] || { log 'must run as root'; return 2; }
+  [ -x "${NIX_STORE}" ] || { log 'Nix is not installed'; return 0; }
+  [ -d "${STATE_DIR%/*}" ] || install -d -m 0755 "${STATE_DIR%/*}" || return 1
+  mkdir -p "${STATE_DIR}/refs" "${ROOTS_DIR}" || return 1
+  # The status is for Core's SSH user; everything else here stays root's.
+  chmod 0755 "${STATE_DIR}" "${ROOTS_DIR}" && chmod 0700 "${STATE_DIR}/refs" || return 1
+  exec 7>>"${STATE_DIR}/lock" || return 1
+  flock -n -x 7 || { log 'already running'; return 0; }
+  local last
+  last="$(epoch "$(cat "${STATE_DIR}/last-check" 2>/dev/null)")"
+  if ! "${MANUAL}" && [ "${last}" -le "$(now)" ] && [ "$(($(now) - last))" -lt "${CHECK_INTERVAL_SECONDS}" ]; then
+    log 'checked less than a day ago'
+    return 0
+  fi
+  WORK="${STATE_DIR}/work"
+  rm -rf "${WORK}" && mkdir "${WORK}" || return 1
+  trap on_signal TERM INT HUP
+  trap 'rm -rf "${WORK}"' EXIT
+  SCAN_UNTIL=$(($(now) + SCAN_SECONDS))
+  RESULT=failed
+  run
+  write_status "${RESULT}"
+  [ "${RESULT}" != failed ]
+}
+
+# Sourced by the tests: define the functions and run nothing.
+if (return 0 2>/dev/null); then return 0; fi
+main "$@"

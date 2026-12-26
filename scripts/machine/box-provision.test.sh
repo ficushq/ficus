@@ -584,6 +584,8 @@ printf "[Service]\nExecStart=%s\n[Install]\nWantedBy=default.target\n" "$(cat "$
   start_locked_provision holder
   holder=$CHILD
   wait_holder
+  expect_eq 'store cleanup lock: held for the whole provision' \
+    "$(flock -x -n "${R}/run/ficus-nix-store.lock" echo free || echo held)" held
   # Longer than one whole provision on a loaded host; this case is about waiting.
   start_locked_provision waiter 20
   waiter=$CHILD
@@ -662,6 +664,33 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
   provision --sandbox-id agent_x --unit-mode system
   expect_eq 'different box lock: provisioning is independent' "$PROV_RC" 0
   exec 7>&-
+  rm -rf "${R}"
+
+  # The Nix store cleanup never deletes while a box is provisioned, and never
+  # makes one wait for it to finish (docs/wiki/machines/nix-store-cleanup.md).
+  make_host
+  provision --sandbox-id agent_x --unit-mode system
+  expect_eq 'store cleanup lock: nothing is stopped when no cleanup runs' \
+    "$PROV_RC $(grep -c nix-store-cleanup "${R}/calls.log" || true)" '0 0'
+  expect_eq 'store cleanup lock: free again after the provision' \
+    "$(flock -x -n "${R}/run/ficus-nix-store.lock" echo free || echo held)" free
+  : >"${R}/calls.log"
+  (
+    flock -x 7
+    for _ in $(seq 1 500); do
+      ! grep -q 'stop --no-block ficus-nix-store-cleanup.service' "${R}/calls.log" || exit 0
+      sleep .02
+    done
+    exit 1
+  ) 7>>"${R}/run/ficus-nix-store.lock" &
+  cleanup_holder=$!
+  for _ in $(seq 1 200); do
+    flock -x -n "${R}/run/ficus-nix-store.lock" true || break
+    sleep .01
+  done
+  provision --sandbox-id agent_x --unit-mode system
+  holder_rc=0; wait "$cleanup_holder" || holder_rc=$?
+  expect_eq 'store cleanup lock: a provision stops a running cleanup and continues' "$PROV_RC $holder_rc" '0 0'
   rm -rf "${R}"
 
   # Service ExecStartPre must not recursively wait for the owning provision.

@@ -91,12 +91,14 @@
   other status (for example `parked`): bring it back to `ready`, or
   `DELETE /api/machines/:id` if it will not return, whose cascade removes the
   row. Never edit the row by hand.
+
 - **Archive sweeping.** Core-side archives are written as
   `<sandboxId>-<epochMillis>/private.tar.gz` — a per-archive directory named for
   its trailing epoch. The existing private-archive janitor
   (`purgeExpiredAgentPrivateArchives`) sweeps entries whose name matches
   `/-(\d+)$/`, exactly as it does for k8s agent archives. Machine-side archives
-  under `/opt/ficus/archive` are the reconciler's concern.
+  under `/opt/ficus/archive` are removed on the machine itself after 14 days
+  ([Nix store cleanup](nix-store-cleanup.md#box-archives)).
 
 ## Lifecycle: idle reap, machine health, orphan reconcile
 
@@ -232,6 +234,5 @@ maintenance lease is active only that exact lease/token owner may set or clear i
 After expiry, token rotation, or SIGKILL, a replacement lease is validated against DB time
 and atomically adopts stale owner fences before continuing; an old runner cannot clear or
 settle the successor's fence. Ownerless legacy fences alone are cleared at process boot.
-
 
 [VM runtime overview](runtime.md)

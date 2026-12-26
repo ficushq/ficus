@@ -2192,6 +2192,13 @@
       "when": 1798233873352,
       "tag": "0312_inbox_agent_undelivered_index",
       "breakpoints": true
+    },
+    {
+      "idx": 313,
+      "version": "7",
+      "when": 1798321976529,
+      "tag": "0313_nix_store_status",
+      "breakpoints": true
     }
   ]
 }

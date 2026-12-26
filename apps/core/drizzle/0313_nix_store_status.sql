@@ -1,0 +1,1 @@
+ALTER TABLE "storage_scan_passes" ADD COLUMN "nix_store" jsonb;

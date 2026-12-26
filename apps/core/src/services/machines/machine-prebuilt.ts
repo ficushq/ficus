@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'fs'
 import { join } from 'path'
 import inlinedBootstrapScript from '../../../../../scripts/machine/bootstrap.sh' with { type: 'text' }
 import inlinedBoxProvisionScript from '../../../../../scripts/machine/box-provision.sh' with { type: 'text' }
+import inlinedNixStoreCleanupScript from '../../../../../scripts/machine/nix-store-cleanup.sh' with { type: 'text' }
 import { MONOREPO_ROOT } from '../../lib/paths'
 
 /**
@@ -117,4 +118,13 @@ export function effectiveMachineScripts(opts: PrebuiltReadOpts = {}): {
     bootstrapScript: readPrebuiltMachineText('bootstrap.sh', opts) ?? inlinedBootstrapScript,
     boxProvisionScript: readPrebuiltMachineText('box-provision.sh', opts) ?? inlinedBoxProvisionScript,
   }
+}
+
+/**
+ * The Nix store cleanup script, from the same places. Separate because it is no
+ * part of the bootstrap version: only its artifact (nix-store-cleanup-artifact.ts)
+ * pushes it, and bootstrap.sh installs just the timer that runs it.
+ */
+export function effectiveNixStoreCleanupScript(opts: PrebuiltReadOpts = {}): string {
+  return readPrebuiltMachineText('nix-store-cleanup.sh', opts) ?? inlinedNixStoreCleanupScript
 }

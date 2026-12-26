@@ -83,6 +83,38 @@ export interface StorageSquad {
   growth?: StorageGrowth
 }
 
+/**
+ * What the machine's own cleanup of its shared Nix store last found
+ * (docs/wiki/machines/nix-store-cleanup.md). Sizes are null when that run could not measure them.
+ */
+export interface NixStoreStatus {
+  /** How the last run ended; only `cleaned` and `partial` deleted packages. */
+  result:
+    | 'dry-run'
+    | 'below-threshold'
+    | 'too-little'
+    | 'incomplete'
+    | 'busy'
+    | 'cleaned'
+    | 'partial'
+    | 'interrupted'
+    | 'failed'
+  /** When the last run ended (ISO). */
+  checkedAt: string
+  /** Size and number of all packages in the store. */
+  bytes: number | null
+  paths: number | null
+  /** Packages nothing on the machine needs. */
+  unusedBytes: number | null
+  unusedPaths: number | null
+  /** The part of the unused packages that has been unused long enough to delete. */
+  readyBytes: number | null
+  /** The last run that deleted packages, or null when none has. */
+  lastCleanup: { at: string; freedBytes: number; paths: number } | null
+  /** Archives of removed boxes kept on the machine. */
+  boxArchives: { count: number; bytes: number }
+}
+
 export interface StorageMachine {
   id: string
   name: string
@@ -95,6 +127,8 @@ export interface StorageMachine {
   diskMeasuredAt?: string | null
   /** Change in used disk bytes since an earlier reading. */
   diskGrowth?: StorageGrowth
+  /** Absent until the machine's Nix store cleanup has run and a scan has read its result. */
+  nixStore?: NixStoreStatus
   scan?: StorageScanProgress
   diagnostics?: {
     exitCode: number | null
