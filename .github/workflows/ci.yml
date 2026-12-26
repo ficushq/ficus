@@ -482,6 +482,24 @@ jobs:
           }
           if (( status != 0 )); then exit $(( status )); fi
 
+      # What provisioning does in a box home, with real accounts. It creates and
+      # deletes throwaway users, so it needs root and this disposable runner.
+      - name: Run box home suite (root)
+        run: |
+          set -o pipefail
+          status=0
+          # The mount cases need a FUSE file system a user can mount.
+          sudo timeout --kill-after=15s 180s apt-get update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive timeout --kill-after=15s 180s \
+            apt-get install -y -qq --no-install-recommends fuse3 fuse-overlayfs
+          out=$(sudo env "PATH=$PATH" FICUS_TEST_REQUIRE_FUSE=1 FICUS_TEST_DISPOSABLE_ROOT=1 bash scripts/machine/box-home.root.test.sh 2>&1) || status=$?
+          printf '%s\n' "${out}"
+          tail -n 1 <<<"${out}" | grep -Eq '^[0-9]+ passed, 0 failed$' || {
+            echo '::error::box-home.root.test.sh (root) ended without a clean summary.'
+            exit 1
+          }
+          if (( status != 0 )); then exit $(( status )); fi
+
       - name: Run shared Nix cache suite
         run: |
           set -o pipefail

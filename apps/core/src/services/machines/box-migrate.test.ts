@@ -6,7 +6,7 @@ import { ARTIFACT_BUILDER_AGENT_TYPE_ID } from '../../entities/agent-runners/con
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { BoxArchiveStreamError } from './box-manager'
 import type { ArchiveCodec, StateDirFacts } from './box-manager'
-import { boxUnixUser } from './box-paths'
+import { boxUnixUser, readBoxServerEnvCommand } from './box-paths'
 import { migrateBox, sandboxHasActiveExecution } from './box-migrate'
 import type { MigrateDeps } from './box-migrate'
 import { createMigrationManifest } from './migration-manifest'
@@ -526,12 +526,12 @@ describe('migrateBox', () => {
     }
   })
 
-  it('reads the source server.env from ~/.ficus, falling back to the legacy dot dir of a box not re-provisioned since the rename', async () => {
+  it('reads the source server.env from ~/.ficus as the box user', async () => {
     const h = makeHarness()
     await migrateBox(h.sandboxId, h.targetMachineId, h.deps)
     const read = h.runnerCommands.find((c) => c.includes('server.env'))!
-    const home = `/home/${boxUnixUser(h.sandboxId)}`
-    expect(read).toBe(`sudo cat '${home}/.ficus/server.env'`)
+    expect(read).toBe(readBoxServerEnvCommand(boxUnixUser(h.sandboxId)))
+    expect(read).toContain(` runuser -u '${boxUnixUser(h.sandboxId)}' -- `)
   })
 
   it('re-resolves a reverse-tunnel FICUS_API_URL against the TARGET machine', async () => {

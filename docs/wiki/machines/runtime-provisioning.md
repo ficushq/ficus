@@ -220,7 +220,8 @@ machine. It exits 1 if any failed and 2 for an unknown machine id.
    mint its auth token atomically) → `box-provision.sh` (create the user, dirs,
    and the lingering systemd unit — enabled but deliberately NOT started: the
    unit fails closed until `server.env` lands, see the hardening section) →
-   push `~/.ficus/server.env` (**mode 0600**, chowned to the box user) → restart
+   send `server.env` on stdin to `box-provision.sh --write-server-env` (**mode
+   0600**, see [Files in a box's home](#files-in-a-boxs-home)) → restart
    the unit (its first real activation, with token + bind already in place) →
    establish the ControlMaster + `-L` forward → poll `/healthz` (bounded: 240s default, `FICUS_BOX_HEALTH_BUDGET_MS`; a "still waiting" progress line every ~20s)
    → mark the box row `ready`.
@@ -535,6 +536,47 @@ is set on k8s/docker, which keep the legacy no-enforcement path.
 `box-provision.sh` additionally `chmod 700`s the box HOME on every provision
 (Ubuntu `useradd` leaves 0755), closing sibling reads of `~/memory`,
 `~/.ficus/skills`, `~/bin`; re-provisioning an existing box tightens it too.
+
+### Files in a box's home
+
+The box user controls every name below its home, so root does not act there by
+path. In `box-provision.sh`, everything below a home (`server.env`, `host.env`,
+the user units, the Docker drop-in, restores) is written, deleted and unpacked
+**as the box user**, through `box_home` or `run_as_box`. Commands Core sends use
+`boxUserShell` (`box-paths.ts`). Root itself changes only the home directory
+entry, whose parent `/home` it owns, and a state directory left to another
+account, which it enters and locates first. Migration scans, storage scans and
+archives read as root without following links. `box-home-paths.test.ts` fails on
+a new root command that names a path in a home, and `box-home.root.test.sh` runs
+the script with real accounts.
+
+- **A path that is in the way** (a file where a directory belongs, a link out of
+  the home, …) is renamed to `<name>.replaced-<random>` and reported on stderr.
+  Nothing is deleted, and the box needs no operator. `~/workspace`, `~/.private`
+  and `~/.config` may be links to a directory inside the same home.
+- **System-mode units** are read by PID1, which is root. Their
+  `EnvironmentFile=` lines name root-only copies,
+  `/var/lib/ficus/box-tmp/<user>/{host,server}.env`, written in the same run as
+  the files in `~/.ficus`. The first provision after an older Core copies the
+  existing `server.env`, so the box keeps its environment until the new one
+  arrives. An older Core installs its own unit, which reads `~/.ficus` again.
+- **Time limits.** The box user can stop any process that runs as it, so each of
+  these commands has a limit that root enforces, and none inherits the box lock.
+  A box that stops its own setup makes only its own provision fail.
+- **Mounts in the way.** A FUSE mount the box made in its home outlives the
+  process that served it, and then refuses root too. When a step fails and such
+  a mount covers a path the script needs, the mount is detached and the step
+  repeated once. A removal detaches all of them before it archives the home. Mounts made by an administrator are never touched.
+- **Failures name the cause.** Every failed call to a box's user manager ends with
+  one line: the box, the call with its unit, and the reason, also when it ran out
+  of time.
+- **The machine does not depend on a box.** Each provision records the layout in
+  the root-only `/var/lib/ficus/box-tmp/<user>/layout`, before it asks the box's
+  own manager anything. The layout check before a machine bootstrap accepts a box
+  with that record and looks into the home only without it. A removal deletes it.
+- **Not covered:** what a user-mode box configures in its own systemd user manager
+  or Docker daemon (drop-ins, `daemon.json`) can still keep its own services from
+  starting.
 
 ### Private /tmp per box
 

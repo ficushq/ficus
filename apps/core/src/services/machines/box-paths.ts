@@ -166,11 +166,15 @@ export function boxUnitControl(input: { sandboxId: string; unixUser: string }): 
  * `--machine` transport started it too, through its login session).
  * `systemctl --user` with XDG_RUNTIME_DIR set connects straight to the
  * manager's own `$XDG_RUNTIME_DIR/systemd/private` socket, so no session bus
- * is involved. box-provision.sh's `sysu` reaches the manager the same way.
+ * is involved. The client runs as the box, which can stop it, and callers hold
+ * the box lock: `timeout`, as root, ends it. systemctl says nothing then, so the
+ * script names the box and the call. box-provision.sh's `sysu` reaches the manager the same way.
  */
 export const BOX_USER_SYSTEMCTL_SCRIPT =
   'u=$1; shift; uid=$(id -u -- "$u") && systemctl start "user@$uid.service" && ' +
-  'exec runuser -u "$u" -- env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user "$@"'
+  '{ rc=0; timeout -k 5s 120s runuser -u "$u" -- env -u DBUS_SESSION_BUS_ADDRESS ' +
+  '"XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user "$@" || rc=$?; ' +
+  'case $rc in 124|137) echo "box $u: systemctl --user $* did not answer within 120s" >&2 ;; esac; exit $rc; }'
 
 /**
  * A complete `systemctl` command prefix for the box user's own `--user`
@@ -180,6 +184,33 @@ export const BOX_USER_SYSTEMCTL_SCRIPT =
  */
 export function boxUserSystemctl(unixUser: string): string {
   return `sudo sh -c ${shellQuoteBoxPath(BOX_USER_SYSTEMCTL_SCRIPT)} box-userctl ${shellQuoteBoxPath(unixUser)}`
+}
+
+/**
+ * A root command that runs `script` with bash AS the box user, with `args` as
+ * `$1`, `$2`, ….
+ *
+ * The box user controls every name below its home at any moment, so root never
+ * writes, deletes, changes or reads the contents of a file there by path: the
+ * name may stand for another file by then. Running as the box user makes the
+ * box's own rights decide. `timeout` stays outside, as root, because a box user
+ * can stop any process that runs as it. box-provision.sh's `box_home` is the
+ * same thing on the machine side; box-home-paths.test.ts guards both.
+ */
+export function boxUserShell(unixUser: string, script: string, args: readonly string[] = [], seconds = 60): string {
+  if (!Number.isInteger(seconds) || seconds <= 0) throw new Error('invalid box command time limit')
+  const words = [`cd /\n${script}`, 'box-user', ...args].map(shellQuoteBoxPath).join(' ')
+  return `sudo timeout --kill-after=5s ${seconds}s runuser -u ${shellQuoteBoxPath(unixUser)} -- bash -c ${words}`
+}
+
+/** Prints the environment file of a box's server, read as the box user. */
+export function readBoxServerEnvCommand(unixUser: string): string {
+  return boxUserShell(
+    unixUser,
+    'set -eu\n[ ! -L "${1%/*}" ] && [ -f "$1" ] && [ ! -L "$1" ] || { echo "no regular server.env" >&2; exit 1; }\nhead -c 1048576 -- "$1"',
+    [`${boxDotDir(boxHomeForUser(unixUser))}/server.env`],
+    25
+  )
 }
 
 /** Single-quote a value for safe interpolation into a remote shell command

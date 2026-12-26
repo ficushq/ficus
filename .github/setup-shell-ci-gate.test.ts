@@ -32,6 +32,17 @@ describe('setup helper CI gate', () => {
     expect(step).not.toContain('if:')
   })
 
+  test('runs the box home suite as root, gated on its summary line', () => {
+    const start = workflow.indexOf('- name: Run box home suite (root)')
+    expect(start).toBeGreaterThan(-1)
+    const step = workflow.slice(start, workflow.indexOf('\n      - name:', start + 1))
+    expect(step).toContain('FICUS_TEST_DISPOSABLE_ROOT=1 bash scripts/machine/box-home.root.test.sh')
+    expect(step).toContain('passed, 0 failed')
+    expect(step).toContain('if (( status != 0 ))')
+    expect(step).not.toContain('continue-on-error')
+    expect(step).not.toContain('if:')
+  })
+
   test('runs the CLI installer suite, gated on its summary line', () => {
     const start = workflow.indexOf('- name: Run CLI installer suite')
     expect(start).toBeGreaterThan(-1)

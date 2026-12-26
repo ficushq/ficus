@@ -2847,8 +2847,8 @@ describe('VmSandboxManager', () => {
       const boxDeps = {
         runner: {
           async run(_machine: unknown, command: string) {
-            if (command.includes('box-provision.sh')) commands.push('provision')
-            else if (command.includes('server.env')) commands.push('env')
+            if (command.includes('--write-server-env')) commands.push('env')
+            else if (command.includes('box-provision.sh')) commands.push('provision')
             else if (command.includes('systemctl') && command.includes('restart')) commands.push('restart')
             return {
               exitCode: 0,

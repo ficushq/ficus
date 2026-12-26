@@ -306,8 +306,7 @@ paying it per box (design: `docs/history/superpowers/specs/2026-08-21-browser-to
 - **Auth: per-box token digest files, not a pushed token list.** Box-manager
   writes `sha256(<box's EXECUTOR_AUTH_TOKEN>)` hex — never the raw token — to
   `/opt/ficus/browser-tokens/<boxUser>.token`, `0640` `root:ficus-browser`, at
-  provision (right after the `server.env` push, over the same non-argv
-  `install -m /dev/stdin` channel). The service compares `sha256(bearer)` from
+  provision (right after `server.env`, over stdin like it, never argv). The service compares `sha256(bearer)` from
   the request against the file contents with `crypto.timingSafeEqual` — a
   leaked digest file is unreplayable, so a chown mistake or an on-box `cat`
   can't hand out a working credential. The tokens directory is a **sibling**
