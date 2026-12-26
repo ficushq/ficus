@@ -10,8 +10,12 @@
  * It never judges a running tool or a model that is thinking: while a tool runs, during a compaction,
  * and from the moment a request that carries the results goes out, nothing is being watched.
  */
-import type { AgentSession, AgentSessionEvent, ToolDefinition } from '@earendil-works/pi-coding-agent'
+import type { AgentSession, AgentSessionEvent, SessionManager, ToolDefinition } from '@earendil-works/pi-coding-agent'
+import type { ToolResultMessage } from '@earendil-works/pi-ai'
 import { scheduleTimeout, type Schedule } from '../lib/infra/deadline'
+import { createLogger } from '../lib/infra/logger'
+
+const log = createLogger('tool-call-tracker')
 
 /** How long finished tool calls may wait, with nothing else happening, before their results count as lost. */
 export const LOST_RESULTS_SILENCE_MS = 3 * 60_000
@@ -27,7 +31,7 @@ export interface ReturnedToolCall {
   toolCallId: string
   toolName: string
   content: ToolResult['content']
-  details: unknown
+  details: ToolResultMessage['details']
   isError: boolean
 }
 
@@ -58,7 +62,7 @@ export class ToolCallTracker {
   constructor(
     private readonly onLost: () => void,
     private readonly schedule: Schedule = scheduleTimeout,
-    private readonly now: () => number = Date.now
+    private readonly now: () => number = () => Date.now()
   ) {
     this.lastActivityAt = now()
   }
@@ -98,13 +102,13 @@ export class ToolCallTracker {
         args[2] = caller instanceof AbortSignal ? AbortSignal.any([caller, controller.signal]) : controller.signal
         this.running.set(toolCallId, call)
         this.active()
-        const finished = (content: ToolResult['content'], details: unknown, isError: boolean) =>
+        const finished = (content: ToolResult['content'], details: ReturnedToolCall['details'], isError: boolean) =>
           this.returned.set(toolCallId, { toolCallId, toolName: tool.name, content, details, isError })
         try {
           const result = await Promise.race([execute(...args), unanswered.promise])
           finished(
             result?.content ?? [],
-            result?.details,
+            result?.details as ReturnedToolCall['details'],
             (result as { isError?: boolean } | undefined)?.isError === true
           )
           return result
@@ -202,5 +206,36 @@ export function trackModelRequests(session: Pick<AgentSession, 'agent'>, toolCal
   session.agent.streamFunction = (model, context, options) => {
     toolCalls.requested(context.messages)
     return stream(model, context, options)
+  }
+}
+
+/**
+ * Put results that pi never stored into the session file, then close it to this session: it may still
+ * come back to life while the continued run writes to the same file.
+ */
+export function saveReturnedToolCalls(manager: SessionManager, results: readonly ReturnedToolCall[]): void {
+  try {
+    for (const { toolCallId, toolName, content, details, isError } of results) {
+      manager.appendMessage({
+        role: 'toolResult',
+        toolCallId,
+        toolName,
+        // Images were not yet fitted to the model's limits, which is one of the steps after the tool.
+        content: content.map((part) =>
+          part.type === 'image' ? { type: 'text', text: '[Image not kept. Read it again if you need it.]' } : part
+        ),
+        details,
+        isError,
+        timestamp: Date.now(),
+      })
+    }
+  } finally {
+    // pi has no public way to close a session file; every append goes through this one method.
+    const internals = manager as unknown as { _appendEntry?: () => void }
+    if (typeof internals._appendEntry !== 'function')
+      log.error('pi no longer appends through _appendEntry, so a session that was given up can still write its file')
+    internals._appendEntry = () => {
+      throw new Error('This session was given up; the run continues in a new one')
+    }
   }
 }

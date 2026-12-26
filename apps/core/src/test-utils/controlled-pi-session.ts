@@ -3,6 +3,7 @@ import {
   createAssistantMessageEventStream,
   type AssistantMessage,
   type Context,
+  type ToolCall,
   type Usage,
 } from '@earendil-works/pi-ai'
 import {
@@ -147,7 +148,7 @@ export async function controlledPiSession(
       if (requests.length < count) await new Promise<void>((resolve) => waiters.push({ count, resolve }))
     },
     /** Finish request `index` with one message that makes all `calls`. */
-    replyWithTools(index: number, calls: Array<{ id: string; name: string; arguments: Record<string, unknown> }>) {
+    replyWithTools(index: number, calls: Array<Pick<ToolCall, 'id' | 'name' | 'arguments'>>) {
       const content = calls.map((call) => ({ type: 'toolCall' as const, ...call }))
       streams[index]!.push({ type: 'done', reason: 'toolUse', message: { ...assistant('toolUse'), content } })
     },

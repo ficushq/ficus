@@ -19,7 +19,7 @@ import {
   type Message,
 } from '@ficus/shared'
 import { Image, type ImageContent } from '../Image'
-import type { AgentSessionEvent, SessionManager } from '@earendil-works/pi-coding-agent'
+import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent'
 import type { StreamBuffer } from '../../services/streaming/buffer'
 import { StreamEventCollector } from '../../services/streaming/events'
 import { finalReplyNote, finalReplyOf, isSafetyStop, type FinalReply } from '../../services/agent/provider-stop'
@@ -49,7 +49,7 @@ import { SessionMessagePersistence } from './session-message-persistence'
 import { ModelFailoverCoordinator } from './model-failover'
 import { providerHealth, type ProviderHealthAttempt } from '../../services/provider-health/registry'
 import { PendingInterventionQueue } from './intervention-queue'
-import { ToolCallTracker, type ReturnedToolCall } from '../../tools/tool-call-tracker'
+import { saveReturnedToolCalls, ToolCallTracker } from '../../tools/tool-call-tracker'
 import { scheduleTimeout, withDeadline, type Schedule } from '../../lib/infra/deadline'
 import { META_COUNT, META_LAST_AT } from '../../services/sandbox/restart/types'
 import {
@@ -1922,33 +1922,6 @@ export abstract class AgentRunner {
         terminalError,
         classifyTurnFailure(validationError ?? err, this.persistence.lastAssistant() !== undefined)
       )
-    }
-  }
-}
-
-/**
- * Put results that pi never stored into the session file, then close it to this session: it may still
- * come back to life while the continued run writes to the same file.
- */
-export function saveReturnedToolCalls(manager: SessionManager, results: readonly ReturnedToolCall[]): void {
-  try {
-    for (const { toolCallId, toolName, content, details, isError } of results) {
-      manager.appendMessage({
-        role: 'toolResult',
-        toolCallId,
-        toolName,
-        // Images were not yet fitted to the model's limits, which is one of the steps after the tool.
-        content: content.map((part) =>
-          part.type === 'image' ? { type: 'text', text: '[Image not kept. Read it again if you need it.]' } : part
-        ),
-        details,
-        isError,
-        timestamp: Date.now(),
-      })
-    }
-  } finally {
-    ;(manager as unknown as { _appendEntry: () => never })._appendEntry = () => {
-      throw new Error('This session was given up; the run continues in a new one')
     }
   }
 }

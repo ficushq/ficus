@@ -16,6 +16,7 @@ import { executionLifecycleRegistry } from '../../services/execution/lifecycle-r
 import { attemptPickup } from '../../services/execution/pickup'
 import { getSession, isSessionActive, removeSession } from '../../services/execution/session-state'
 import { TOOL_RESULTS_LOST_NOTICE } from '../../services/execution/startup-recovery'
+import type { AdmissionScope } from '../../services/maintenance/admission-reservation'
 import { maintenanceStore } from '../../services/maintenance'
 import { INTERRUPTED_TOOL_CALLS_TYPE } from '../../services/agent/interrupted-tool-calls'
 import { controlledPiSession } from '../../test-utils/controlled-pi-session'
@@ -39,8 +40,8 @@ let agent: Agent
 let root: string
 let fixtures: Fixture[]
 let ran: string[]
-let completed: PromiseWithResolvers<void>
-let swallowed: PromiseWithResolvers<void>
+let completed = Promise.withResolvers<void>()
+let swallowed = Promise.withResolvers<void>()
 let release: () => void
 let createRunner: ReturnType<typeof spyOn>
 
@@ -48,7 +49,11 @@ let createRunner: ReturnType<typeof spyOn>
 class ControlledRunner extends AgentRunner {
   protected override schedule = clock.schedule
 
-  protected async createSession() {
+  protected createSession(scope: AdmissionScope | null) {
+    return this.createPiSession(scope, () => this.controlledSession())
+  }
+
+  private async controlledSession() {
     const tool = (name: string) =>
       this.toolCalls.wrap({
         name,

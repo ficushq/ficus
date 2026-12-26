@@ -1,14 +1,15 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
+import { SessionManager, type ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { controlledPiSession } from '../test-utils/controlled-pi-session'
 import { manualSchedule } from '../test-utils/manual-schedule'
 import {
   LOST_RESULTS_ON_ABORT_MS,
   LOST_RESULTS_SILENCE_MS,
   TOOL_ABORT_SETTLE_MS,
+  saveReturnedToolCalls,
   ToolCallTracker,
   trackModelRequests,
 } from './tool-call-tracker'
@@ -208,4 +209,31 @@ describe('aborting tools', () => {
     expect(agent.tracker.abortRunning()).toEqual({ code: 'results_lost' })
     expect(agent.lost()).toBe(1)
   })
+})
+
+// Relies on a private method of pi's SessionManager: this fails when a pi update renames it.
+test('a session that was given up stores the kept results and can then write nothing more', async () => {
+  const agent = await run({ squad_bash: async () => text('done') }, 'afterToolCall')
+  await agent.loseResults()
+  const manager = agent.session.sessionManager
+  const image = { type: 'image' as const, mimeType: 'image/png', data: 'AAAA' }
+  const [bash, read] = agent.tracker.unsavedResults()
+  saveReturnedToolCalls(manager, [bash!, { ...read!, content: [image] }])
+  const file = manager.getSessionFile()!
+  const stored = readFileSync(file, 'utf8')
+
+  const attempts = [
+    () => manager.appendMessage({ role: 'user', content: 'late', timestamp: 0 }),
+    () => manager.appendCustomEntry('late', {}),
+    () => manager.appendModelChange('late', 'late'),
+  ]
+  for (const attempt of attempts) expect(attempt).toThrow('given up')
+  expect(readFileSync(file, 'utf8')).toBe(stored)
+  const results = SessionManager.open(file)
+    .getEntries()
+    .flatMap((entry) => (entry.type === 'message' && entry.message.role === 'toolResult' ? [entry.message] : []))
+  expect(results.map((result) => [result.toolCallId, (result.content[0] as { text: string }).text])).toEqual([
+    ['call-bash', 'done'],
+    ['call-read', '[Image not kept. Read it again if you need it.]'],
+  ])
 })
