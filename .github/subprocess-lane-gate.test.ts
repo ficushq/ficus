@@ -402,11 +402,75 @@ describe('subprocess lane PostgreSQL pull retry', () => {
     const image = (run: string) => run.match(/paradedb\/paradedb\S*/)![0]
     expect(image(lane.run)).toBe(image(test.run))
   })
+})
 
-  test('the test-core database lives in memory, like the local test database', () => {
-    const compose = Bun.YAML.parse(readFileSync(join(REPO_ROOT, 'docker-compose.test.yml'), 'utf8')) as any
-    const [dataDirectory] = compose.services.postgres.tmpfs
-    expect(dataDirectory).toBe('/var/lib/postgresql')
-    expect(workflowStep('test-core', 'Start PostgreSQL').run).toContain(`--tmpfs ${dataDirectory} `)
+// On the runner's disk every commit waits for a flush, and one stalled disk
+// times out tests that take milliseconds (docs/wiki/ci-cd.md). A test that needs
+// its data on disk, like message-enqueue-order-restart.standalone.ts, starts its
+// own server from its own compose file instead of using a workflow's database.
+describe('CI database storage', () => {
+  const COMPOSE = join(REPO_ROOT, 'docker-compose.test.yml')
+  const [DATA_DIRECTORY] = (Bun.YAML.parse(readFileSync(COMPOSE, 'utf8')) as any).services.postgres.tmpfs
+  // The image refuses to start without one of these, so they mark a server
+  // whatever its image is called.
+  const SERVER_ENV = /\bPOSTGRES_(PASSWORD|HOST_AUTH_METHOD)/
+
+  /** Every PostgreSQL container a workflow starts, with the options it starts with. */
+  function databases(workflow: string): Array<{ job: string; options: string }> {
+    const jobs = Object.entries((Bun.YAML.parse(workflow) as any).jobs) as Array<[string, any]>
+    return jobs.flatMap(([job, { steps = [], services = {} }]) => [
+      ...steps
+        .flatMap((step: any) => (step.run ?? '').replace(/\\\n\s*/g, ' ').split('\n'))
+        .filter((line: string) => /\bdocker (container )?(run|create)\b/.test(line) && SERVER_ENV.test(line))
+        .map((options: string) => ({ job, options })),
+      ...Object.values(services)
+        .filter((service: any) => SERVER_ENV.test(JSON.stringify(service.env ?? {})))
+        .map((service: any) => ({ job, options: service.options ?? '' })),
+    ])
+  }
+
+  const onDisk = (workflow: string) =>
+    databases(workflow)
+      .filter(({ options }) => !new RegExp(`--tmpfs[ =]${DATA_DIRECTORY}:size=\\d+[kmg](\\s|$)`).test(options))
+      .map(({ job }) => job)
+
+  test('every database a workflow starts keeps its data in memory, with a size limit', () => {
+    expect(DATA_DIRECTORY).toBe('/var/lib/postgresql')
+    expect(databases(readFileSync(WORKFLOW, 'utf8')).map(({ job }) => job)).toEqual([
+      'test-core',
+      'subprocess-shards',
+      'local-setup',
+    ])
+    const directory = join(REPO_ROOT, '.github/workflows')
+    const offenders = readdirSync(directory)
+      .filter((file) => /\.ya?ml$/.test(file))
+      .flatMap((file) => onDisk(readFileSync(join(directory, file), 'utf8')).map((job) => `${file}: ${job}`))
+    expect(offenders).toEqual([])
+  })
+
+  test('finds a database left on disk, in a step or a service container', () => {
+    const step = (tmpfs: string) => `
+jobs:
+  example:
+    steps:
+      - run: |
+          docker run -d \\
+            --name db ${tmpfs}\\
+            -e POSTGRES_PASSWORD=postgres \\
+            postgres:18
+`
+    const service = (options: string) => `
+jobs:
+  example:
+    services:
+      db: { image: 'postgres:18', env: { POSTGRES_PASSWORD: postgres }, options: '${options}' }
+`
+    for (const workflow of [step, service]) {
+      expect(onDisk(workflow(''))).toEqual(['example'])
+      expect(onDisk(workflow('--tmpfs /tmp:size=4g '))).toEqual(['example'])
+      expect(onDisk(workflow(`--tmpfs ${DATA_DIRECTORY} `))).toEqual(['example'])
+      expect(onDisk(workflow(`--tmpfs ${DATA_DIRECTORY}:size=4g `))).toEqual([])
+      expect(onDisk(workflow(`--tmpfs ${DATA_DIRECTORY}:size=512m `))).toEqual([])
+    }
   })
 })
