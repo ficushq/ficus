@@ -312,6 +312,32 @@ PY
   echo "PASS delegated workload cgroups: $manager manager"
 }
 
+# nix-store-cleanup.sh reads box homes as root and stops at any file system mounted
+# inside one. A running container with a volume must not look like that, or no
+# machine with one would ever get a complete report.
+assert_store_cleanup_reads_docker_home() {
+  local cid pid state
+  cid="$(docker_box create --name store-cleanup --network=none --restart=no --stop-timeout=3 \
+    -v store-cleanup-data:/data busybox:1.37.0 sh -c 'echo x >/data/x; sleep 120')"
+  docker_box start "$cid" >/dev/null
+  pid="$(docker_box inspect -f '{{.State.Pid}}' "$cid")"
+  check 'the container has an overlay root and a volume' \
+    "$(awk '$5 == "/" { root = / - (fuse\.)?(fuse-)?overlay/ } $5 == "/data" { data = 1 } END { print root "" data }' "/proc/$pid/mountinfo")" 11
+  state="$(mktemp -d /root/ficus-store-cleanup.XXXXXX)"
+  check 'the Nix store cleanup reads a home with a running container completely' "$(
+    bash -c '
+      . "$1"
+      STATE_DIR=$2 WORK=$2/work SCAN_UNTIL=$(($(now) + 60))
+      mkdir "$WORK"
+      printf "mounts=%s " "$(mounts_below "/home/$3" | wc -l)"
+      if scan_owner box "$3" "/home/$3"; then echo read; else echo "$SCAN_ERROR"; fi
+    ' _ "${TARGET%/*}/nix-store-cleanup.sh" "$state" "$BOX"
+  )" 'mounts=0 read'
+  rm -rf -- "$state"
+  docker_box rm --force "$cid" >/dev/null
+  docker_box volume rm store-cleanup-data >/dev/null
+}
+
 # systemd-oomd can kill docker.service alone: its cgroup holds rootlesskit,
 # dockerd, containerd and the shims, while payloads live in sibling scopes and
 # survive. The user manager restarts Docker into a new rootless namespace that
@@ -778,6 +804,7 @@ assert_delegated_workloads user
 # One small public fixture image; no workload/build/test DB images or host daemon.
 docker_box pull busybox:1.37.0 >/dev/null
 assert_workload first-provision
+assert_store_cleanup_reads_docker_home
 assert_private_tmp
 assert_tmux_scopes
 # systemd launches the daemon independently of the provisioning shell. Poison
@@ -804,6 +831,7 @@ assert_workload manager-recreation
 assert_killed_daemon_recovery
 printf '2 delegated workload phases passed\n'
 printf '1 killed-daemon recovery phase passed\n'
+printf '1 store cleanup phase passed\n'
 printf '1 private tmp phase passed\n'
 printf '1 tmux scope phase passed\n'
 printf '5 real rootless containment phases passed\n'

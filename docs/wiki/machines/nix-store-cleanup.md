@@ -69,7 +69,9 @@ The Docker runtime is separate: each sandbox has its own store there, and
 - Every reference in step 2 could be read in this run. One home or recent archive
   that cannot be read stops the deletion for the whole machine. So does a file
   system mounted inside a home, which is not read. The status and the log name the
-  box or path, so that one box does not stop a machine unnoticed.
+  box or path, so that one box does not stop a machine unnoticed. Such a run still
+  makes the report, marked as incomplete, but nothing it finds counts towards the
+  days below.
 - The disk of `/nix` is at least 80% full, and at least 1 GiB can go.
 - A package was unused in every run for at least 3 days. The first run can
   therefore never delete: the first deletion follows a logged dry run by at least
@@ -158,6 +160,12 @@ nix-store -q --roots /nix/store/<package>              # who keeps a package
 
 ## Known limits
 
+- The data directory of a box's rootless Docker (`~/.local/share/docker`: images,
+  containers and volumes) is not read. Images bring their own packages, and what a
+  running container uses from the machine's store is kept as an open file. A
+  package that only a file in a volume names is not kept. Docker's overlay and
+  volume mounts live in a mount namespace of its own, so they do not make a run
+  incomplete.
 - A file that names a package but is of none of the kinds in step 2 (for example
   a project's JSON or TOML configuration, or a note) does not keep it. The report
   shows how much this matters: `MENTIONED in` marks a large unused package that

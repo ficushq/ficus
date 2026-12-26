@@ -355,6 +355,23 @@ echo "2 1 0:50 / ${R}/home/box_aaaaaaaaaaaa/mnt rw - fuse x rw" >>"${R}/proc/sel
 run_cleanup
 expect_eq 'a file system mounted in a home stops the deletion and is named' \
   "$(left) $(status incomplete | grep -c 'box_aaaaaaaaaaaa: a mounted file system is not read: .*/mnt')" "${ALL} 1"
+expect_eq 'but the report is still made, and says that it is incomplete' \
+  "$(status result) $(status unusedPaths) $(status readyBytes) $(grep -c 'this run is INCOMPLETE' "${R}/log") $(status largest | grep -c "'go'")" \
+  'incomplete 5 0 1 1'
+expect_eq 'and the roots of what was read are kept up' "$(roots box/box_aaaaaaaaaaaa)" ace
+
+# Docker's data directory is left out on purpose, mounted or not.
+new_host
+docker="${R}/home/box_aaaaaaaaaaaa/.local/share/docker"
+mkdir -p "${docker}/volumes/v/_data"
+ln -s "/nix/store/$(pkg m new-1.0)" "${docker}/volumes/v/_data/link"
+{
+  echo "2 1 0:50 / ${docker} rw - ext4 /dev/y rw"
+  echo "3 1 0:51 / ${docker}/rootfs/overlayfs/abc rw - overlay overlay rw"
+} >>"${R}/proc/self/mountinfo"
+run_cleanup
+expect_eq 'mounts of rootless Docker do not make a run incomplete' "$(status result) $(status incompleteCount)" 'dry-run 0'
+expect_eq 'and what only a container volume names is not kept' "$(roots box/box_aaaaaaaaaaaa)" ace
 
 new_host
 run_cleanup

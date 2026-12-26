@@ -276,9 +276,11 @@ owner_home() {
 }
 
 # File systems mounted below $1 (as mountinfo writes them), which find -xdev
-# leaves out without a word.
+# leaves out without a word. Rootless Docker mounts its containers in a namespace
+# of its own, where this process does not see them; anything it does mount here is
+# below its data directory, which is left out on purpose (a known limit).
 mounts_below() {
-  awk -v dir="$1/" 'index($5, dir) == 1 && index($5, "/.local/share/docker/") == 0 { print $5 }' \
+  awk -v dir="$1/" 'index($5, dir) == 1 && index($5 "/", "/.local/share/docker/") == 0 { print $5 }' \
     "${FICUS_HOST_ROOT}/proc/self/mountinfo"
 }
 
@@ -470,22 +472,29 @@ mb() { awk -v b="$1" 'BEGIN { printf "%.0f MB", b / 1048576 }'; }
 record_unused() {
   local time
   time="$(now)"
+  : >"${WORK}/plan"
   nix_store --gc --print-dead 2>"${WORK}/errors" | sed -n 's#^/nix/store/##p' | sort -u >"${WORK}/dead"
   [ "${PIPESTATUS[0]}" -eq 0 ] || { log "$(tail -n 2 "${WORK}/errors" | tr '\n' ' ')"; return 1; }
-  touch "${STATE_DIR}/unused" &&
-    awk -v now="${time}" '
-      # Not NR == FNR: the first file is empty on the first run.
-      FILENAME == ARGV[1] { if ($2 ~ /^[0-9]+$/ && $2 <= now) seen[$1] = $2; next }
-      { print $1, ($1 in seen) ? seen[$1] : now }
-    ' "${STATE_DIR}/unused" "${WORK}/dead" >"${WORK}/unused" &&
-    mv -f "${WORK}/unused" "${STATE_DIR}/unused" || return 1
-  plan_deletion "${time}" || return 1
+  # What an incomplete run finds unused may be needed by what it could not read:
+  # it is worth reporting, but does not count towards the days.
+  if [ -z "${INCOMPLETE}" ]; then
+    touch "${STATE_DIR}/unused" &&
+      awk -v now="${time}" '
+        # Not NR == FNR: the first file is empty on the first run.
+        FILENAME == ARGV[1] { if ($2 ~ /^[0-9]+$/ && $2 <= now) seen[$1] = $2; next }
+        { print $1, ($1 in seen) ? seen[$1] : now }
+      ' "${STATE_DIR}/unused" "${WORK}/dead" >"${WORK}/unused" &&
+      mv -f "${WORK}/unused" "${STATE_DIR}/unused" || return 1
+    plan_deletion "${time}" || return 1
+  fi
 
   UNUSED_PATHS="$(wc -l <"${WORK}/dead" | tr -d ' ')"
   awk 'NR == FNR { if ($1 == "P") size[$2] = $3; next } { print $1, size[$1] + 0 }' "${WORK}/db" "${WORK}/dead" >"${WORK}/dead-sizes"
   UNUSED_BYTES="$(awk '{ sum += $2 } END { printf "%.0f", sum }' "${WORK}/dead-sizes")"
   READY_BYTES="$(awk '{ sum += $2 } END { printf "%.0f", sum }' "${WORK}/plan")"
 
+  [ -z "${INCOMPLETE}" ] ||
+    log 'DRY RUN this run is INCOMPLETE: packages needed by what could not be read may be listed as unused'
   log "DRY RUN store: ${STORE_PATHS} paths, $(mb "${STORE_BYTES}")"
   log "DRY RUN unused: ${UNUSED_PATHS} paths, $(mb "${UNUSED_BYTES}"): not needed by any of $(count_owners box) box(es), $(count_owners home) other home(s), $(count_owners archive) box archive(s), the machine or a running process"
   log "DRY RUN would delete now: $(wc -l <"${WORK}/plan" | tr -d ' ') paths, $(mb "${READY_BYTES}"): unused for at least ${UNUSED_DAYS} day(s)"
@@ -715,15 +724,16 @@ run() {
   scan_homes
   scan_archives
   if "${INTERRUPTED}"; then RESULT=interrupted; return; fi
-  # Without a complete picture nothing is forgotten, recorded as unused or deleted.
-  if [ -n "${INCOMPLETE}" ]; then RESULT=incomplete; return; fi
-  forget_removed_owners
+  # Without a complete picture nothing is forgotten, recorded as unused or deleted,
+  # but the report is still made.
+  [ -n "${INCOMPLETE}" ] || forget_removed_owners
   sync_roots
   # What earlier refreshes added is in the roots of its box by now.
   [ -n "${INCOMPLETE}" ] || rm -rf "${ROOTS_DIR:?}/box/current-devbox"
   refresh_devbox_roots || incomplete 'the Devbox state could not be read'
-  if [ -n "${INCOMPLETE}" ]; then RESULT=incomplete; return; fi
   record_unused || { RESULT=failed; return; }
+  if "${INTERRUPTED}"; then RESULT=interrupted; return; fi
+  if [ -n "${INCOMPLETE}" ]; then RESULT=incomplete; return; fi
   "${MANUAL}" || now >"${STATE_DIR}/last-check"
 
   RESULT=dry-run
