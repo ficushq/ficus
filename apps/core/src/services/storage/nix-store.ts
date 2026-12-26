@@ -48,11 +48,13 @@ export function parseNixStoreStatus(text: string): NixStoreStatus | null {
     unusedBytes: number('unusedBytes'),
     unusedPaths: number('unusedPaths'),
     readyBytes: number('readyBytes'),
-    lastCleanup: lastCleanupAt && {
-      at: lastCleanupAt,
-      freedBytes: number('lastCleanupBytes') ?? 0,
-      paths: number('lastCleanupPaths') ?? 0,
-    },
+    lastCleanup: lastCleanupAt
+      ? {
+          at: lastCleanupAt,
+          freedBytes: number('lastCleanupBytes') ?? 0,
+          paths: number('lastCleanupPaths') ?? 0,
+        }
+      : null,
     incomplete: strings(raw.incomplete),
     incompleteCount: number('incompleteCount') ?? 0,
     largestUnused: largest.flatMap((item) =>

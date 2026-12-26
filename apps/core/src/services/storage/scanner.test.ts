@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import type { NixStoreStatus } from '@ficus/shared'
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db'
 import { storageHomeResults, storageScanItems, storageScanPasses, storageUsageSamples } from '../../db/schema'
@@ -314,7 +315,7 @@ describe('incremental storage scanner', () => {
     expect((await buildStorageSnapshot(target)).machines[0]).not.toHaveProperty('nixStore')
     await rested()
     await scan({ nixStatus })
-    const reported = {
+    const reported: NixStoreStatus = {
       mode: 'dry-run',
       incomplete: [],
       incompleteCount: 0,
@@ -329,7 +330,7 @@ describe('incremental storage scanner', () => {
       readyBytes: 0,
       lastCleanup: null,
       boxArchives: { count: 3, bytes: 7 },
-    } as const
+    }
     expect((await buildStorageSnapshot(target)).machines[0]!.nixStore).toEqual(reported)
     await rested()
     await scan({})
