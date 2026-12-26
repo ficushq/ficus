@@ -1,0 +1,206 @@
+/**
+ * What one run's tool calls are doing, from the model's message until the model has their results.
+ *
+ * A tool ends by itself (`tool-deadline.ts`), but its result still passes several steps before the
+ * next model request: pi's event listeners and `tool_result` hooks, the saves of all results of the
+ * message together, steering, compaction, context hooks. None of them has a deadline of its own. When
+ * one never answers, no tool is running and the model has been asked nothing, so the run would stay
+ * active for good. {@link ToolCallTracker} notices exactly that state and reports it once.
+ *
+ * It never judges a running tool or a model that is thinking: while a tool runs, during a compaction,
+ * and from the moment a request that carries the results goes out, nothing is being watched.
+ */
+import type { AgentSession, AgentSessionEvent, ToolDefinition } from '@earendil-works/pi-coding-agent'
+import { scheduleTimeout, type Schedule } from '../lib/infra/deadline'
+
+/** How long finished tool calls may wait, with nothing else happening, before their results count as lost. */
+export const LOST_RESULTS_SILENCE_MS = 3 * 60_000
+/** A person who aborts the tool gets there sooner: normal handling after a tool takes well under this. */
+export const LOST_RESULTS_ON_ABORT_MS = 30_000
+/** How long an aborted tool may take to stop and report before the call is ended without it. */
+export const TOOL_ABORT_SETTLE_MS = 45_000
+
+type ToolResult = Awaited<ReturnType<ToolDefinition['execute']>>
+
+/** A result a tool returned, as the session file stores it. */
+export interface ReturnedToolCall {
+  toolCallId: string
+  toolName: string
+  content: ToolResult['content']
+  details: unknown
+  isError: boolean
+}
+
+export type ToolAbortOutcome =
+  /** These calls were told to stop; each still gets a result. */
+  | { code: 'aborting'; tools: string[] }
+  /** No tool was running and the results were stuck: the run is being continued with them. */
+  | { code: 'results_lost' }
+  | { code: 'no_tool_running' }
+
+interface RunningCall {
+  toolName: string
+  abort(): void
+}
+
+export class ToolCallTracker {
+  /** Calls of the last assistant message whose results the model has not been sent: ID to tool name. */
+  private batch: Map<string, string> | undefined
+  private readonly running = new Map<string, RunningCall>()
+  private readonly returned = new Map<string, ReturnedToolCall>()
+  /** Calls whose result is in the session file. */
+  private readonly saved = new Set<string>()
+  private compacting = false
+  private lost = false
+  private lastActivityAt: number
+  private cancelTimer = () => {}
+
+  constructor(
+    private readonly onLost: () => void,
+    private readonly schedule: Schedule = scheduleTimeout,
+    private readonly now: () => number = Date.now
+  ) {
+    this.lastActivityAt = now()
+  }
+
+  /** True once the results were reported lost: nothing of this run may reach a model or the session file. */
+  get resultsLost(): boolean {
+    return this.lost
+  }
+
+  /** Follow the calls of `tool`. Must be the outermost wrapper, so a returned result is the final one. */
+  wrap<T extends ToolDefinition>(tool: T): T {
+    const execute = tool.execute.bind(tool) as (...args: unknown[]) => Promise<ToolResult>
+    return {
+      ...tool,
+      execute: async (...args: unknown[]) => {
+        const toolCallId = args[0] as string
+        const caller = args[2]
+        const controller = new AbortController()
+        const unanswered = Promise.withResolvers<never>()
+        let cancelAbortTimer = () => {}
+        const call: RunningCall = {
+          toolName: tool.name,
+          abort: () => {
+            if (controller.signal.aborted) return
+            controller.abort(new Error('Command aborted'))
+            cancelAbortTimer = this.schedule(
+              () =>
+                unanswered.reject(
+                  new Error(
+                    `The ${tool.name} call was aborted, but it did not confirm that it stopped. Its outcome is unknown: check the current state before repeating it.`
+                  )
+                ),
+              TOOL_ABORT_SETTLE_MS
+            )
+          },
+        }
+        args[2] = caller instanceof AbortSignal ? AbortSignal.any([caller, controller.signal]) : controller.signal
+        this.running.set(toolCallId, call)
+        this.active()
+        const finished = (content: ToolResult['content'], details: unknown, isError: boolean) =>
+          this.returned.set(toolCallId, { toolCallId, toolName: tool.name, content, details, isError })
+        try {
+          const result = await Promise.race([execute(...args), unanswered.promise])
+          finished(
+            result?.content ?? [],
+            result?.details,
+            (result as { isError?: boolean } | undefined)?.isError === true
+          )
+          return result
+        } catch (error) {
+          finished([{ type: 'text', text: error instanceof Error ? error.message : String(error) }], {}, true)
+          throw error
+        } finally {
+          cancelAbortTimer()
+          this.running.delete(toolCallId)
+          this.active()
+        }
+      },
+    } as unknown as T
+  }
+
+  observe(event: AgentSessionEvent): void {
+    if (event.type === 'message_end' && event.message.role === 'assistant') {
+      const calls = event.message.content.flatMap((part) => (part.type === 'toolCall' ? [part] : []))
+      const { stopReason } = event.message
+      this.batch =
+        calls.length > 0 && stopReason !== 'error' && stopReason !== 'aborted'
+          ? new Map(calls.map((call) => [call.id, call.name]))
+          : undefined
+      this.returned.clear()
+      this.saved.clear()
+    } else if (event.type === 'session_message_persisted' && event.message.role === 'toolResult') {
+      this.saved.add(event.message.toolCallId)
+    } else if (event.type === 'compaction_start') this.compacting = true
+    else if (event.type === 'compaction_end') this.compacting = false
+    else if (event.type === 'agent_end' || event.type === 'agent_settled') this.batch = undefined
+    this.active()
+  }
+
+  /**
+   * A model request goes out. Only one that carries this batch's results ends the wait for them: cache
+   * warming and background compaction use the same stream function while tools still run.
+   */
+  requested(messages: readonly { role: string; toolCallId?: string }[]): void {
+    if (this.lost) throw new Error('This run was already continued without its lost tool results')
+    if (!this.batch || !messages.some((m) => m.role === 'toolResult' && this.batch!.has(m.toolCallId!))) return
+    this.batch = undefined
+    this.active()
+  }
+
+  /** Results the tools returned that never reached the session file, in the order of the calls. */
+  unsavedResults(): ReturnedToolCall[] {
+    return [...(this.batch?.keys() ?? [])].flatMap((id) => {
+      const result = this.returned.get(id)
+      return result && !this.saved.has(id) ? [result] : []
+    })
+  }
+
+  /** Stop the running tools, or say truthfully that there are none. */
+  abortRunning(): ToolAbortOutcome {
+    if (this.running.size > 0) {
+      const calls = [...this.running.values()]
+      for (const call of calls) call.abort()
+      return { code: 'aborting', tools: calls.map((call) => call.toolName) }
+    }
+    if (this.lost) return { code: 'results_lost' }
+    if (this.waiting() && this.now() - this.lastActivityAt >= LOST_RESULTS_ON_ABORT_MS) {
+      this.reportLost()
+      return { code: 'results_lost' }
+    }
+    return { code: 'no_tool_running' }
+  }
+
+  /** The run ended or moved on by another way: watch nothing more. */
+  stop(): void {
+    this.batch = undefined
+    this.cancelTimer()
+  }
+
+  private waiting(): boolean {
+    return this.batch !== undefined && this.running.size === 0 && !this.compacting && !this.lost
+  }
+
+  private active(): void {
+    this.lastActivityAt = this.now()
+    this.cancelTimer()
+    this.cancelTimer = this.waiting() ? this.schedule(() => this.reportLost(), LOST_RESULTS_SILENCE_MS) : () => {}
+  }
+
+  private reportLost(): void {
+    if (!this.waiting()) return
+    this.lost = true
+    this.cancelTimer()
+    this.onLost()
+  }
+}
+
+/** Tell the tracker about every model request, so it knows when the model has the tools' results. */
+export function trackModelRequests(session: Pick<AgentSession, 'agent'>, toolCalls: ToolCallTracker): void {
+  const stream = session.agent.streamFunction
+  session.agent.streamFunction = (model, context, options) => {
+    toolCalls.requested(context.messages)
+    return stream(model, context, options)
+  }
+}

@@ -38,12 +38,13 @@ export function restartResumeNotice(restart: RestartContext): string {
 /**
  * Why recovery requeued a run that had no shutdown marker: startup recovery after Core came back
  * without one (`core_restart`), or the lease sweep after the owning worker stopped renewing the
- * run (`lease_lapsed`).
+ * run (`lease_lapsed`), or the run itself because its finished tool results never reached the model
+ * (`tool_results_lost`).
  */
-export type InterruptionCause = 'core_restart' | 'lease_lapsed'
+export type InterruptionCause = 'core_restart' | 'lease_lapsed' | 'tool_results_lost'
 
 export function isInterruptionCause(value: unknown): value is InterruptionCause {
-  return value === 'core_restart' || value === 'lease_lapsed'
+  return value === 'core_restart' || value === 'lease_lapsed' || value === 'tool_results_lost'
 }
 
 /**
@@ -52,6 +53,8 @@ export function isInterruptionCause(value: unknown): value is InterruptionCause 
  * is requeued; without this the model saw no sign of the interruption.
  */
 export function interruptedResumeNotice(cause: InterruptionCause, recoveredAt: string): string {
+  if (cause === 'tool_results_lost')
+    return `Ficus continued this run at ${recoveredAt} because its tool calls had ended but their results did not reach you. The results that were kept are above; a call without one says that its outcome is unknown. Nothing was run again. Check the affected state before you repeat anything, and never repeat an external side effect whose outcome is unknown.`
   const what =
     cause === 'lease_lapsed' ? 'the Ficus worker running it stopped unexpectedly' : 'an unexpected Core restart'
   return `Ficus recovered this run at ${recoveredAt} after ${what}. Work in progress was cut off without being drained and may have partial effects; a tool call that was cut off says so in its result. ${RESTART_RECOVERY_BRIEF}`

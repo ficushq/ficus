@@ -50,6 +50,7 @@ import {
 import { wrapToolsWithFirewall } from '../services/decisions/tool-firewall'
 import { wrapShellToolsWithCreatedLinks } from '../tools/shell-created-links'
 import { wrapToolsWithDeadline } from '../tools/tool-deadline'
+import { trackModelRequests, type ToolCallTracker } from '../tools/tool-call-tracker'
 import { PrecompactionController, type PrecompactionDeps } from '../services/agent/precompaction/controller'
 import {
   createFitCompactionFallback,
@@ -128,6 +129,8 @@ export interface CreateAgentSessionOptions {
    * callers omit it and keep redaction-only behavior.
    */
   onStoredToolResult?: OnStoredToolResult
+  /** Follows the run's tool calls until the model has their results; agent runs pass their own. */
+  toolCalls?: ToolCallTracker
   /**
    * How the session's model calls are recorded in the inference cost ledger. Every assistant message and
    * compaction summary is recorded; omitted, they count as `agent-turn` for `storage.agentId`.
@@ -176,6 +179,7 @@ export class AgentSession {
     sandbox,
     currentSelectedModel,
     onStoredToolResult,
+    toolCalls,
     usage,
   }: CreateAgentSessionOptions): Promise<AgentSession> {
     // Selection below reads Claude Code's sign-in status synchronously; make it current first.
@@ -198,13 +202,15 @@ export class AgentSession {
     // secrets; it fails open, so a tool never fails because of it.
     // Between the two, a shell command that created a PR or work stream gets `details.createdLinks` from its
     // redacted output, ahead of the firewall rewriting that output for the model.
-    // Outermost, a sandbox tool call that gets no answer from any of this ends by itself.
+    // Around that, a sandbox tool call that gets no answer from any of this ends by itself. Outermost,
+    // the run's tracker sees every call start and return.
     const recoveryOrigin = () => {
       const attribution = usage?.attribution?.()
       return storage?.agentId && attribution?.executionId
         ? { agentId: storage.agentId, executionId: attribution.executionId }
         : undefined
     }
+    const tracked = <T extends ToolDefinition>(tool: T): T => toolCalls?.wrap(tool) ?? tool
     const customTools = wrapToolsWithDeadline(
       wrapToolsWithFirewall(
         wrapShellToolsWithCreatedLinks(
@@ -219,14 +225,16 @@ export class AgentSession {
         { agentId: storage?.agentId }
       ),
       { agentId: storage?.agentId }
-    )
+    ).map(tracked)
 
     // Tools that pi extensions register (e.g. code-ast) bypass customTools; redact them the same way.
     const resourceLoader = await FicusResourceLoader.create(systemPrompt, skillPaths, extensionPaths, (tool) =>
-      wrapToolWithOutputRedaction(
-        wrapToolWithRecovery(tool, recoveryOrigin),
-        getContentSafetyRegistry(),
-        onStoredToolResult
+      tracked(
+        wrapToolWithOutputRedaction(
+          wrapToolWithRecovery(tool, recoveryOrigin),
+          getContentSafetyRegistry(),
+          onStoredToolResult
+        )
       )
     )
     const sessionManager = storage
@@ -413,6 +421,7 @@ export class AgentSession {
       // selected is always a valid spec here, but guard anyway so a parse
       // failure can never block session creation.
     }
+    if (toolCalls) trackModelRequests(session, toolCalls)
     if (precompaction) wrapper.attachPrecompaction(precompaction)
     return wrapper
   }

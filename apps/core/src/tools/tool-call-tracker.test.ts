@@ -1,0 +1,211 @@
+import { afterEach, describe, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
+import { controlledPiSession } from '../test-utils/controlled-pi-session'
+import { manualSchedule } from '../test-utils/manual-schedule'
+import {
+  LOST_RESULTS_ON_ABORT_MS,
+  LOST_RESULTS_SILENCE_MS,
+  TOOL_ABORT_SETTLE_MS,
+  ToolCallTracker,
+  trackModelRequests,
+} from './tool-call-tracker'
+
+const HOUR = 60 * 60_000
+const never = () => new Promise<never>(() => {})
+const text = (value: string) => ({ content: [{ type: 'text' as const, text: value }], details: {} })
+const tool = (name: string, execute: (...args: any[]) => Promise<any>) =>
+  ({ name, label: name, description: name, parameters: { type: 'object', properties: {} }, execute }) as ToolDefinition
+const calls = [
+  { id: 'call-bash', name: 'squad_bash', arguments: {} },
+  { id: 'call-read', name: 'read', arguments: {} },
+]
+
+const cleanups: Array<() => Promise<void> | void> = []
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+})
+
+/**
+ * A real pi session with tracked tools, whose model and clock the test owns. `stuckIn` is a step on the
+ * way from the tools to the model that never answers: the one after a tool, or the one before the request.
+ */
+async function run(
+  execute: { squad_bash: (...args: any[]) => Promise<any> },
+  stuckIn?: 'afterToolCall' | 'transformContext'
+) {
+  const root = mkdtempSync(join(tmpdir(), 'tool-call-tracker-'))
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+  const clock = manualSchedule()
+  let now = 0
+  let lost = 0
+  const started = Promise.withResolvers<void>()
+  const tracker = new ToolCallTracker(
+    () => lost++,
+    clock.schedule,
+    () => now
+  )
+  const fixture = await controlledPiSession(root, undefined, {
+    tools: [
+      tool('squad_bash', (...args) => {
+        started.resolve()
+        return execute.squad_bash(...args)
+      }),
+      tool('read', async () => text('file')),
+    ].map((t) => tracker.wrap(t)),
+  })
+  trackModelRequests(fixture.session, tracker)
+  fixture.session.subscribe((event) => tracker.observe(event))
+  const swallowed = Promise.withResolvers<void>()
+  const { agent } = fixture.session
+  const { afterToolCall, transformContext } = agent
+  const stuck = () => {
+    swallowed.resolve()
+    return never()
+  }
+  if (stuckIn === 'afterToolCall')
+    agent.afterToolCall = (context, signal) =>
+      context.toolCall.id === 'call-bash' ? stuck() : afterToolCall!(context, signal)
+  if (stuckIn === 'transformContext')
+    agent.transformContext = async (messages, signal) =>
+      messages.some((message) => message.role === 'toolResult')
+        ? stuck()
+        : ((await transformContext?.(messages, signal)) ?? messages)
+  const prompt = fixture.session.prompt('go').catch(() => {})
+  cleanups.push(() => void fixture.session.abort().catch(() => {}))
+  await fixture.waitForRequest(1)
+  return {
+    ...fixture,
+    tracker,
+    clock,
+    prompt,
+    lost: () => lost,
+    commandStarted: started.promise,
+    /** Answer with both calls, and wait until the stuck step has swallowed the results. */
+    async loseResults() {
+      fixture.replyWithTools(0, calls)
+      await swallowed.promise
+      await clock.settle()
+    },
+    async advance(ms: number) {
+      now += ms
+      await clock.advance(ms)
+    },
+  }
+}
+
+describe('finished tool calls whose results go nowhere', () => {
+  test('one stuck step after a tool holds back every result of the message, and is reported once', async () => {
+    const agent = await run({ squad_bash: async () => text('done') }, 'afterToolCall')
+    await agent.loseResults()
+    await agent.advance(LOST_RESULTS_SILENCE_MS - 1)
+    expect(agent.lost()).toBe(0)
+    await agent.advance(1)
+    expect(agent.lost()).toBe(1)
+    // pi saved neither: it stores the results of one message together. Both are kept here.
+    expect(agent.tracker.unsavedResults()).toEqual([
+      { toolCallId: 'call-bash', toolName: 'squad_bash', ...text('done'), isError: false },
+      { toolCallId: 'call-read', toolName: 'read', ...text('file'), isError: false },
+    ])
+    expect(agent.requests).toHaveLength(1)
+    await agent.advance(HOUR)
+    expect(agent.lost()).toBe(1)
+  })
+
+  test('a step between the saved results and the model request counts too, and its results are not saved twice', async () => {
+    const agent = await run({ squad_bash: async () => text('done') }, 'transformContext')
+    await agent.loseResults()
+    await agent.advance(LOST_RESULTS_SILENCE_MS)
+    expect(agent.lost()).toBe(1)
+    expect(agent.tracker.unsavedResults()).toEqual([])
+  })
+
+  test('neither a running tool nor a thinking model is ever cut off', async () => {
+    const command = Promise.withResolvers<any>()
+    const agent = await run({ squad_bash: () => command.promise })
+    agent.replyWithTools(0, calls)
+    await agent.commandStarted
+    await agent.advance(HOUR)
+    expect(agent.lost()).toBe(0)
+    command.resolve(text('done'))
+    await agent.waitForRequest(2)
+    // The model has the results and says nothing for a long time.
+    await agent.advance(HOUR)
+    expect(agent.lost()).toBe(0)
+    expect(agent.clock.pending).toBe(0)
+    agent.reply(1)
+    await agent.prompt
+  })
+
+  test('a compaction may take its time, but what follows it may not', async () => {
+    const agent = await run({ squad_bash: async () => text('done') }, 'transformContext')
+    await agent.loseResults()
+    agent.tracker.observe({ type: 'compaction_start', reason: 'threshold' })
+    await agent.advance(HOUR)
+    expect(agent.lost()).toBe(0)
+    agent.tracker.observe({ type: 'compaction_end' } as never)
+    await agent.advance(LOST_RESULTS_SILENCE_MS)
+    expect(agent.lost()).toBe(1)
+  })
+
+  test('a cache or background compaction request without the results does not count as asking the model', () => {
+    const clock = manualSchedule()
+    const tracker = new ToolCallTracker(() => {}, clock.schedule)
+    tracker.observe({
+      type: 'message_end',
+      message: { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'a', name: 'read' }] },
+    } as never)
+    tracker.requested([{ role: 'user' }, { role: 'toolResult', toolCallId: 'older' }])
+    expect(clock.pending).toBe(1)
+    tracker.requested([{ role: 'toolResult', toolCallId: 'a' }])
+    expect(clock.pending).toBe(0)
+  })
+})
+
+describe('aborting tools', () => {
+  test('stops the running call, keeps the finished one, and the run carries on', async () => {
+    const agent = await run({
+      squad_bash: (_id, _params, signal: AbortSignal) =>
+        new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason))),
+    })
+    agent.replyWithTools(0, calls)
+    await agent.commandStarted
+    await agent.clock.settle()
+    expect(agent.tracker.abortRunning()).toEqual({ code: 'aborting', tools: ['squad_bash'] })
+    await agent.waitForRequest(2)
+    const results = agent.requests[1]!.messages.filter((message) => message.role === 'toolResult')
+    expect(results.map((result) => [result.isError, (result.content[0] as { text: string }).text])).toEqual([
+      [true, 'Command aborted'],
+      [false, 'file'],
+    ])
+    expect(agent.clock.pending).toBe(0)
+  })
+
+  test('a tool that ignores the abort is ended as unknown', async () => {
+    const agent = await run({ squad_bash: never })
+    agent.replyWithTools(0, calls)
+    await agent.commandStarted
+    await agent.clock.settle()
+    agent.tracker.abortRunning()
+    await agent.advance(TOOL_ABORT_SETTLE_MS - 1)
+    expect(agent.requests).toHaveLength(1)
+    await agent.advance(1)
+    await agent.waitForRequest(2)
+    const [result] = agent.requests[1]!.messages.filter((message) => message.role === 'toolResult')
+    expect((result!.content[0] as { text: string }).text).toContain('Its outcome is unknown')
+  })
+
+  test('says that no tool runs, and continues a run whose results are already stuck', async () => {
+    const agent = await run({ squad_bash: async () => text('done') }, 'transformContext')
+    expect(agent.tracker.abortRunning()).toEqual({ code: 'no_tool_running' })
+    await agent.loseResults()
+    await agent.advance(LOST_RESULTS_ON_ABORT_MS - 1)
+    // This soon it may still be the ordinary way to the model.
+    expect(agent.tracker.abortRunning()).toEqual({ code: 'no_tool_running' })
+    await agent.advance(1)
+    expect(agent.tracker.abortRunning()).toEqual({ code: 'results_lost' })
+    expect(agent.lost()).toBe(1)
+  })
+})

@@ -435,8 +435,11 @@ export function registerAgentCommands(program: Command) {
     .description('Abort the currently running tool')
     .action(async (id) => {
       try {
-        await apiPost(`/api/agents/${id}/abort-tool`)
-        output({ id }, `Aborted tool for agent ${id}`)
+        const result = await apiPost<{ success: boolean; code?: string; tools?: string[]; message?: string }>(
+          `/api/agents/${id}/abort-tool`
+        )
+        // A server that predates the answer only confirms that it passed the request on.
+        output({ id, ...result }, result.message ?? `Sent the abort to agent ${id}; the server did not say what it did`)
       } catch (error) {
         outputError(error as Error)
       }

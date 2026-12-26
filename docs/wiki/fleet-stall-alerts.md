@@ -34,7 +34,7 @@ A single foreground operation with no persisted assistant step for 30 minutes do
 
 Core ends a sandbox tool call by itself (see [tool deadlines](restart-recovery.md#duration-and-silence-are-separate-from-recovery-accounting)). As a safety net, the same one-minute check looks for running executions whose newest saved assistant message has a tool call without a result far past its limit (`overdue-tool-calls.ts`): the limits of all calls in that message, plus the deadline margin of each, plus seven minutes. It reads saved rows only, so it also works after a Core restart; a run that was resumed since is not counted. A message with a call that has no known limit, such as a question to a person, is never overdue.
 
-Such a run counts as demand even when its agent has no work stream, so it alerts after the normal 30 minutes. Each one is also logged once per worker (`Tool call still has no result far past its limit`), which is the only report for an agent without a squad. Nothing is stopped or run again: the outcome is unknown, and whoever reads the alert decides.
+Such a run counts as demand even when its agent has no work stream, so it alerts after the normal 30 minutes. Each one is also logged once per worker (`Tool call still has no result far past its limit`), which is the only report for an agent without a squad. Nothing is stopped or run again: the outcome is unknown, and whoever reads the alert decides. Calls that have ended but whose results never reached the model are not this check's business: the run [continues by itself](restart-recovery.md#finished-tool-calls-whose-results-are-lost).
 
 ## Capacity and supervised waiting
 

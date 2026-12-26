@@ -186,7 +186,7 @@ export async function stopAgent(agentId: string): Promise<{ success: boolean }> 
 }
 
 export async function abortAgentTool(agentId: string): Promise<{ success: boolean }> {
-  return apiFetch<{ success: boolean }>(`/agents/${agentId}/abort-tool`, { method: 'POST' })
+  return apiFetch<{ success: boolean; message?: string }>(`/agents/${agentId}/abort-tool`, { method: 'POST' })
 }
 
 export async function compactAgent(agentId: string, instructions?: string): Promise<{ success: boolean }> {

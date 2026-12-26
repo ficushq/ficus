@@ -178,8 +178,11 @@ export function interruptedToolResultText(
   call: Pick<InterruptedToolCall, 'toolName' | 'replay' | 'repeated'>,
   interruption: Pick<InterruptedToolCallsRecord, 'cause' | 'recoveredAt'>
 ): string {
-  const lead = `The ${call.toolName} call was interrupted by ${causeText(interruption.cause)} before it returned a result (recovered at ${interruption.recoveredAt}). No output was kept.`
-  if (call.repeated)
+  const lost = interruption.cause === 'tool_results_lost'
+  const lead = lost
+    ? `Ficus has no result for this ${call.toolName} call (run continued at ${interruption.recoveredAt}). Its outcome is unknown.`
+    : `The ${call.toolName} call was interrupted by ${causeText(interruption.cause)} before it returned a result (recovered at ${interruption.recoveredAt}). No output was kept.`
+  if (call.repeated && !lost)
     return `${lead} This same call, with the same arguments, was interrupted by a restart before, so it may be what caused it (for example by running out of memory). Do not run it again as is: inspect the current state, then narrow it, such as a smaller read, search or command, before retrying.`
   if (call.replay === 'safe') return `${lead} ${call.toolName} only reads, so it is safe to run again.`
   if (call.replay === 'idempotent')

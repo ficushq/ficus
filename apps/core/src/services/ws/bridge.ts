@@ -234,6 +234,7 @@ function resolve(entry: EventEntry): ResolvedRoute | null {
   // Internal worker nudges; no client-facing topic.
   if (
     event === 'agent.queue-message-updated' ||
+    event === 'agent.tool-abort-answered' ||
     event === 'agent.model-apply-requested' ||
     event === 'agent.model-applied' ||
     event === 'sandbox.provision-transition' ||

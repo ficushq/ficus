@@ -1,5 +1,6 @@
 import type { StreamEventCollector } from '../streaming/events'
 import type { StreamBuffer } from '../streaming/buffer'
+import type { ToolAbortOutcome } from '../../tools/tool-call-tracker'
 import { streamManager } from '../streaming/buffer'
 import { AgentSession } from '../../entities/AgentSession'
 import {
@@ -27,6 +28,8 @@ export interface ActiveSession {
    * Apply a newly configured model chain to this live session now (the runner's failover
    * coordinator; see ModelFailoverCoordinator.applyConfiguredChain).
    */
+  /** Stop the running tool calls, or report that none is running. */
+  abortTools?: () => ToolAbortOutcome
   applyModel?: (priorityList: string) => Promise<{ switched: boolean; selected: string; previous?: string }>
 }
 

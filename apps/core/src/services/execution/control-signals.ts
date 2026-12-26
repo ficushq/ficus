@@ -83,13 +83,21 @@ export async function handleControlSignal(payload: {
       return
     }
     case 'abort-tool': {
-      // Only abort the current bash command, not the entire session
-      if (active) {
-        log.info(`abort-tool: agentId=${payload.agentId} isBashRunning=${active.session.pi.isBashRunning}`)
-        active.session.pi.abortBash()
-      } else {
-        log.info(`abort-tool: agentId=${payload.agentId} no active session found`)
-      }
+      // Only the owner of this exact run answers; the API's timeout covers a worker that is gone.
+      if (!active || (payload.executionId && active.executionId !== payload.executionId)) return
+      if (payload.expiresAt && Date.now() >= payload.expiresAt) return
+      // `pi.isBashRunning` says nothing here: pi sets it only for commands a person runs through pi.
+      const outcome = active.abortTools?.() ?? { code: 'no_tool_running' as const }
+      const tools = outcome.code === 'aborting' ? outcome.tools : []
+      log.info(`abort-tool: agentId=${payload.agentId} outcome=${outcome.code} tools=${tools.join(',') || 'none'}`)
+      if (payload.requestId)
+        eventEmitter.emit('agent.tool-abort-answered', {
+          agentId: payload.agentId,
+          executionId: active.executionId,
+          requestId: payload.requestId,
+          code: outcome.code,
+          tools,
+        })
       return
     }
 

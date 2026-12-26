@@ -1266,7 +1266,7 @@ export const agentsRouter = new Hono()
       }
     }
   )
-  // POST /api/agents/:id/abort-tool — abort currently running bash command
+  // POST /api/agents/:id/abort-tool — abort the running tool calls; the answer says what really happened
   .post(
     '/:id/abort-tool',
     requireEntityPermission('agents:run', async (c) => agentSquadId(routeParam(c, 'id')), {
@@ -1279,10 +1279,11 @@ export const agentsRouter = new Hono()
       const execution = await agent.getActiveExecution()
       if (!execution) return c.json({ error: 'No active execution' }, 404)
 
-      const success = await execution.abortToolWithSignal()
-      if (!success) return c.json({ error: 'Execution is not running' }, 400)
+      const { abortTool } = await import('../services/agent/abort-tool')
+      const result = await abortTool(execution)
+      if (!result) return c.json({ error: 'Execution is not running' }, 400)
 
-      return c.json({ success: true })
+      return c.json(result)
     }
   )
   /** @deprecated POST /api/agents/:id/steer — use /message with deliveryMode: 'steer'. */
