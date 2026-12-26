@@ -77,7 +77,9 @@ export function isOwnersAssistantMail(row: FlowMessage): boolean {
 /**
  * SQL condition: the agent named by `agentId` is bound by its flow to a parked started flow, meaning
  * a queued, unpaused stream whose activated flow is not paused and has dispatched at least one attempt.
- * The same shape as `isParkedStartedFlow` for integration deliveries.
+ * The same shape as `isParkedStartedFlow` for integration deliveries. `OFFSET 0` keeps it a lookup by agent:
+ * for a query over many agents Postgres may otherwise read every queued stream instead, and which of the
+ * two it picks changes with the statistics.
  */
 export function boundToParkedFlowSql(agentId: SQL): SQL {
   return sql`EXISTS (
@@ -90,6 +92,7 @@ export function boundToParkedFlowSql(agentId: SQL): SQL {
       AND parked_run.activated
       AND parked_run.state->>'status' IS DISTINCT FROM 'paused'
       AND parked_run.attempt_agents <> '{}'::jsonb
+    OFFSET 0
   )`
 }
 

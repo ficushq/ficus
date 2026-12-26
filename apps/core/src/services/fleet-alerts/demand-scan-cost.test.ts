@@ -13,6 +13,8 @@ const HISTORY = 4000
 
 interface PlanNode {
   'Relation Name'?: string
+  Alias?: string
+  'Index Name'?: string
   'Actual Rows': number
   'Actual Loops': number
   'Rows Removed by Filter'?: number
@@ -21,11 +23,12 @@ interface PlanNode {
 }
 
 /** Rows each table gave to a statement, counting the ones it threw away and every repeat. */
-async function rowsRead(tx: DbTx, query: SQL) {
+async function rowsRead(tx: DbTx, query: SQL, parkedStreamReads: string[]) {
   const [row] = await tx.execute(sql`EXPLAIN (ANALYZE, FORMAT JSON) ${query}`)
   const read: Record<string, number> = {}
   const visit = (node: PlanNode) => {
     const table = node['Relation Name']
+    if (node.Alias === 'parked_stream') parkedStreamReads.push(node['Index Name'] ?? 'no index')
     if (table) {
       const each =
         node['Actual Rows'] + (node['Rows Removed by Filter'] ?? 0) + (node['Rows Removed by Index Recheck'] ?? 0)
@@ -63,6 +66,7 @@ test('the snapshot reads active work, not the agents, streams and messages a squ
   const source = JSON.stringify(resolveWorkflow({ kind: 'inline', definition }))
   const rollback = new Error('rollback')
   const reads: Array<Record<string, number>> = []
+  const parkedStreamReads: string[] = []
   await db
     .transaction(async (tx) => {
       await tx.execute(sql`CREATE FUNCTION pg_temp.fid(kind text, n int) RETURNS uuid LANGUAGE sql IMMUTABLE
@@ -113,7 +117,27 @@ test('the snapshot reads active work, not the agents, streams and messages a squ
           sql`ANALYZE agents, work_streams, work_stream_flow_runs, work_stream_waits, executions, messages, inbox, slot_waiters, monitors`
         )
       }
+      // Queued turns of many crews and one parked stream, unknown to the statistics. This is where Postgres
+      // would rather answer the rule for parked crews from all queued streams than by agent.
+      const addCrews = async () => {
+        const series = sql`generate_series(1, 30) AS n`
+        await tx.execute(sql`INSERT INTO work_streams (id, squad_id, title, status)
+          SELECT pg_temp.fid('crew-stream', n), ${squadId}, 'crew', (CASE WHEN n = 1 THEN 'queued' ELSE 'done' END)::work_stream_status
+          FROM ${series}`)
+        await tx.execute(sql`INSERT INTO agents (id, agent_type_id, squad_id, status)
+          SELECT pg_temp.fid('crew', n), 'engineer', ${squadId}, 'idle' FROM ${series}`)
+        await tx.execute(sql`INSERT INTO workflow_bindings (agent_id, work_stream_id, participant_id, binding_key, agent_snapshot)
+          SELECT pg_temp.fid('crew', n), pg_temp.fid('crew-stream', n), 'worker', 'worker', '{}' FROM ${series}`)
+        await tx.execute(sql`INSERT INTO work_stream_flow_runs
+          (work_stream_id, create_request_id, create_request_hash, source, state, created_by, activated, attempt_agents)
+          SELECT pg_temp.fid('crew-stream', n), gen_random_uuid(), 'test', ${source}::text::jsonb, ${state}::text::jsonb,
+            'test', true, jsonb_build_object('1', pg_temp.fid('crew', n)) FROM ${series}`)
+        await tx.execute(sql`INSERT INTO executions (agent_id, status, started_at)
+          SELECT pg_temp.fid('crew', n), 'queued', ${NOW.toISOString()}::timestamptz - interval '1 hour' FROM ${series}`)
+      }
       const measure = async () => {
+        await tx.execute(sql`SAVEPOINT crews`)
+        await addCrews()
         const streams = await tx.execute<{ id: string; agent: string }>(sql`
           SELECT pg_temp.fid('stream', n) AS id, pg_temp.fid('agent', n) AS agent FROM generate_series(1, ${ACTIVE}::int) AS n`)
         const routes = streams.flatMap(({ id, agent }): StreamDemandRoute[] => [
@@ -126,9 +150,10 @@ test('the snapshot reads active work, not the agents, streams and messages a squ
           streamDemandClocksQuery(routes, NOW),
           overdueCandidatesQuery(NOW),
         ])
-          for (const [table, rows] of Object.entries(await rowsRead(tx, query)))
+          for (const [table, rows] of Object.entries(await rowsRead(tx, query, parkedStreamReads)))
             total[table] = (total[table] ?? 0) + rows
         reads.push(total)
+        await tx.execute(sql`ROLLBACK TO SAVEPOINT crews`)
       }
       await add(1, ACTIVE)
       await add(ACTIVE + 1, HISTORY)
@@ -141,6 +166,8 @@ test('the snapshot reads active work, not the agents, streams and messages a squ
       if (error !== rollback) throw error
     })
 
+  // Always by agent: a choice between the two would change with the statistics, and the rows read with it.
+  expect(parkedStreamReads).toEqual(['work_streams_pkey', 'work_streams_pkey'])
   const [before, after] = reads as [Record<string, number>, Record<string, number>]
   // The fixture is really read, so an empty result cannot pass.
   for (const table of ['agents', 'work_streams', 'work_stream_flow_runs', 'executions', 'inbox', 'slot_waiters'])
