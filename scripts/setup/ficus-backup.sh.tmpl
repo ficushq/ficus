@@ -22,7 +22,8 @@
 #                                  on disk under FICUS_BACKUP_WORKDIR (or the
 #                                  script's own mktemp dir) for inspection.
 #                                  This is the ONLY case where WORKDIR survives
-#                                  the script's exit.
+#                                  the script's exit. In the default location a
+#                                  later run removes it after a day.
 #   FICUS_BACKUP_PG_DUMP_CMD=<cmd>  replaces the real pg_dump invocation; <cmd>
 #                                  is run as `"$FICUS_BACKUP_PG_DUMP_CMD" <output
 #                                  file path>` and must write a dump to that
@@ -40,7 +41,7 @@
 #                                  — except under FICUS_BACKUP_DRY_RUN=1. Without
 #                                  this, a failed upload under the nightly
 #                                  timer (which always uses a fresh mktemp dir)
-#                                  would leak an encrypted tarball into /tmp on
+#                                  would leak an encrypted tarball on
 #                                  every failed run, unboundedly.
 set -euo pipefail
 
@@ -80,12 +81,21 @@ _s3_curl_user_config() { # ACCESS SECRET
 
 WORKDIR=${FICUS_BACKUP_WORKDIR:-}
 if [[ -z ${WORKDIR} ]]; then
-  WORKDIR=$(mktemp -d -t ficus-backup.XXXXXX)
+  # Root-owned and closed to every other user (see "temp files" in lib.sh):
+  # the unencrypted dump and archive never go in a world-writable directory.
+  SCRATCH_ROOT=${FICUS_PROVISION_SCRATCH_ROOT:-/var/lib/ficus/provision}
+  [[ ! -L ${SCRATCH_ROOT%/*} && ! -L ${SCRATCH_ROOT} ]] || die "refusing linked directory ${SCRATCH_ROOT}"
+  [[ -d ${SCRATCH_ROOT%/*} ]] || install -d -m 0755 -o root -g root "${SCRATCH_ROOT%/*}"
+  [[ -d ${SCRATCH_ROOT} ]] || install -d -m 0700 -o root -g root "${SCRATCH_ROOT}"
+  # What a killed run left there, after a day: nothing empties it at boot.
+  find "${SCRATCH_ROOT}" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf -- {} + ||
+    log_info "could not remove old files in ${SCRATCH_ROOT}"
+  WORKDIR=$(mktemp -d "${SCRATCH_ROOT}/backup.XXXXXXXX")
 fi
 mkdir -p "${WORKDIR}"
 chmod 700 "${WORKDIR}"
 
-PASSFILE=$(mktemp)
+PASSFILE=$(mktemp "${WORKDIR}/.pass.XXXXXXXX")
 # KEEP_ARTIFACT is set only on the FICUS_BACKUP_DRY_RUN success path, right
 # before its `exit 0` — that is the sole case where WORKDIR (and the
 # encrypted artifact under it) must survive. Every other exit — success,

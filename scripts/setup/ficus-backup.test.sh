@@ -174,6 +174,21 @@ expect_eq 'a failed upload dies with an upload-failure message' \
 expect_eq 'a failed (non-dry-run) run leaves NO workdir behind (no /tmp leak)' \
   "$([[ -e ${FAIL_WORKDIR} ]] && echo leaked || echo clean)" 'clean'
 
+# --- the default location: what a killed run left there goes after a day. The
+# directory exists, so the script does not have to create it as root.
+STALE_ROOT="${SCRATCH}/provision"
+mkdir -p "${STALE_ROOT}/backup.KILLED01" "${STALE_ROOT}/backup.RECENT01"
+echo dump >"${STALE_ROOT}/backup.KILLED01/db.dump"
+echo dump >"${STALE_ROOT}/backup.RECENT01/db.dump"
+touch -d '2 days ago' "${STALE_ROOT}/backup.KILLED01" 2>/dev/null || touch -t 202001010000 "${STALE_ROOT}/backup.KILLED01"
+stale_rc=0
+FICUS_PROVISION_SCRATCH_ROOT="${STALE_ROOT}" FICUS_BACKUP_PG_DUMP_CMD=false \
+  "${RENDERED}" >/dev/null 2>"${SCRATCH}/stale-run.stderr" || stale_rc=$?
+expect_eq 'default location: the run reached its own (failing) dump' \
+  "$([[ ${stale_rc} -ne 0 && $(cat "${SCRATCH}/stale-run.stderr") == *'pg-dump seam'* ]] && echo yes || echo no)" 'yes'
+expect_eq 'default location: a killed run is removed after a day, a recent one and nothing of this run stay' \
+  "$(ls -A "${STALE_ROOT}")" 'backup.RECENT01'
+
 # --- Finding 3b (review): retention must only ever delete keys matching this
 # backup's own <prefix>/<YYYY-MM-DD>.tar.gz.enc shape — defense-in-depth
 # behind phase_backup's "backup.s3_prefix must be non-empty" validation (see

@@ -3,7 +3,6 @@ import { advisoryLock } from '@ficus/shared/advisory-lock'
 import { createHash, randomUUID } from 'crypto'
 import { access, chmod, mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from 'fs/promises'
 import { createConnection, createServer } from 'net'
-import { tmpdir } from 'os'
 import { basename, join } from 'path'
 import { machineControlDirectory } from '../../lib/infra/control-directory'
 import { getHomeDir } from '../../lib/utils/home'
@@ -333,10 +332,10 @@ export class MachineTunnelManager {
     return socketPath
   }
 
-  /** Per-machine scratch logfile for the master's stderr (`ssh -E`). */
+  /** Per-machine scratch logfile for the master's stderr (`ssh -E`), in Core's own 0700 directory. */
   private masterLogPathFor(machineId: string): string {
     const short = createHash('sha256').update(machineId).digest('hex').slice(0, 12)
-    return join(tmpdir(), `ficus-machine-master-${short}.log`)
+    return join(this.controlDir, `${short}.master.log`)
   }
 
   /** Read the last ~15 lines of the master logfile (empty string if absent). */

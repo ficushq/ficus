@@ -318,7 +318,7 @@ artifact_upgrade() {
   # The artifact public key is NOT a secret, but openssl needs it as a file.
   # 0600, and the toolkit EXIT trap (host_migrate_install_traps) removes it, so
   # no exit path — including a die deep inside the verify — leaves it behind.
-  ARTIFACT_PUBKEY_FILE=$(mktemp)
+  ARTIFACT_PUBKEY_FILE=$(toolkit_mktemp)
   chmod 600 "${ARTIFACT_PUBKEY_FILE}"
   printf '%s' "${FICUS_ARTIFACT_PUBKEY_B64}" | base64 -d >"${ARTIFACT_PUBKEY_FILE}" 2>/dev/null ||
     die "FICUS_ARTIFACT_PUBKEY_B64 is not valid base64"

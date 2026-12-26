@@ -8,6 +8,9 @@ import {
   reconcileMachineBootstrapAtBoot,
   workerApp,
 } from './worker'
+import { bootstrapMachine, currentBootstrapVersion } from './services/machines/bootstrap'
+import { effectiveMachineScripts } from './services/machines/machine-prebuilt'
+import { PROVISION_SCRATCH_ROOT } from './services/machines/provision-scratch'
 import type { Machine } from './services/machines/queries'
 import { isSysboxAvailable } from './services/sandbox/docker/manager'
 import { runsPeriodicSandboxMaintenance } from './services/sandbox/factory'
@@ -244,6 +247,38 @@ describe('worker boot-time bootstrap-drift reconcile', () => {
     ])
     // Runs with the claimed row, and never on the machine someone else holds.
     expect(rebootstrapped).toEqual([{ id: 'a', status: 'bootstrapping' }])
+  })
+
+  // The Core update that changes the machine scripts is also the one that
+  // re-bootstraps existing machines, so its own first bootstrap has to use the
+  // private directory already, on a machine an older Core set up.
+  it('sends its scripts through the private directory on the first automatic bootstrap after an update', async () => {
+    const calls: Array<{ command: string; stdin?: string | Uint8Array }> = []
+    const stamped: Array<Partial<Machine>> = []
+    await reconcileMachineBootstrapAtBoot({
+      ...claims(),
+      isVmRuntime: () => true,
+      listMachines: async () => [machine('a', 'ready', 'set-up-by-an-older-core')],
+      bootstrapMachine: (claimed) =>
+        bootstrapMachine(claimed, {
+          runner: {
+            run: async (_machine, command, opts) => {
+              calls.push({ command, stdin: opts?.stdin })
+              return { exitCode: 0, stdout: 'FICUS_CAPS_JSON: {"bunConvergence":"current"}\n', stderr: '' }
+            },
+          },
+          updateMachine: async (_id, updates) => {
+            stamped.push(updates as Partial<Machine>)
+            return claimed
+          },
+          prewarmDevbox: () => {},
+        }),
+    })
+    expect(stamped).toEqual([expect.objectContaining({ status: 'ready', bootstrapVersion: currentBootstrapVersion() })])
+    const { bootstrapScript, boxProvisionScript } = effectiveMachineScripts()
+    expect(calls.map((call) => call.stdin)).toEqual([undefined, bootstrapScript, boxProvisionScript])
+    expect(calls[1].command).toContain(`'${PROVISION_SCRATCH_ROOT}'`)
+    for (const { command } of calls) expect(command).not.toMatch(/\/tmp\b|\/dev\/shm|\/run\/lock/)
   })
 
   it('settles its claim when the re-bootstrap throws before recording an outcome', async () => {

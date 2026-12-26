@@ -1,7 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { createHash, randomUUID } from 'crypto'
 import { spawn } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
+import {
+  chmodSync,
+  existsSync,
+  lutimesSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import type { Machine } from './queries'
@@ -15,6 +28,7 @@ import {
 import { buildBoxProvisionArtifact } from './box-provision-artifact'
 import { tarCodecFlag, startBoxAndAwaitHealth, type BoxManagerDeps } from './box-manager'
 import { devboxInstallCommand } from './devbox-seed'
+import { PROVISION_SCRATCH_ROOT } from './provision-scratch'
 import type { SshResult, SshRunner } from './ssh'
 
 const repoRoot = join(import.meta.dir, '../../../../../')
@@ -390,7 +404,7 @@ describe('machine script docker contract', () => {
 })
 
 describe('bootstrapMachine', () => {
-  it('pushes the script, runs it, pushes box-provision, and stamps ready', async () => {
+  it('streams and runs the script, pushes box-provision, and stamps ready', async () => {
     const { runner, calls } = makeFakeRunner((command) => {
       if (command.startsWith('install ')) return { exitCode: 0, stdout: '', stderr: '' }
       // The bootstrap run.
@@ -408,21 +422,16 @@ describe('bootstrapMachine', () => {
       },
     })
 
-    // Order: push bootstrap.sh, run bootstrap.sh, push box-provision.sh.
-    expect(calls.length).toBe(3)
-    expect(calls[0].command).toContain('install ')
-    expect(calls[0].command).toContain('/tmp/ficus-bootstrap.sh')
+    // Order: stream + run bootstrap.sh in one command, push box-provision.sh.
+    expect(calls.length).toBe(2)
     expect(calls[0].stdin).toBe(bootstrapSh)
-
-    expect(calls[1].command).toContain('bash ')
-    expect(calls[1].command).toContain('/tmp/ficus-bootstrap.sh')
-    expect(calls[1].command).toContain('--version')
-    expect(calls[1].command).toContain(expectedVersion)
+    expect(calls[0].command).toContain(PROVISION_SCRATCH_ROOT)
+    expect(calls[0].command).toContain(`bash "$file" --version '${expectedVersion}' </dev/null`)
 
     // box-provision.sh lands in root-owned /opt/ficus/bin, so its push is
-    // privileged (sudo install), unlike the world-writable /tmp bootstrap push.
-    expect(calls[2].command).toContain('sudo install ')
-    expect(calls[2].command).toContain('/opt/ficus/bin/box-provision.sh')
+    // privileged (sudo install).
+    expect(calls[1].command).toContain('sudo install ')
+    expect(calls[1].command).toContain('/opt/ficus/bin/box-provision.sh')
 
     // Return value + stamped row.
     expect(caps.arch).toBe('aarch64')
@@ -811,6 +820,47 @@ describe('bootstrap.sh --core-cidr validation + egress ruleset rendering', () =>
   })
 })
 
+// GNU rm only (--one-file-system), which is what the target OS has.
+describe.skipIf(process.platform !== 'linux')('bootstrap.sh removes what older Cores left in the shared /tmp', () => {
+  it('removes the entries themselves, never what a link points to, and nothing else', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ficus-old-files-'))
+    try {
+      const tmp = join(root, 'tmp')
+      const kept = join(root, 'kept')
+      mkdirSync(join(tmp, 'ficus-bootstrap.sh/nested'), { recursive: true })
+      mkdirSync(kept)
+      writeFileSync(join(kept, 'file'), 'kept')
+      symlinkSync(kept, join(tmp, 'ficus-bootstrap.sh/nested/link'))
+      symlinkSync(kept, join(tmp, 'ficus-restore-link.tar.gz'))
+      for (const name of ['ficus-restore-old.tar.gz', 'ficus-restore-new.tar.gz', 'ficus-restore-old.txt', 'other'])
+        writeFileSync(join(tmp, name), name)
+      const old = new Date(Date.now() - 2 * 60 * 60 * 1000)
+      lutimesSync(join(tmp, 'ficus-restore-link.tar.gz'), old, old)
+      for (const name of ['ficus-restore-old.tar.gz', 'ficus-restore-old.txt', 'other'])
+        utimesSync(join(tmp, name), old, old)
+      const result = await runHostFixture(
+        [
+          'bash',
+          '-c',
+          `set -eo pipefail; source "${join(repoRoot, 'scripts/machine/bootstrap.sh')}"; SUDO=(env); remove_old_provisioning_files`,
+        ],
+        { FICUS_HOST_ROOT: root },
+        5_000
+      )
+      expect(result).toMatchObject({ exitCode: 0, stderr: '' })
+      expect(readdirSync(tmp).sort()).toEqual(['ficus-restore-new.tar.gz', 'ficus-restore-old.txt', 'other'])
+      expect(readFileSync(join(kept, 'file'), 'utf8')).toBe('kept')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('runs on every bootstrap, prebaked or not, and never fails it', () => {
+    const main = bootstrapSh.slice(bootstrapSh.indexOf('\nmain() {'))
+    expect(main).toMatch(/\n {2}fi\n {2}write_manifest\n[\s\S]*\n {2}remove_old_provisioning_files \|\|\n/)
+  })
+})
+
 // The prebaked-image branch is exercised through the side-effect-free
 // `--print-prebaked-decision` dry run (mirrors --print-egress-ruleset /
 // --print-subid-start): it reads the marker at `--marker-file`, prints the
@@ -851,6 +901,13 @@ describe('bootstrap.sh skips redundant apt work on re-run (stubbed host)', () =>
     )
     stub('gpg', 'echo "gpg $*" >> "$HOST_ROOT/calls"; while [ $# -gt 0 ]; do [ "$1" = -o ] && cat > "$2"; shift; done')
     stub('dpkg', 'echo amd64')
+    // An unprivileged test cannot give files to root.
+    stub('chown', 'true')
+    stub(
+      'install',
+      `args=(); while [ $# -gt 0 ]; do case "$1" in -o | -g) shift ;; *) args+=("$1") ;; esac; shift; done
+exec /usr/bin/install "\${args[@]}"`
+    )
     stub('systemctl', 'true')
     stub(
       'dpkg-query',
@@ -2710,7 +2767,7 @@ describe('one prebuilt-preferring source: stamp == reconciler target == pushed b
 
   function okRunner() {
     return makeFakeRunner((command) => {
-      if (command.includes('install ')) return { exitCode: 0, stdout: '', stderr: '' }
+      if (command.startsWith('sudo install ')) return { exitCode: 0, stdout: '', stderr: '' }
       return { exitCode: 0, stdout: `${CAPS_LINE}\n`, stderr: '' }
     })
   }
@@ -2750,8 +2807,8 @@ describe('one prebuilt-preferring source: stamp == reconciler target == pushed b
     // The pushed bootstrap.sh content is the prebuilt one (it is also what the
     // stamp hashed), and the --version flag carries the same hash.
     expect(calls[0].stdin).toBe(SENTINEL_BOOTSTRAP)
-    expect(calls[1].command).toContain(target)
-    expect(calls[2].stdin).toBe(SENTINEL_BOX_PROVISION)
+    expect(calls[0].command).toContain(target)
+    expect(calls[1].stdin).toBe(SENTINEL_BOX_PROVISION)
   })
 
   it('an artifact missing machine/box-provision.sh throws BEFORE any row write (no bogus "unreachable" stamp)', async () => {

@@ -1,5 +1,7 @@
 import { existsSync, readFileSync } from 'fs'
-import { release as osRelease } from 'os'
+import { mkdtemp, rm } from 'fs/promises'
+import { release as osRelease, tmpdir } from 'os'
+import { join } from 'path'
 import type { Runner } from './runner'
 import { SetupFailure } from './types'
 
@@ -121,8 +123,11 @@ export function defaultSysboxHostDeps(which: (cmd: string) => string | null): Sy
  * downloaded deb against the pinned digest so install is of THIS artifact.
  * The destructive docker step is NOT here: it is built at runtime from the
  * containers actually present (see runSysboxBootstrap).
+ *
+ * `debPath` is in a directory only the calling user can enter, so the file dpkg
+ * installs is the one that was checked.
  */
-export function sysboxInstallCommands(debPath = `/tmp/${SYSBOX_DEB_NAME}`): string[][] {
+export function sysboxInstallCommands(debPath: string): string[][] {
   return [
     ['wget', '-O', debPath, SYSBOX_DEB_URL],
     // sha256sum -c reads a checklist from stdin: "<digest>  <path>".
@@ -164,7 +169,8 @@ export async function runSysboxBootstrap(
     .filter(Boolean)
 
   deps.log('Plan:')
-  for (const command of sysboxInstallCommands()) deps.log(`  ${command.join(' ')}`)
+  for (const command of sysboxInstallCommands(`<private directory>/${SYSBOX_DEB_NAME}`))
+    deps.log(`  ${command.join(' ')}`)
   deps.log('')
   deps.log(
     `⚠ Installing sysbox restarts the Docker daemon and removes ALL containers (currently: ${
@@ -189,9 +195,15 @@ export async function runSysboxBootstrap(
     const rm = await deps.runner(['docker', 'rm', '-f', ...containers], { inherit: true })
     if (rm.code !== 0) throw new SetupFailure(`docker rm failed:\n${rm.stderr || rm.stdout}`)
   }
-  for (const command of sysboxInstallCommands()) {
-    const r = await deps.runner(command, { inherit: true })
-    if (r.code !== 0) throw new SetupFailure(`${command.join(' ')} failed:\n${r.stderr || r.stdout}`)
+  // mkdtemp: a new 0700 directory with a random name.
+  const dir = await mkdtemp(join(tmpdir(), 'ficus-sysbox-'))
+  try {
+    for (const command of sysboxInstallCommands(join(dir, SYSBOX_DEB_NAME))) {
+      const r = await deps.runner(command, { inherit: true })
+      if (r.code !== 0) throw new SetupFailure(`${command.join(' ')} failed:\n${r.stderr || r.stdout}`)
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
   }
   const verify = await deps.runner(['docker', 'info', '--format', '{{json .Runtimes}}'])
   if (!verify.stdout.includes('sysbox-runc')) {

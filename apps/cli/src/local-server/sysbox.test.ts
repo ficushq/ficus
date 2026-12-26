@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'bun:test'
+import { existsSync, statSync } from 'fs'
+import { dirname } from 'path'
 import { recordingRunner } from './runner'
 import {
   checkSysboxHost,
@@ -92,14 +94,15 @@ describe('checkSysboxHost', () => {
 
 describe('sysboxInstallCommands', () => {
   it('pins the documented recipe in reviewable order, verifying the deb digest before install', () => {
-    const commands = sysboxInstallCommands()
+    const deb = '/private/sysbox.deb'
+    const commands = sysboxInstallCommands(deb)
     expect(commands[0][0]).toBe('wget')
     expect(commands[0]).toContain(SYSBOX_DEB_URL)
     expect(commands.map((c) => c.join(' '))).toEqual([
-      `wget -O /tmp/sysbox-ce_${SYSBOX_VERSION}-0.linux_amd64.deb ${SYSBOX_DEB_URL}`,
-      `bash -c echo '${SYSBOX_DEB_SHA256}  /tmp/sysbox-ce_${SYSBOX_VERSION}-0.linux_amd64.deb' | sha256sum -c -`,
+      `wget -O ${deb} ${SYSBOX_DEB_URL}`,
+      `bash -c echo '${SYSBOX_DEB_SHA256}  ${deb}' | sha256sum -c -`,
       'sudo apt-get install -y jq',
-      `sudo dpkg -i /tmp/sysbox-ce_${SYSBOX_VERSION}-0.linux_amd64.deb`,
+      `sudo dpkg -i ${deb}`,
     ])
     expect(SYSBOX_DEB_URL).toBe(
       `https://downloads.nestybox.com/sysbox/releases/v${SYSBOX_VERSION}/sysbox-ce_${SYSBOX_VERSION}-0.linux_amd64.deb`
@@ -167,14 +170,25 @@ describe('runSysboxBootstrap', () => {
       ...CONTAINERS,
       'docker info --format': { stdout: '{"sysbox-runc":{"path":"…"}}' },
     })
+    const modes: number[] = []
+    const runner = deps.runner
+    deps.runner = async (command, opts) => {
+      if (command[0] === 'wget' || command[1] === 'dpkg') {
+        modes.push(statSync(dirname(command[0] === 'wget' ? command[2] : command[3])).mode & 0o777)
+      }
+      return runner(command, opts)
+    }
     await runSysboxBootstrap({ yes: true, dryRun: false }, deps)
+    const deb = rec.calls.find((c) => c.command[0] === 'wget')!.command[2]
+    expect(modes).toEqual([0o700, 0o700])
+    expect(existsSync(dirname(deb))).toBe(false)
     expect(rec.calls.map((c) => c.command.join(' '))).toEqual([
       'docker ps -a --format {{.Names}}',
       'docker rm -f ci-postgres ci-ficus',
-      `wget -O /tmp/sysbox-ce_${SYSBOX_VERSION}-0.linux_amd64.deb ${SYSBOX_DEB_URL}`,
-      `bash -c echo '${SYSBOX_DEB_SHA256}  /tmp/sysbox-ce_${SYSBOX_VERSION}-0.linux_amd64.deb' | sha256sum -c -`,
+      `wget -O ${deb} ${SYSBOX_DEB_URL}`,
+      `bash -c echo '${SYSBOX_DEB_SHA256}  ${deb}' | sha256sum -c -`,
       'sudo apt-get install -y jq',
-      `sudo dpkg -i /tmp/sysbox-ce_${SYSBOX_VERSION}-0.linux_amd64.deb`,
+      `sudo dpkg -i ${deb}`,
       'docker info --format {{json .Runtimes}}',
     ])
     expect(lines.join('\n')).toMatch(/sysbox-runc/)
@@ -199,6 +213,8 @@ describe('runSysboxBootstrap', () => {
     })
     await expect(runSysboxBootstrap({ yes: true, dryRun: false }, deps)).rejects.toThrow(/download failed/)
     expect(rec.calls.some((c) => c.command[0] === 'sudo')).toBe(false)
+    const deb = rec.calls.find((c) => c.command[0] === 'wget')!.command[2]
+    expect(existsSync(dirname(deb))).toBe(false)
   })
   it('asks a TTY caller for confirmation and aborts on decline', async () => {
     const { deps, rec } = bootstrapDeps(CONTAINERS)

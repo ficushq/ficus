@@ -158,6 +158,11 @@ fi
 log_info "taking the host lock $(host_migrate_backup_root)/.lock (a run already holding it is waited for)"
 host_migrate_lock
 
+# The run's private directory for staged files, removed on every exit:
+# switch_on_exit, which replaces this trap for a while, removes it too.
+trap toolkit_scratch_cleanup EXIT
+toolkit_scratch_init
+
 ensure_yq
 cfg_load "${CONFIG}"
 if [[ ${REVERT} -eq 1 && $(cfg_get '.source.mode' 'git-ssh') == artifact ]]; then
@@ -652,8 +657,10 @@ switch_on_exit() { # RC
     # To the run's own stdout: a signal trap runs inside whatever redirection
     # the interrupted command had (switch_rebase ... >&2, $(...)).
     if switch_rollback; then printf 'FICUS_RUN_USER=%s\n' "${RESULT_USER}" >&"${SWITCH_STDOUT}"; fi
+    toolkit_scratch_cleanup
     exit "$((rc == 0 ? 1 : rc))"
   fi
+  toolkit_scratch_cleanup
   exit "${rc}"
 }
 # The run's stdout, for the trailer switch_on_exit prints.
@@ -704,8 +711,7 @@ API_USER=$(unit_user "${HL_UNIT_API}")
 WORKER_USER=$(unit_user "${HL_UNIT_WORKER}")
 OLD=$(current_home)
 NEW=$(goal_home "${GOAL}")
-SWITCH_SET=$(mktemp -d)
-trap 'rm -rf -- "${SWITCH_SET}"' EXIT
+SWITCH_SET=$(toolkit_mktemp -d)
 
 # P3: either already there (only the checks run), or exactly where it starts.
 if [[ ${FROM} == "${GOAL}" && ${API_USER} == "${GOAL}" && ${WORKER_USER} == "${GOAL}" ]]; then
@@ -757,11 +763,10 @@ nothing was changed"
 ! as_root systemctl is-active --quiet "${HL_UNIT_BACKUP}.service" ||
   die "${HL_UNIT_BACKUP}.service is running — wait for it to finish; nothing was changed"
 rm -rf -- "${SWITCH_SET}"
-trap - EXIT
 
 log_info "switching from ${START} to ${GOAL}: ${OLD} -> ${NEW}"
 RUN_USER=${START}
 switch_run "${GOAL}" "${START}" "${OLD}" "${NEW}" "${RELEASE}"
-trap - EXIT
+trap toolkit_scratch_cleanup EXIT
 log_info "the services run as ${RESULT_USER}"
 printf 'FICUS_RUN_USER=%s\n' "${RESULT_USER}"

@@ -671,6 +671,34 @@ the machine's shared `/tmp`. `/var/crash`, `/run/screen` and
 The other sandbox runtimes are unaffected: this runtime requires Ubuntu 24.04
 and root, so there is no weaker fallback.
 
+### Files used while provisioning
+
+Root and the SSH admin user keep their temporary files in
+`/var/lib/ficus/provision`, never in `/tmp`, `/var/tmp` or another directory
+every user on the machine can write to. It is owned by root with mode 0710 and
+the admin user's group, so box users cannot enter it. Each run gets its own
+randomly named 0700 directory in it, owned by the user that runs it.
+
+- **Files Core sends** (`bootstrap.sh`, a private archive to restore) go through
+  `buildScratchFileCommand` in `services/machines/provision-scratch.ts`. One SSH
+  command stores the file, checks its sha256, uses it, and removes the directory
+  on every exit. It needs nothing on the machine beforehand, so it works on
+  machines an older Core set up, and `box-provision.sh --restore` still accepts
+  any path an older Core passes.
+- **`bootstrap.sh`** uses `ensure_scratch_dir`, and an EXIT trap removes it.
+- **The setup toolkit** uses `toolkit_mktemp` in `scripts/setup/lib.sh`, and the
+  nightly backup stages in the same place.
+- **After a kill or power loss** a directory can stay behind. The next run
+  of any of these, the nightly backup included, removes anything older than a
+  day.
+- **Old files.** Older Cores used fixed names in `/tmp`. Each `bootstrap.sh` run
+  removes what is at those names without following links, except restore
+  archives newer than an hour, which an older Core may still be using.
+
+`world-writable-paths.test.ts` fails when a privileged script or Core's machine
+code uses a world-writable directory again. Third-party installers (apt, Nix,
+Bun, Playwright) still choose their own temporary names.
+
 ### Box ports: reservation, guard, and busy-port retry
 
 Every box socket and Core's reverse-tunnel callback share the machine's one
