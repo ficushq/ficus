@@ -77,9 +77,7 @@ export function isOwnersAssistantMail(row: FlowMessage): boolean {
 /**
  * SQL condition: the agent named by `agentId` is bound by its flow to a parked started flow, meaning
  * a queued, unpaused stream whose activated flow is not paused and has dispatched at least one attempt.
- * The same shape as `isParkedStartedFlow` for integration deliveries. `OFFSET 0` keeps it a lookup by agent:
- * for a query over many agents Postgres may otherwise read every queued stream instead, and which of the
- * two it picks changes with the statistics.
+ * The same shape as `isParkedStartedFlow` for integration deliveries.
  */
 export function boundToParkedFlowSql(agentId: SQL): SQL {
   return sql`EXISTS (
@@ -92,7 +90,6 @@ export function boundToParkedFlowSql(agentId: SQL): SQL {
       AND parked_run.activated
       AND parked_run.state->>'status' IS DISTINCT FROM 'paused'
       AND parked_run.attempt_agents <> '{}'::jsonb
-    OFFSET 0
   )`
 }
 
@@ -144,6 +141,31 @@ export interface ExecutionTurnRef {
   startedByPersonChat: SQL
   agentId: SQL
   flowContext?: SQL
+  /**
+   * {@link boundToParkedFlowSql} for the agent, already answered by the query. For one that reads many
+   * turns: Postgres answers the condition per turn or from all queued streams, as its statistics suggest.
+   */
+  boundToParkedFlow?: SQL
+}
+
+/**
+ * The agents {@link boundToParkedFlowSql} holds for, as one read. It starts from the queued streams and
+ * looks up everything else by ID (`OFFSET 0`), so it never reads the bindings of finished streams.
+ */
+export function agentsOfParkedFlowsSql(): SQL {
+  return sql`SELECT binding.agent_id AS id
+    FROM work_streams AS stream
+    CROSS JOIN LATERAL (
+      SELECT 1 FROM work_stream_flow_runs AS run
+      WHERE run.work_stream_id = stream.id AND run.activated
+        AND run.state->>'status' IS DISTINCT FROM 'paused'
+        AND run.attempt_agents <> '{}'::jsonb
+      OFFSET 0
+    ) AS flow
+    CROSS JOIN LATERAL (
+      SELECT agent_id FROM workflow_bindings WHERE work_stream_id = stream.id OFFSET 0
+    ) AS binding
+    WHERE stream.status = 'queued' AND stream.pause IS NULL`
 }
 
 /**
@@ -201,7 +223,7 @@ export function heldByParkedStreamSql(execution: ExecutionTurnRef): SQL {
   return sql`(CASE WHEN ${origin}->>'borrowedLegacyAssignment' = 'true' THEN NOT EXISTS (
     SELECT 1 FROM work_streams borrowed_stream WHERE borrowed_stream.id = (${origin}->>'workStreamId')::uuid
       AND borrowed_stream.status = 'active' AND borrowed_stream.pause IS NULL
-  ) ELSE (NOT ${personChatTurnSql(execution)} AND ${boundToParkedFlowSql(execution.agentId)}) END)`
+  ) ELSE (NOT ${personChatTurnSql(execution)} AND ${execution.boundToParkedFlow ?? boundToParkedFlowSql(execution.agentId)}) END)`
 }
 
 /**

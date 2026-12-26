@@ -18,7 +18,7 @@ import {
   type FlowMessage,
   type FlowMessageMetadata,
 } from '../workflows/flow-message'
-import { heldByParkedStreamSql } from '../work-streams/parked-crew'
+import { agentsOfParkedFlowsSql, heldByParkedStreamSql } from '../work-streams/parked-crew'
 import { findOverdueToolCalls } from './overdue-tool-calls'
 import { SnapshotTimeLimit } from './snapshot-time-limit'
 import { stalledWorkBefore, type StalledWork } from './stalled-work'
@@ -232,6 +232,8 @@ export function squadDemandQuery(input: { now: Date }): SQL {
         AND member.agent_id IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM (${borrowedWorkflowActorIdsSql(sql`flow`)}) AS borrowed(agent_id)
           WHERE borrowed.agent_id = member.agent_id::text)
+    ), parked_agents AS MATERIALIZED (
+      ${agentsOfParkedFlowsSql()}
     ), progressing_executions AS (
       -- An actual claimed start gives a bounded grace period. Afterwards only
       -- persisted assistant steps belonging to THIS execution prove progress.
@@ -314,7 +316,7 @@ export function squadDemandQuery(input: { now: Date }): SQL {
         AND (agent.status <> 'dormant' OR execution.wake_eligible)
         AND NOT EXISTS (SELECT 1 FROM paused_agents WHERE id = agent.id)
         -- Pickup holds these for a parked work stream until admission; only a person's chat runs.
-        AND NOT ${heldByParkedStreamSql({ id: sql`execution.id`, startedByPersonChat: sql`execution.started_by_person_chat`, agentId: sql`agent.id` })}
+        AND NOT ${heldByParkedStreamSql({ id: sql`execution.id`, startedByPersonChat: sql`execution.started_by_person_chat`, agentId: sql`agent.id`, boundToParkedFlow: sql`agent.id IN (SELECT id FROM parked_agents)` })}
 
       UNION ALL
 
