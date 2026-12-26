@@ -98,9 +98,12 @@ test('the snapshot reads active work, not the agents, streams and messages a squ
         await tx.execute(sql`INSERT INTO messages (agent_id, role, content, created_at, metadata)
           SELECT pg_temp.fid('agent', n), 'assistant', '', ${then},
             jsonb_build_object('executionId', pg_temp.fid('execution', n)) FROM ${series}`)
-        await tx.execute(sql`INSERT INTO inbox (recipient_type, recipient_id, sender_type, content, read_at, delivered_at, created_at)
+        // A readiness notice is looked up in its stream and the waits of that stream.
+        await tx.execute(sql`INSERT INTO inbox
+          (recipient_type, recipient_id, sender_type, content, read_at, delivered_at, created_at, metadata)
           SELECT 'agent', pg_temp.fid('agent', n)::text, 'system', 'mail', CASE WHEN n > ${ACTIVE} THEN ${then} END,
-            CASE WHEN n > ${ACTIVE} THEN ${then} END, ${then} FROM ${series}`)
+            CASE WHEN n > ${ACTIVE} THEN ${then} END, ${then},
+            jsonb_build_object('source', 'delivery-readiness', 'workStreamId', pg_temp.fid('stream', n)) FROM ${series}`)
         await tx.execute(sql`INSERT INTO slot_waiters (pool_id, owner_agent_id, status, queued_at, ended_at)
           SELECT ${poolId}, pg_temp.fid('agent', n), 'granted', ${then}, ${then} FROM ${series}`)
         await tx.execute(sql`INSERT INTO monitors

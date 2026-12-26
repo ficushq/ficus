@@ -4569,6 +4569,13 @@ test('stale OFF creation preserves its existing paused stream and owner setup, e
     expect(notices[0]!.content).toContain('review requested')
     expect(notices[0]!.content).not.toContain('OLD_FACT')
     expect(notices[0]!.content).not.toContain('NEW_FACT_BODY')
+    // A notice that names no real stream is refused, also inside the transaction of other checks.
+    await db
+      .update(inbox)
+      .set({ metadata: { ...notices[0]!.metadata, workStreamId: 'no such ID' } })
+      .where(eq(inbox.id, notices[0]!.id))
+    expect(await db.transaction((tx) => isCurrentIntegrationNotification(tx, h.managerId, notices[0]!.id))).toBe(false)
+    await db.update(inbox).set({ metadata: notices[0]!.metadata }).where(eq(inbox.id, notices[0]!.id))
     await reconcileUnmatchedOutputs()
     expect((await h.effects()).triggers).toBe(1)
     expect((await h.effects()).streams).toBe(1)

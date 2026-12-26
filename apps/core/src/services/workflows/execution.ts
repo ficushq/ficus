@@ -43,6 +43,7 @@ import {
   canRaiseFlowAttemptLimit,
   mayAttemptRaiseLimit,
 } from './attempt-limit'
+import { flowMessageStreamId, type FlowMessage } from './flow-message'
 import { flowMessage, workStreamBriefDigest } from './handoff-prompt'
 import {
   waitsForAttempt,
@@ -2178,15 +2179,6 @@ export async function deliverFlow(id: string) {
   }
 }
 
-interface FlowMessage {
-  id?: string
-  metadata: unknown
-  recipientId: string | null
-  senderType?: string | null
-  senderId?: string | null
-  idempotencyKey?: string | null
-}
-
 /**
  * Whether this mail may be accepted by its recipient now. `ignoreParked` asks only whether it is still
  * current, leaving out the delivery rule for parked crews: for settling stale arrivals, where being
@@ -2230,7 +2222,6 @@ async function heldForParkedCrew(messages: FlowMessage[], store: DbHandle): Prom
 }
 
 async function streamTakesWork(workStreamId: string, store: DbHandle): Promise<boolean> {
-  if (!z.uuid().safeParse(workStreamId).success) return false
   const [stream] = await store
     .select({ status: workStreams.status, pause: workStreams.pause })
     .from(workStreams)
@@ -2239,18 +2230,8 @@ async function streamTakesWork(workStreamId: string, store: DbHandle): Promise<b
 }
 
 async function isCurrentForItsSource(message: FlowMessage, ignoreParked: boolean, store: DbHandle): Promise<boolean> {
-  const metadata = message.metadata as {
-    source?: string
-    event?: string
-    recoveryId?: string
-    workStreamId?: string
-    attemptId?: number
-    stepId?: string
-    integrationDeliveryId?: string
-    workStreamReadmission?: boolean
-    delivery?: boolean
-    deliveryVersion?: number
-  } | null
+  const metadata = message.metadata
+  const workStreamId = flowMessageStreamId(message)
   if (
     metadata?.source === 'recovery-retry' ||
     metadata?.source === 'recovery-decision' ||
@@ -2267,7 +2248,7 @@ async function isCurrentForItsSource(message: FlowMessage, ignoreParked: boolean
     return isCurrentIntegrationNotification(store, message.recipientId, message.id)
   }
   if (metadata?.source === 'integration-output') {
-    if (!metadata.integrationDeliveryId || !message.id || !message.recipientId) return false
+    if (typeof metadata.integrationDeliveryId !== 'string' || !message.id || !message.recipientId) return false
     const { isCurrentIntegrationDelivery } = await import('../integrations/outputs/runtime')
     return isCurrentIntegrationDelivery(store, metadata.integrationDeliveryId, message.recipientId, message.id)
   }
@@ -2281,7 +2262,7 @@ async function isCurrentForItsSource(message: FlowMessage, ignoreParked: boolean
     return isCurrentDeliveryReadinessMessage(message, store)
   }
   if (metadata?.source === 'work-stream-resume' && metadata.workStreamId)
-    return streamTakesWork(metadata.workStreamId, store)
+    return !!workStreamId && streamTakesWork(workStreamId, store)
   if (metadata?.source === 'agent-question-answer' && message.id && message.recipientId) {
     for (const target of await flowInboxTargets(store, [message.id]))
       if (!(await isCurrentQuestionAttempt(store, target.workStreamId, target.attemptId, message.recipientId)))
@@ -2289,13 +2270,13 @@ async function isCurrentForItsSource(message: FlowMessage, ignoreParked: boolean
   }
   if (metadata?.source === 'workflow-wait-resolution')
     return (
-      !!metadata.workStreamId &&
-      !!metadata.attemptId &&
+      !!workStreamId &&
+      typeof metadata.attemptId === 'number' &&
       !!message.recipientId &&
       // A resolution for the delivery participant stays current while it still owns delivery.
       (metadata.delivery ? isCurrentQuestionAttempt : isCurrentWaitAttempt)(
         store,
-        metadata.workStreamId,
+        workStreamId,
         metadata.attemptId,
         message.recipientId
       )
@@ -2304,9 +2285,9 @@ async function isCurrentForItsSource(message: FlowMessage, ignoreParked: boolean
     (metadata?.source === 'work-stream-continuation' || metadata?.source === 'work-stream-stack') &&
     metadata.attemptId
   ) {
-    if (message.senderType !== 'system' || !metadata.workStreamId || !message.recipientId) return false
+    if (message.senderType !== 'system' || !workStreamId || !message.recipientId) return false
     const { currentRoutingFor } = await import('./current-routing-store')
-    const routing = await currentRoutingFor(metadata.workStreamId, store)
+    const routing = await currentRoutingFor(workStreamId, store)
     const stepMatches = (stepId: string) => metadata.source !== 'work-stream-stack' || metadata.stepId === stepId
     if (metadata.deliveryVersion !== undefined)
       return (
@@ -2334,20 +2315,15 @@ async function isCurrentForItsSource(message: FlowMessage, ignoreParked: boolean
     const { listActiveSlotWaits } = await import('../slots/active-waits')
     if ((await listActiveSlotWaits(store, [message.recipientId])).length) return false
   }
-  if (
-    metadata.workStreamId &&
-    metadata.attemptId &&
-    (await waitsForAttempt(store, metadata.workStreamId, metadata.attemptId)).length > 0
-  )
-    return false
-  if (!metadata.workStreamId) return false
-  const run = await getFlow(metadata.workStreamId, store)
+  if (!workStreamId || typeof metadata.attemptId !== 'number') return false
+  if ((await waitsForAttempt(store, workStreamId, metadata.attemptId)).length > 0) return false
+  const run = await getFlow(workStreamId, store)
   return !!(
     run?.activated &&
     run.state.status === 'running' &&
     activeWorkflowAttempts(run.state).some((attempt) => attempt.id === metadata.attemptId) &&
     run.attemptAgents[String(metadata.attemptId)] === message.recipientId &&
-    (await streamTakesWork(metadata.workStreamId, store))
+    (await streamTakesWork(workStreamId, store))
   )
 }
 

@@ -1170,7 +1170,16 @@ export async function recoveryContinuationIsCurrent(
   agentId: string,
   { authorityOnly = false }: { authorityOnly?: boolean } = {}
 ): Promise<boolean> {
-  const [message] = await dbx.select().from(inbox).where(eq(inbox.id, messageId))
+  const [message] = await dbx
+    .select({
+      senderType: inbox.senderType,
+      recipientType: inbox.recipientType,
+      recipientId: inbox.recipientId,
+      idempotencyKey: inbox.idempotencyKey,
+      metadata: inbox.metadata,
+    })
+    .from(inbox)
+    .where(eq(inbox.id, messageId))
   const id = message?.metadata?.recoveryId
   const automatic = message?.metadata?.retryVersion !== undefined
   const version = automatic ? message?.metadata?.retryVersion : message?.metadata?.decisionVersion

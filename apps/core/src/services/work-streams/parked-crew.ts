@@ -25,6 +25,7 @@ import {
 } from '../execution/agent-admission'
 import { ACTIVE_EXECUTION_STATUSES } from '../execution/status'
 import { ASSISTANT_FOR_PERSON_KEY, ASSISTANT_MESSAGE_KEY_PREFIX } from '../assistant-mail-mark'
+import type { FlowMessage } from '../workflows/flow-message'
 import { retireScopedWakeMessages, scopedWakeContext, scopedWakeGate } from './scoped-wake'
 
 /**
@@ -62,13 +63,8 @@ type DbHandle = DbTx | typeof db
  * supplies is always stored under `inbox-send:`), or a delegate working a task the Assistant handed
  * it (`agent`, marked by the inbox route when it accepted the mail).
  */
-export function isOwnersAssistantMail(row: {
-  senderType?: string | null
-  senderId?: string | null
-  idempotencyKey?: string | null
-  metadata?: unknown
-}): boolean {
-  if ((row.metadata as Record<string, unknown> | null | undefined)?.[ASSISTANT_FOR_PERSON_KEY] !== true) return false
+export function isOwnersAssistantMail(row: FlowMessage): boolean {
+  if (row.metadata?.[ASSISTANT_FOR_PERSON_KEY] !== true) return false
   if (row.senderType === 'agent') return true
   if (row.senderType === 'voice_assistant') return parseAssistantInboxConversationId(row.senderId) !== null
   return (

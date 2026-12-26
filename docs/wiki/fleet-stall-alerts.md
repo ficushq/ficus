@@ -10,6 +10,10 @@ Two parts still depend on more than open work: undelivered mail to terminated ag
 
 Whether an undelivered message may be delivered now is decided by the same rules that delivery uses (`currentFlowMessages` in `workflows/execution.ts`). The rule for parked crews applies to all mail and is read for all recipients of a squad in one statement. Ordinary mail needs nothing else. Mail with a rule of its own, such as workflow assignments, answers and integration events, is then checked message by message.
 
+The check does not load whole messages, only the fields those rules read. `workflows/flow-message.ts` lists them, the rules' argument type is made from that list, and the query is built from it too, so a rule that reads another field does not compile until the field is listed. `message-rules.test.ts` compares both answers on the stored row for every message source; add a case there for a new source. All of a squad's messages are checked in one transaction, in which a single failed statement would end the whole round, so a rule must check that a stored value is an ID before it compares an ID column with it. A message with such a value is not current.
+
+An old message can become deliverable long after it was sent, because a wait closed or its stream was admitted. Messages whose rule holds them for that reason (assignments, continuation, dependency, recovery and delivery notices) are measured from that moment, not from when they were sent.
+
 All reads of one check share a limit of 10 seconds (`snapshot-time-limit.ts`), including these delivery checks and the wait for a pool connection. Each statement gets only the time that is still left, and Postgres ends it itself, so the connection is free again. The round then skips the stall check and logs `Squad stall check skipped this round`. No incident is opened, updated or resolved from a missing snapshot, and stall alerts that are already due wait for the next complete check, because the stall may be over. Provider, sandbox and slot alerts continue as usual.
 
 ## Foreground progress and the demand clock

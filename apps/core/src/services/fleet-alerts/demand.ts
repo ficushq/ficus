@@ -5,12 +5,19 @@ import {
   LIVE_AGENT_STATUSES,
 } from '@ficus/shared'
 import { sql, type SQL } from 'drizzle-orm'
+import { inbox } from '../../db/schema'
 import { isInboxMessageWakeEligible } from '../../entities/InboxMessage'
 import { liveMonitorCondition } from '../monitors/live-monitors'
 import { getStreamDemandClocks, type StreamDemandRoute } from './scoped-progress'
 import { awaitsCodeHostDelivery } from '../workflows/delivery-state'
 import { borrowedWorkflowActorIdsSql, currentWorkflowActorIdsSql } from '../workflows/membership-sql'
 import { currentWorkStreamRouting } from '../workflows/current-routing'
+import {
+  FLOW_MESSAGE_FIELDS,
+  FLOW_MESSAGE_METADATA_FIELDS,
+  type FlowMessage,
+  type FlowMessageMetadata,
+} from '../workflows/flow-message'
 import { heldByParkedStreamSql } from '../work-streams/parked-crew'
 import { findOverdueToolCalls } from './overdue-tool-calls'
 import { SnapshotTimeLimit } from './snapshot-time-limit'
@@ -129,11 +136,11 @@ export function hasRunnableStreamDemand(stream: StreamDemand): boolean {
   return runnableStreamRoutes(stream).length > 0
 }
 
-interface InboxDemand {
+interface InboxDemand extends FlowMessage {
   id: string
   recipientId: string
   senderType: InboxMessageSenderType
-  metadata: Record<string, unknown>
+  metadata: FlowMessageMetadata & { wakeEligible?: unknown }
   createdAt: string
   agentStatus: string
   readyAt?: string
@@ -156,6 +163,27 @@ function uuidOrNullSql(text: SQL): SQL {
   return sql`(CASE WHEN ${text} ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
     THEN (${text})::uuid END)`
 }
+
+/**
+ * What the delivery rules read of the undelivered row `message` ({@link FlowMessage}), and whether it wakes
+ * a dormant agent. A metadata field the row does not have stays absent, because the rules tell that from a
+ * stored null. Never the content.
+ */
+const flowMessageSql = sql`jsonb_build_object(${sql.join(
+  FLOW_MESSAGE_FIELDS.map((field) => sql`${sql.raw(`'${field}'`)}, message.${sql.identifier(inbox[field].name)}`),
+  sql`, `
+)}, 'metadata', COALESCE((
+  SELECT jsonb_object_agg(field.key, field.value)
+  FROM jsonb_each(CASE WHEN jsonb_typeof(message.metadata) = 'object' THEN message.metadata END) AS field
+  WHERE field.key IN (${sql.join(
+    [...FLOW_MESSAGE_METADATA_FIELDS, 'wakeEligible'].map((field) => sql.raw(`'${field}'`)),
+    sql`, `
+  )})), '{}'::jsonb))`
+
+/** Whether the delivery rule of the undelivered row `message` holds it while its stream or attempt has an open wait. */
+const heldByWaitSql = sql`(message.metadata->>'source'
+    IN ('workflow', 'work-stream-continuation', 'work-stream-stack', 'delivery-readiness')
+  OR (message.metadata->>'source' = 'workflow-wait-resolution' AND message.metadata->>'recoveryId' IS NOT NULL))`
 
 /**
  * The base read of the snapshot. It runs every minute, so its work must follow the active streams and
@@ -428,21 +456,23 @@ export function squadDemandQuery(input: { now: Date }): SQL {
       LEFT JOIN stream_crews AS crew ON crew.stream_id = stream.id
       GROUP BY stream.squad_id
     ), squad_messages AS (
-      SELECT message.squad_id, jsonb_agg(jsonb_build_object('id', message.id, 'recipientId', message.recipient_id,
-        'senderType', message.sender_type, 'metadata', jsonb_build_object(
-          'source', message.metadata->'source', 'wakeEligible', message.metadata->'wakeEligible',
-          'workStreamId', message.metadata->'workStreamId', 'attemptId', message.metadata->'attemptId',
-          'integrationDeliveryId', message.metadata->'integrationDeliveryId', 'questionId', message.metadata->'questionId'),
+      SELECT message.squad_id, jsonb_agg(${flowMessageSql} || jsonb_build_object(
         'createdAt', message.created_at, 'readyAt', GREATEST(
           ${slotReadyAt(sql`message.recipient_id::uuid`)},
-          -- Only workflow assignments are held by attempt input waits. An
-          -- old undelivered assignment becomes newly executable at closure;
-          -- independent mail and answer/control delivery never borrow this clock.
-          CASE WHEN message.metadata->>'source' = 'workflow' THEN (
+          -- Old mail that a wait or a parked stream held back becomes newly executable
+          -- when that ends. Independent mail and answer/control delivery never borrow
+          -- these clocks. Any wait of the stream holds a readiness notice.
+          CASE WHEN ${heldByWaitSql} THEN (
             SELECT MAX(wait.closed_at) FROM work_stream_waits AS wait
             WHERE wait.work_stream_id = ${uuidOrNullSql(sql`message.metadata->>'workStreamId'`)}
-              AND (wait.flow_attempt_id IS NULL OR wait.flow_attempt_id::text = message.metadata->>'attemptId')
+              AND (wait.flow_attempt_id IS NULL OR wait.flow_attempt_id::text = message.metadata->>'attemptId'
+                OR message.metadata->>'source' = 'delivery-readiness')
               AND wait.closed_at <= ${now}::timestamptz
+          ) END,
+          CASE WHEN ${heldByWaitSql} OR message.metadata->>'source' IN ('merge-review-approval', 'merge-finish') THEN (
+            SELECT stream.last_admitted_at FROM work_streams AS stream
+            WHERE stream.id = ${uuidOrNullSql(sql`message.metadata->>'workStreamId'`)}
+              AND stream.last_admitted_at <= ${now}::timestamptz
           ) END),
         'agentStatus', message.agent_status)) AS messages
       FROM eligible_inbox AS message
