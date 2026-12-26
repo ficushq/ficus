@@ -2482,9 +2482,10 @@ for home in "$root"/home/box_*; do
   # Written by root when box-provision.sh set this box up with the current layout.
   proof="$root/var/lib/ficus/box-tmp/$name/layout"
   if [ -f "$proof" ] && [ ! -L "$proof" ]; then continue; fi
-  # Every provision before the rename left this root-owned limits file, and only
-  # a provision after it (or a removal) deletes it: such a box still needs the
-  # migration, and so does its machine.
+  # Every provision before the rename left this root-owned limits file. The
+  # release that migrated boxes deleted it, and so does a removal. A provision
+  # today leaves it, but writes the record above. Without that record, the box
+  # still counts as not migrated, and so does its machine.
   account=$(getent passwd "$name") || {
     rc=$?
     [ "$rc" = 2 ] || exit "$rc"
