@@ -64,6 +64,7 @@
     "./testDbUp": "./src/testDbUp.ts",
     "./integration-wrapper-path": "./src/integration-wrapper-path.ts",
     "./restart-context": "./src/restart-context.ts",
+    "./bash-heartbeat": "./src/bash-heartbeat.ts",
     "./identity": "./src/identity.ts",
     "./env-naming": "./src/env-naming.ts",
     "./box-user": "./src/box-user.ts",

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, mock } from 'bun:test'
+import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test'
 import { chmodSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, realpathSync } from 'fs'
 import { join } from 'path'
 import { spawn } from 'node:child_process'
@@ -826,8 +826,9 @@ describe('handleBash', () => {
       activateDevbox: false,
     })
     const reader = resp.body!.getReader()
-    const first = await reader.read()
-    const event = JSON.parse(new TextDecoder().decode(first.value).split('data: ')[1])
+    let text = ''
+    while (!text.includes('data: ')) text += new TextDecoder().decode((await reader.read()).value)
+    const event = JSON.parse(text.split('data: ')[1]!)
     const pid = event.invocation.pid as number
     await reader.cancel('transport-loss')
     expect(() => process.kill(pid, 0)).toThrow()
@@ -964,6 +965,80 @@ describe('buildPreamble workload deprioritization', () => {
     expect(preamble).toContain('[ -w /proc/$$/oom_score_adj ] && echo 500 >/proc/$$/oom_score_adj 2>/dev/null || true')
     // env sourcing still present and AFTER the deprioritization
     expect(preamble.indexOf('renice 19')).toBeLessThan(preamble.indexOf('set -a'))
+  })
+})
+
+describe('the heartbeat of a bash stream', () => {
+  const heartbeats = (text: string) => text.split('\n').filter((line) => line === ': heartbeat 20').length
+  const quiet = (command: string) => ({ command, cwd: testDir, sourceEnv: false, activateDevbox: false })
+
+  it('is sent at once and keeps coming while the command prints nothing', async () => {
+    const text = await handleBash(quiet('sleep 0.5'), undefined, { heartbeatIntervalMs: 20 }).text()
+    expect(text.startsWith(': heartbeat 20\n\n')).toBe(true)
+    expect(heartbeats(text)).toBeGreaterThan(3)
+    expect(text.trimEnd().endsWith('data: {"exitCode":0}')).toBe(true)
+  })
+
+  it('waiting unread does not look like a caller that left', async () => {
+    const docker = Promise.withResolvers<boolean>()
+    const decisions: string[] = []
+    const response = handleBash(quiet('true || docker ps'), undefined, {
+      heartbeatIntervalMs: 20,
+      waitForDockerReady: () => docker.promise,
+      onSpawnDecision: (decision) => decisions.push(decision),
+    })
+    docker.resolve(true)
+    // Nothing reads the stream until the command has been admitted.
+    while (decisions.length === 0) await Bun.sleep(1)
+    expect(decisions).toEqual(['spawn'])
+    expect(collectOutput(await consumeSSE(response)).exitCode).toBe(0)
+  })
+
+  it('does not hide a caller whose connection closed before the command started', async () => {
+    const docker = Promise.withResolvers<boolean>()
+    const noticed = Promise.withResolvers<void>()
+    const decided = Promise.withResolvers<string>()
+    const server = Bun.serve({
+      port: 0,
+      fetch: () =>
+        handleBash(quiet('docker ps'), undefined, {
+          heartbeatIntervalMs: 20,
+          waitForDockerReady: () => docker.promise,
+          onAdmissionFenced: noticed.resolve,
+          onSpawnDecision: decided.resolve,
+        }),
+    })
+    try {
+      const caller = new AbortController()
+      const response = await fetch(server.url, { method: 'POST', signal: caller.signal })
+      await response.body!.getReader().read()
+      caller.abort()
+      await noticed.promise
+      docker.resolve(true)
+      expect(await decided.promise).toBe('cancelled')
+    } finally {
+      server.stop(true)
+    }
+  })
+
+  it('ends with the stream, by exit or by a caller that leaves', async () => {
+    const clear = spyOn(globalThis, 'clearInterval')
+    const start = spyOn(globalThis, 'setInterval')
+    try {
+      const stopped = () => clear.mock.calls.some(([timer]) => timer === start.mock.results[0]!.value)
+      await handleBash(quiet('true'), undefined, { heartbeatIntervalMs: 60_000 }).text()
+      expect(stopped()).toBe(true)
+      start.mockClear()
+      clear.mockClear()
+      const reader = handleBash(quiet('sleep 30'), undefined, { heartbeatIntervalMs: 60_000 }).body!.getReader()
+      await reader.read()
+      expect(stopped()).toBe(false)
+      await reader.cancel()
+      expect(stopped()).toBe(true)
+    } finally {
+      start.mockRestore()
+      clear.mockRestore()
+    }
   })
 })
 
