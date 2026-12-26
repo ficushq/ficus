@@ -293,7 +293,7 @@ ensure_system_bun_node() { # RUN_USER SOURCE_BUN
   local run_user=$1 source_bun=$2
   local system_bin=${FICUS_SYSTEM_BIN_DIR:-/usr/local/bin}
   local system_bun="${system_bin}/bun" system_node="${system_bin}/node"
-  local run_home smoke output
+  local run_home ids smoke_dir output
 
   [[ -x ${source_bun} ]] || die "bun source is not executable: ${source_bun}"
   run_home=$(managed_user_home "${run_user}") || die "could not resolve home for ${run_user}"
@@ -313,18 +313,21 @@ ensure_system_bun_node() { # RUN_USER SOURCE_BUN
     PATH="${system_bin}:/usr/bin:/bin" test -x "${system_node}" ||
     die "managed Node runtime is not executable by ${run_user}"
 
-  # The run user has to execute it, so it sits next to the closed directory, in
-  # a parent only root can write to.
-  as_root install -d -m 0755 -o root -g root "${PROVISION_SCRATCH_ROOT%/*}"
-  smoke=$(as_root mktemp "${PROVISION_SCRATCH_ROOT%/*}/node-smoke.XXXXXXXX")
-  printf '#!/usr/bin/env node\nconsole.log("stable-node-ok")\n' | as_root tee "${smoke}" >/dev/null
-  as_root chmod 0755 "${smoke}"
+  # The run user writes and runs the script itself, in a private directory made
+  # for it like any other (see PROVISION_SCRATCH_PROGRAM), so /var/lib/ficus
+  # never has to be readable and root writes nothing where that user can.
+  ids=$(getent passwd "${run_user}" | awk -F: 'NR == 1 { print $3, $4 }')
+  smoke_dir=$(as_root sh -c "${PROVISION_SCRATCH_PROGRAM}" sh "${PROVISION_SCRATCH_ROOT}" "${ids% *}" "${ids#* }") ||
+    die "could not create a private directory under ${PROVISION_SCRATCH_ROOT}"
+  # shellcheck disable=SC2016 # expanded by the inner shell
   output=$(as_root runuser -u "${run_user}" -- env -i \
-    HOME="${run_home}" PATH="${system_bin}:/usr/bin:/bin" "${smoke}") || {
-    as_root rm -f "${smoke}"
+    HOME="${run_home}" PATH="${system_bin}:/usr/bin:/bin" sh -c \
+    'printf "#!/usr/bin/env node\nconsole.log(\"stable-node-ok\")\n" >"$1" && chmod 0700 "$1" && "$1"' \
+    sh "${smoke_dir}/node-smoke") || {
+    as_root rm -rf -- "${smoke_dir}"
     die "managed Node runtime is not executable by ${run_user}"
   }
-  as_root rm -f "${smoke}"
+  as_root rm -rf -- "${smoke_dir}"
   [[ ${output} == stable-node-ok ]] ||
     die "managed Node runtime smoke test returned unexpected output for ${run_user}"
 }

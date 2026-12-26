@@ -6001,6 +6001,7 @@ if [[ ${FICUS_TEST_ROOT_INSTALL} -eq 1 ]]; then
   sbn_result=$(
     (
       FICUS_SYSTEM_BIN_DIR="${SBN_SYS}"
+      PROVISION_SCRATCH_ROOT="${SBN_TMP}/ficus/provision"
       as_root() { "$@"; }
       getent() { [[ $1 == passwd && $2 == ficus-runner ]] && printf 'ficus-runner:x:1:1::%s:/bin/false\n' "${SBN_TMP}/runner-home"; }
       runuser() {
@@ -6034,6 +6035,7 @@ if [[ ${FICUS_TEST_ROOT_INSTALL} -eq 1 ]]; then
   sbn_mode_repaired=$(
     (
       FICUS_SYSTEM_BIN_DIR="${SBN_SYS}"
+      PROVISION_SCRATCH_ROOT="${SBN_TMP}/ficus/provision"
       as_root() { "$@"; }
       getent() { printf 'ficus-runner:x:1:1::%s:/bin/false\n' "${SBN_TMP}/runner-home"; }
       runuser() { shift 3; "$@"; }
@@ -6042,6 +6044,24 @@ if [[ ${FICUS_TEST_ROOT_INSTALL} -eq 1 ]]; then
     ) 2>/dev/null
   )
   expect_eq 'ensure_system_bun_node repairs metadata even when Bun bytes already match' "${sbn_mode_repaired}" '755'
+
+  # The Node check runs as another user, on a host whose /var/lib/ficus is strict.
+  if [[ ${EUID} -eq 0 ]]; then
+    chmod 711 "${SBN_TMP}"
+    install -d -m 0700 "${SBN_TMP}/strict"
+    sbn_strict=$(
+      (
+        FICUS_SYSTEM_BIN_DIR="${SBN_SYS}"
+        PROVISION_SCRATCH_ROOT="${SBN_TMP}/strict/provision"
+        as_root() { "$@"; }
+        getent() { printf 'ficus-runner:x:64001:64001::%s:/bin/false\n' "${SBN_TMP}/runner-home"; }
+        runuser() { shift 3; setpriv --reuid=64001 --regid=64001 --clear-groups -- "$@"; }
+        ensure_system_bun_node ficus-runner "${SBN_SOURCE}"
+        printf '%s %s' "$(stat -c %a "${SBN_TMP}/strict")" "$(find "${SBN_TMP}/strict" -mindepth 2 | wc -l)"
+      ) 2>/dev/null
+    ) || true
+    expect_eq 'ensure_system_bun_node: a strict parent does not become readable, and nothing is left' "${sbn_strict}" '711 0'
+  fi
 
   SBN_BAD="${SBN_TMP}/bad-bun"
   printf bad >"${SBN_BAD}"
