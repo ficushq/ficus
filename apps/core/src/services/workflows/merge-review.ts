@@ -26,6 +26,7 @@ import { ensureReviewChanges, readStreamGitTarget } from '../work-streams/review
 import { resolveReviewHead } from '../work-streams/review-changes'
 import { closeOpenWaits, listOpenWaits, type DbHandle } from '../work-streams/waits'
 import { WorkflowError } from './catalog'
+import { flowMessageStreamId, type FlowMessage } from './flow-message'
 import { isWorkflowReviewer, workflowGateFallbackFor } from './reviewers'
 import { flowWaitReference } from './wait-policy'
 
@@ -395,18 +396,12 @@ export async function deliverMergeApprovalWake(stream: Pick<Stream, 'id' | 'stat
  * completion-ready at the same version, the approval it announces is current, and the recipient is
  * still the delivery participant.
  */
-export async function isCurrentMergeApprovalMessage(
-  message: { metadata: unknown; recipientId: string | null },
-  store: DbHandle = db
-) {
-  const metadata = message.metadata as { workStreamId?: unknown; waitId?: unknown; flowVersion?: unknown } | null
-  if (typeof metadata?.workStreamId !== 'string' || typeof metadata.waitId !== 'string' || !message.recipientId)
-    return false
-  const [stream] = await store.select().from(workStreams).where(eq(workStreams.id, metadata.workStreamId))
-  const [run] = await store
-    .select()
-    .from(workStreamFlowRuns)
-    .where(eq(workStreamFlowRuns.workStreamId, metadata.workStreamId))
+export async function isCurrentMergeApprovalMessage(message: FlowMessage, store: DbHandle = db) {
+  const { metadata } = message
+  const workStreamId = flowMessageStreamId(message)
+  if (!workStreamId || typeof metadata?.waitId !== 'string' || !message.recipientId) return false
+  const [stream] = await store.select().from(workStreams).where(eq(workStreams.id, workStreamId))
+  const [run] = await store.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, workStreamId))
   if (!stream || !run?.activated || stream.status !== 'active' || stream.pause) return false
   if (run.state.status !== 'completion-ready' || run.version !== metadata.flowVersion) return false
   const approval = await currentMergeApproval(store, stream.id)

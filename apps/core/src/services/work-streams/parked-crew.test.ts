@@ -4,7 +4,7 @@
 import { afterAll, beforeAll, beforeEach, expect, spyOn, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { Hono } from 'hono'
-import { and, asc, eq, inArray, like, sql } from 'drizzle-orm'
+import { and, asc, eq, inArray, like, sql, type SQL } from 'drizzle-orm'
 import {
   SYSTEM_RECIPIENT_ID,
   workflowDefinitionSchema,
@@ -58,6 +58,8 @@ import {
 import { promoteEligibleQueuedStreams } from './admission'
 import { listPendingArrivals } from './arrivals'
 import {
+  agentsOfParkedFlowsSql,
+  boundToParkedFlowSql,
   checkParkedExecutionInvariant,
   executionHeldByParkedStream,
   restoreStrandedSetAsideExecutions,
@@ -927,6 +929,34 @@ test('only the Assistant’s own mail gets through: an agent, a workspace voice 
     const [row] = await db.select().from(inbox).where(eq(inbox.id, message.id))
     expect(row!.deliveredAt).toBeNull()
   }
+})
+
+test('the agents of all parked flows are those the rule for one agent holds for', async () => {
+  const { id, agentId } = await parkedStream()
+  const states: Array<[SQL, boolean]> = [
+    [sql`SELECT 1`, true],
+    [sql`UPDATE work_streams SET status = 'active' WHERE id = ${id}`, false],
+    [sql`UPDATE work_streams SET pause = '{}' WHERE id = ${id}`, false],
+    [sql`UPDATE work_stream_flow_runs SET activated = false WHERE work_stream_id = ${id}`, false],
+    [sql`UPDATE work_stream_flow_runs SET attempt_agents = '{}' WHERE work_stream_id = ${id}`, false],
+    [
+      sql`UPDATE work_stream_flow_runs SET state = jsonb_set(state, '{status}', '"paused"') WHERE work_stream_id = ${id}`,
+      false,
+    ],
+  ]
+  const rollback = new Error('rollback')
+  for (const [change, parked] of states)
+    await db
+      .transaction(async (tx) => {
+        await tx.execute(change)
+        const [row] = await tx.execute(sql`SELECT ${boundToParkedFlowSql(sql`${agentId}::uuid`)} AS one,
+          ${agentId}::uuid IN (${agentsOfParkedFlowsSql()}) AS all`)
+        expect(row).toEqual({ one: parked, all: parked })
+        throw rollback
+      })
+      .catch((error) => {
+        if (error !== rollback) throw error
+      })
 })
 
 test('many messages are checked together with the same result as one by one, inside one transaction', async () => {

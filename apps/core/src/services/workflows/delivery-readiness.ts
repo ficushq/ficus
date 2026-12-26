@@ -28,6 +28,7 @@ import {
   type DeliveryEvent,
 } from './delivery-state'
 import { settledPrimaryKey } from './delivery-passes'
+import { flowMessageStreamId, type FlowMessage, type FlowMessageMetadata } from './flow-message'
 
 /**
  * Delivery readiness wake.
@@ -453,34 +454,31 @@ export async function wakeDeliveryParticipantIfReady(
 }
 
 /** Rechecked when the inbox delivers the wake: still the same flow version, recipient and an actionable state. */
-export async function isCurrentDeliveryReadinessMessage(
-  message: { metadata: unknown; recipientId: string | null },
-  store: DbHandle = db
-): Promise<boolean> {
-  const metadata = message.metadata as { workStreamId?: unknown; flowVersion?: unknown; reason?: unknown } | null
-  if (typeof metadata?.workStreamId !== 'string' || typeof metadata.flowVersion !== 'number' || !message.recipientId)
-    return false
+export async function isCurrentDeliveryReadinessMessage(message: FlowMessage, store: DbHandle = db): Promise<boolean> {
+  const { metadata } = message
+  const workStreamId = flowMessageStreamId(message)
+  if (!workStreamId || typeof metadata?.flowVersion !== 'number' || !message.recipientId) return false
   try {
-    const flow = await loadFlowState(metadata.workStreamId, store)
+    const flow = await loadFlowState(workStreamId, store)
     if (metadata.reason === 'merged') {
       // Superseded once the flow moved on (finished, reworked) or the merge evidence changed.
       if (!flow || (await mayWake(flow, metadata.flowVersion, true, store)) !== message.recipientId) return false
-      const merged = currentMissedMerge(await loadEvidence(metadata.workStreamId, store))
+      const merged = currentMissedMerge(await loadEvidence(workStreamId, store))
       return (
         !!merged &&
         merged.version === metadata.flowVersion &&
-        deliveryMergedKey(metadata.workStreamId, merged.version, merged.pullRequests) ===
-          deliveryMergedKey(metadata.workStreamId, metadata.flowVersion, mergedPullRequests(message.metadata))
+        deliveryMergedKey(workStreamId, merged.version, merged.pullRequests) ===
+          deliveryMergedKey(workStreamId, metadata.flowVersion, mergedPullRequests(metadata))
       )
     }
     if (!flow || (await mayWake(flow, metadata.flowVersion, false, store)) !== message.recipientId) return false
     // A newer head (or lost readiness) supersedes the queued notice; its own wake, if any, follows.
-    const readiness = currentReadiness(await loadEvidence(metadata.workStreamId, store))
+    const readiness = currentReadiness(await loadEvidence(workStreamId, store))
     return (
       !!readiness &&
       readiness.version === metadata.flowVersion &&
-      deliveryReadinessKey(metadata.workStreamId, readiness.version, readiness.pullRequests) ===
-        deliveryReadinessKey(metadata.workStreamId, metadata.flowVersion, readyHeads(message.metadata))
+      deliveryReadinessKey(workStreamId, readiness.version, readiness.pullRequests) ===
+        deliveryReadinessKey(workStreamId, metadata.flowVersion, readyHeads(metadata))
     )
   } catch (error) {
     // A failed read has already ended the caller's transaction, so only its owner can settle this.
@@ -490,8 +488,7 @@ export async function isCurrentDeliveryReadinessMessage(
 }
 
 /** The pull requests a stored missed-merge wake was sent for. */
-function mergedPullRequests(metadata: unknown): MergedDeliveryPullRequest[] {
-  const stored = (metadata as { pullRequests?: unknown } | null)?.pullRequests
+function mergedPullRequests({ pullRequests: stored }: FlowMessageMetadata): MergedDeliveryPullRequest[] {
   if (!Array.isArray(stored)) return []
   return stored.flatMap((pr) =>
     pr && typeof pr.repository === 'string' && typeof pr.number === 'number'
@@ -501,8 +498,7 @@ function mergedPullRequests(metadata: unknown): MergedDeliveryPullRequest[] {
 }
 
 /** The pull request heads a stored wake was sent for. */
-function readyHeads(metadata: unknown): ReadyDeliveryPullRequest[] {
-  const stored = (metadata as { pullRequests?: unknown } | null)?.pullRequests
+function readyHeads({ pullRequests: stored }: FlowMessageMetadata): ReadyDeliveryPullRequest[] {
   if (!Array.isArray(stored)) return []
   return stored.flatMap((pr) =>
     pr && typeof pr.repository === 'string' && typeof pr.number === 'number' && typeof pr.headSha === 'string'
