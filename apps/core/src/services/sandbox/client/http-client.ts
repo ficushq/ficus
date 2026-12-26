@@ -14,6 +14,9 @@ import { EventEmitter } from 'events'
 import { randomUUID } from 'node:crypto'
 import type { SandboxPressure, SandboxProcesses, SandboxProcessSignal, SandboxRuntimeHealth } from '@ficus/shared'
 import type { ConfinedEntry, ConfinedWriteStatus } from '@ficus/shared/confined-fs'
+import { parseBashHeartbeat } from '@ficus/shared/bash-heartbeat'
+import { normalizeBashTimeoutSeconds } from '../../../lib/bash-contract'
+import { SILENCE_CHECKS, SilenceWatch } from './silence-watch'
 
 export type SandboxTransportKind = 'connection_refused' | 'connection_reset' | 'timeout' | 'network' | 'socket_closed'
 
@@ -483,6 +486,20 @@ export interface ClientDuplexStream<TWrite, TRead> extends EventEmitter {
  *  legitimately outlive the default 30s unary timeout. */
 const UPLOAD_TIMEOUT_MS = 5 * 60 * 1000
 
+/**
+ * How long a `/bash` connection may say nothing before the first heartbeat, or on a
+ * box server that sends none. There, silence cannot be told from a dead connection,
+ * so a command with a time limit gets all of it (the box must answer by then, and
+ * the tool's own deadline comes first), and one without gets five minutes.
+ */
+const BASH_SILENCE_MARGIN_MS = 2 * 60 * 1000
+const UNLIMITED_BASH_SILENCE_MS = 5 * 60 * 1000
+
+function bashSilenceLimitMs(timeoutSeconds: number | undefined): number {
+  if (timeoutSeconds === undefined) return UNLIMITED_BASH_SILENCE_MS
+  return normalizeBashTimeoutSeconds(timeoutSeconds) * 1000 + BASH_SILENCE_MARGIN_MS
+}
+
 /** Error bodies of `/download` are small JSON; never read more than this. */
 const DOWNLOAD_ERROR_BODY_MAX_BYTES = 16 * 1024
 
@@ -603,13 +620,19 @@ export class SandboxClient {
 
     const run = async () => {
       let terminalObserved = false
+      const silence = new SilenceWatch(bashSilenceLimitMs(request.timeoutSeconds), () =>
+        ac.abort(new DOMException('Sandbox bash connection timed out: nothing arrived', 'TimeoutError'))
+      )
       try {
         const resp = await this.requestFetch(`${this.baseUrl}/bash`, {
           method: 'POST',
           headers: { 'content-type': 'application/json', ...this.authHeaders },
           body: JSON.stringify({ ...request, invocationId }),
           signal: ac.signal,
-        })
+          // Bun ends a response after 300 seconds without a byte, which cut off
+          // every quiet command. `silence` watches this connection instead.
+          timeout: false,
+        } as RequestInit)
 
         if (!resp.ok || !resp.body) {
           const text = await resp.text()
@@ -625,6 +648,7 @@ export class SandboxClient {
           const { done, value } = await reader.read()
           if (done) break
 
+          silence.heard()
           buffer += decoder.decode(value, { stream: true })
           const lines = buffer.split('\n')
           buffer = lines.pop() || ''
@@ -634,6 +658,9 @@ export class SandboxClient {
               const data = JSON.parse(line.slice(6)) as BashResponse
               if (typeof data.exitCode === 'number') terminalObserved = true
               emitter.emit('data', data)
+            } else {
+              const heartbeatMs = parseBashHeartbeat(line)
+              if (heartbeatMs !== undefined) silence.setLimit(heartbeatMs * SILENCE_CHECKS)
             }
           }
         }
@@ -651,6 +678,7 @@ export class SandboxClient {
           )
         }
       } finally {
+        silence.stop()
         this.abortControllers.delete(ac)
         // `end` remains a lifecycle notification, never proof of success.
         emitter.emit('end')

@@ -715,9 +715,24 @@ The current repository has these distinct lifetime controls:
   [squad stall alert](fleet-stall-alerts.md#stuck-tool-calls).
 - `SandboxClient.bash` uses an explicit cancellation signal, not its unary RPC
   deadline (normally 30 seconds). It incrementally decodes SSE lines and requires a
-  terminal numeric exit code. It has no application-level output-idle timer and
-  requires no heartbeat to keep a silent reader alive. EOF, stream reset or an
-  unexpected reader timeout without that terminal frame is an unknown outcome.
+  terminal numeric exit code. EOF, stream reset or a reader timeout without that
+  terminal frame is an unknown outcome.
+- A quiet command keeps its connection for its whole limit. Bun's `fetch` ends a
+  response after 300 seconds without a byte, so `/bash` requests switch that limit off
+  (`timeout: false`) and two things replace it:
+  - The box server sends a heartbeat, an SSE comment line, when the stream opens and
+    every 15 seconds until it ends (`@ficus/shared/bash-heartbeat`). It shows that the
+    box server and the connection work, not that the command makes progress. An older
+    Core skips the line, and its bytes keep that Core's connection open too.
+  - The client counts silence (`silence-watch.ts`). After a heartbeat it gives up when 12
+    intervals (three minutes) pass without a byte, with failure class `timeout`. An older
+    box server sends no heartbeat, so there a command with a limit gets that limit plus
+    two minutes, and one without gets five minutes.
+- Other requests on the same connection need no heartbeat. Reads, writes, uploads and the
+  other single-answer calls have a total limit of five minutes or less. A file or archive
+  download keeps Bun's limit: 300 seconds in which the box sends nothing ends it, while a
+  slow reader does not. Terminals are WebSockets, which Bun keeps alive with pings. The log
+  stream of a monitor is a `/bash` command without a limit, so the heartbeat covers it.
 - The sandbox HTTP server exempts `/bash` from the TCP listener's 255-second idle
   timer. Unix listeners disable that timer globally because Bun ignores their
   per-request override. This is important even for noisy commands: the documented
@@ -731,7 +746,8 @@ The current repository has these distinct lifetime controls:
 These controls do not guarantee that a network, SSH tunnel or runtime never drops a
 stream. Deterministic client regressions advance a mocked clock through ten quiet
 minutes, then deliver a split terminal SSE frame; separate fixtures inject timeout,
-reset and truncated-EOF outcomes. They verify the application contract, not a live
-network or deployed executor version. The reported long-foreground losses do not
+reset and truncated-EOF outcomes. `quiet-command.integration.test.ts` runs a silent command
+through the real client, SSH tunnel, socket proxy and box server with Bun's limit shortened.
+None of them verify a live network or deployed executor version. The reported long-foreground losses do not
 establish silence, a specific duration limit or restart as their cause. No timeout
 redesign or live restart/deployment is part of this recovery-accounting repair.
