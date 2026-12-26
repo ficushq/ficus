@@ -210,6 +210,96 @@ test('a silent foreground stream has no unary or output-idle deadline and accept
   }
 })
 
+describe('a bash connection that says nothing', () => {
+  const MINUTE = 60_000
+
+  /** A `/bash` answer that stays open until its request is aborted, as a real fetch behaves. */
+  async function quietBash(timeoutSeconds: number | undefined, run: (quiet: Quiet) => Promise<void>) {
+    jest.useFakeTimers()
+    let body!: ReadableStreamDefaultController<Uint8Array>
+    const inits: RequestInit[] = []
+    const client = new SandboxClient('quiet.test', undefined, {
+      fetch: async (_url, init) => {
+        inits.push(init!)
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              body = controller
+              init!.signal!.addEventListener('abort', () => controller.error(init!.signal!.reason), { once: true })
+            },
+          })
+        )
+      },
+    })
+    const settle = async () => {
+      for (let i = 0; i < 20; i++) await Promise.resolve()
+    }
+    try {
+      const errors: Error[] = []
+      client
+        .bash({ command: 'quiet', invocationId: 'quiet', timeoutSeconds })
+        .on('error', (error) => errors.push(error))
+      await settle()
+      await run({
+        errors,
+        init: inits[0]!,
+        say: async (text) => {
+          body.enqueue(new TextEncoder().encode(text))
+          await settle()
+        },
+        advance: async (ms) => {
+          jest.advanceTimersByTime(ms)
+          await settle()
+        },
+      })
+    } finally {
+      client.close()
+      jest.useRealTimers()
+    }
+  }
+  interface Quiet {
+    errors: Error[]
+    init: RequestInit
+    say(text: string): Promise<void>
+    advance(ms: number): Promise<void>
+  }
+  const lost = [expect.objectContaining({ name: 'BashOutcomeUnknownError', failureClass: 'timeout' })]
+
+  test('Bun does not get to end it: its own idle limit is off', () =>
+    quietBash(3600, async ({ init }) => {
+      expect(init).toMatchObject({ timeout: false })
+    }))
+
+  test('without a heartbeat, a limited command gets its whole limit first', () =>
+    quietBash(3600, async ({ errors, advance }) => {
+      await advance(62 * MINUTE)
+      expect(errors).toEqual([])
+      await advance(6 * MINUTE)
+      expect(errors).toEqual(lost)
+    }))
+
+  test('without a heartbeat, a command with no limit is given up after about five minutes', () =>
+    quietBash(undefined, async ({ errors, advance }) => {
+      await advance(5 * MINUTE)
+      expect(errors).toEqual([])
+      await advance(MINUTE)
+      expect(errors).toEqual(lost)
+    }))
+
+  test('heartbeats keep it connected, and once they stop it is lost after about three minutes', () =>
+    quietBash(3600, async ({ errors, say, advance }) => {
+      for (let i = 0; i < 4 * 60; i++) {
+        await say(': heartbeat 15000\n\n')
+        await advance(15_000)
+      }
+      expect(errors).toEqual([])
+      await advance(2.5 * MINUTE)
+      expect(errors).toEqual([])
+      await advance(MINUTE)
+      expect(errors).toEqual(lost)
+    }))
+})
+
 test('command-loss provenance survives wrappers but cannot be inferred from prose or forged fields', () => {
   const loss = new BashOutcomeUnknownError('stable', 'connection_reset', new Error('PRIVATE_TRANSPORT'))
   const wrapped = new Error('SDK/outage wrapper', { cause: loss })

@@ -1,4 +1,5 @@
 import type { RestartContext } from '@ficus/shared/restart-context'
+import { BASH_HEARTBEAT_INTERVAL_MS, bashHeartbeatFrame } from '@ficus/shared/bash-heartbeat'
 import { integrationWrapperPreamble, INTEGRATION_BIN_RELATIVE_PATH } from '@ficus/shared/integration-wrapper-path'
 /**
  * Bash execution service.
@@ -238,6 +239,13 @@ interface BashDependencies extends BashAdmissionDependencies {
    * stays synchronous for them.
    */
   checkDevServerPort(command: string): Promise<string | undefined> | undefined
+  /** How often the stream sends a heartbeat (`@ficus/shared/bash-heartbeat`); 0 sends none. */
+  heartbeatIntervalMs: number
+}
+
+/** `EXECUTOR_BASH_HEARTBEAT_MS` is for tests: a shorter interval, or 0 to act like an older box server. */
+function heartbeatIntervalFromEnv(raw = process.env.EXECUTOR_BASH_HEARTBEAT_MS): number {
+  return raw && /^\d+$/.test(raw) ? Number(raw) : BASH_HEARTBEAT_INTERVAL_MS
 }
 
 const defaultBashDependencies: BashDependencies = {
@@ -253,10 +261,7 @@ const defaultBashDependencies: BashDependencies = {
     const timer = setTimeout(callback, delayMs)
     return () => clearTimeout(timer)
   },
-}
-
-function streamWasCancelled(controller: ReadableStreamDefaultController<Uint8Array>): boolean {
-  return controller.desiredSize === null || controller.desiredSize <= 0
+  heartbeatIntervalMs: heartbeatIntervalFromEnv(),
 }
 
 function sameProcessIdentity(left: ProcessIdentity, right: ProcessIdentity): boolean {
@@ -413,6 +418,10 @@ export function handleBash(
   }
   // A /bash/cancel for this invocation that overtook this request (see pendingAdmissions).
   let cancelRequested = false
+  // The caller is gone. Tracked here because the controller's desiredSize is also 0
+  // while a heartbeat is waiting to be read.
+  let streamCancelled = false
+  let heartbeat: ReturnType<typeof setInterval> | undefined
   let admitting = false
   const spawnDecision = Promise.withResolvers<void>()
   const pendingAdmission = {
@@ -441,12 +450,30 @@ export function handleBash(
         } catch {
           // Controller may be closed externally (client disconnect, idleTimeout)
           closed = true
+          streamCancelled = true
+          clearInterval(heartbeat)
         }
+      }
+      const callerLeft = () => streamCancelled || controller.desiredSize === null
+
+      // From the start, so that Core knows at once that this box sends them.
+      if (dependencies.heartbeatIntervalMs > 0) {
+        const beat = () => {
+          try {
+            controller.enqueue(encoder.encode(bashHeartbeatFrame(dependencies.heartbeatIntervalMs)))
+          } catch {
+            streamCancelled = true
+            clearInterval(heartbeat)
+          }
+        }
+        heartbeat = setInterval(beat, dependencies.heartbeatIntervalMs)
+        beat()
       }
 
       const done = () => {
         if (closed) return
         closed = true
+        clearInterval(heartbeat)
         try {
           controller.close()
         } catch {
@@ -478,7 +505,7 @@ export function handleBash(
 
         // Observe transport cancellation before acquiring ownership so a
         // disconnected caller can never spawn.
-        if (streamWasCancelled(controller) || cancelRequested) {
+        if (callerLeft() || cancelRequested) {
           dependencies.onSpawnDecision?.('cancelled')
           settleAdmissionFence()
           done()
@@ -510,7 +537,7 @@ export function handleBash(
           // acquire() has populated the registry's active map. From here onward
           // that map, rather than the request reservation, blocks idle exit.
           settleAdmissionFence()
-          if (streamWasCancelled(controller) || cancelRequested) {
+          if (callerLeft() || cancelRequested) {
             await lease.complete('failed')
             dependencies.onSpawnDecision?.('cancelled')
             done()
@@ -689,6 +716,8 @@ export function handleBash(
         .finally(decideSpawn)
     },
     cancel() {
+      streamCancelled = true
+      clearInterval(heartbeat)
       // Cancellation may arrive before Docker readiness, registry acquisition,
       // or process creation. Always release the transferred request reservation.
       settleAdmissionFence()
