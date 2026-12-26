@@ -853,11 +853,13 @@ jobs:
       # The data lives in memory, as in docker-compose.test.yml. On the runner's
       # disk every commit waits for a flush, and one stalled flush is enough to
       # time out a test whose queries take 5 ms (run 52001922948).
+      # The size is a limit, not a reservation: this job, the largest of the three
+      # with a database, peaked at 556 MB (docs/wiki/ci-cd.md).
       - name: Start PostgreSQL
         run: |
           docker run -d \
             --name postgres-test \
-            --tmpfs /var/lib/postgresql \
+            --tmpfs /var/lib/postgresql:size=4g \
             -e POSTGRES_USER=postgres \
             -e POSTGRES_PASSWORD=postgres \
             -e POSTGRES_DB=ficus_test \
@@ -1259,6 +1261,7 @@ jobs:
           done
           docker run -d \
             --name postgres-test \
+            --tmpfs /var/lib/postgresql:size=4g \
             -e POSTGRES_USER=postgres \
             -e POSTGRES_PASSWORD=postgres \
             -e POSTGRES_DB=ficus_test \
@@ -1648,6 +1651,7 @@ jobs:
         run: |
           docker run -d \
             --name postgres-test \
+            --tmpfs /var/lib/postgresql:size=4g \
             -e POSTGRES_USER=postgres \
             -e POSTGRES_PASSWORD=postgres \
             -e POSTGRES_DB=ficus_test \
