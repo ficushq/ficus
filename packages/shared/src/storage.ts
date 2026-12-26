@@ -88,6 +88,8 @@ export interface StorageSquad {
  * (docs/wiki/machines/nix-store-cleanup.md). Sizes are null when that run could not measure them.
  */
 export interface NixStoreStatus {
+  /** `dry-run` (the default) only reports; `auto` also deletes. */
+  mode: 'dry-run' | 'auto'
   /** How the last run ended; only `cleaned` and `partial` deleted packages. */
   result:
     | 'dry-run'
@@ -111,6 +113,17 @@ export interface NixStoreStatus {
   readyBytes: number | null
   /** The last run that deleted packages, or null when none has. */
   lastCleanup: { at: string; freedBytes: number; paths: number } | null
+  /** What could not be read in the last run (at most five), each naming the box or path; nothing is deleted then. */
+  incomplete: string[]
+  /** How many such problems there were in all. */
+  incompleteCount: number
+  /**
+   * The largest unused packages, all versions of a name together. `mentionedIn` lists up to three
+   * homes with a file that names one without keeping it, such as a project's JSON configuration.
+   */
+  largestUnused: Array<{ name: string; bytes: number; paths: number; mentionedIn: string[] }>
+  /** False when not every file that could mention a package was read in time. */
+  mentionsComplete: boolean
   /** Archives of removed boxes kept on the machine. */
   boxArchives: { count: number; bytes: number }
 }

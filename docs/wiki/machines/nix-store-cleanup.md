@@ -5,6 +5,11 @@ packages there, what keeps them, and how a machine removes the ones nothing
 needs any more. The program is `scripts/machine/nix-store-cleanup.sh`; the
 machine runs it by itself from a systemd timer.
 
+**By default a machine only reports.** It gives every owner GC roots and logs what
+it would delete, but deletes nothing until `FICUS_NIX_CLEANUP_MODE=auto` is set on
+that machine ([Settings](#settings)). A later release changes the default, once
+the reports of real machines have been looked at.
+
 Deleting too much breaks every box on the machine, so every rule below keeps a
 package when in doubt.
 
@@ -38,7 +43,8 @@ The Docker runtime is separate: each sandbox has its own store there, and
 
 ## What a run does
 
-1. **Box archives.** Deletes files in `/opt/ficus/archive` past their retention.
+1. **Box archives.** A step of its own with its own log line: deletes files in
+   `/opt/ficus/archive` past their retention. A dry run only counts them.
 2. **References.** Reads every box home (and the box's private `/tmp`), every
    other home, `/root`, `/etc`, `/usr/local`, `/opt` and `/srv`, and every
    remaining box archive, and collects the store packages they name:
@@ -52,13 +58,18 @@ The Docker runtime is separate: each sandbox has its own store there, and
    added before outdated ones are removed. Nix then also keeps everything those
    packages depend on, and whatever a running process uses.
 4. **Dry run.** Asks Nix which packages are unused, logs how much that is and the
-   largest packages, and records when each was first seen unused.
+   largest packages, and records when each was first seen unused. For each of the
+   20 largest it also says whether a home mentions it in a file that does not keep
+   it (see [Known limits](#known-limits)).
 5. **Deletion**, only if all of the conditions below hold.
 
 ### When it deletes
 
+- The mode is `auto`, and the run is not a manual `--dry-run`.
 - Every reference in step 2 could be read in this run. One home or recent archive
-  that cannot be read stops the deletion for the whole machine.
+  that cannot be read stops the deletion for the whole machine. So does a file
+  system mounted inside a home, which is not read. The status and the log name the
+  box or path, so that one box does not stop a machine unnoticed.
 - The disk of `/nix` is at least 80% full, and at least 1 GiB can go.
 - A package was unused in every run for at least 3 days. The first run can
   therefore never delete: the first deletion follows a logged dry run by at least
@@ -77,8 +88,8 @@ the Devbox state of every box is read once more.
 - Only one systemd service (`ficus-nix-store-cleanup.service`) deletes, so there
   are never two at once and whoever needs the machine can stop it. A lock keeps a
   manual `--dry-run` apart from it.
-- Idle CPU and I/O priority, a memory limit, at most 90 minutes of reading and
-  20 minutes of deleting per run. The timer fires every 6 hours; a run with
+- Idle CPU and I/O priority, a memory limit, at most 90 minutes of reading
+  (30 for each step of one home) and 20 minutes of deleting per run. The timer fires every 6 hours; a run with
   nothing left to do is skipped until about a day after the last one.
 - Bootstrap, provision, restore and removal hold
   `/run/ficus-nix-store.lock` shared. When the cleanup has it, they stop the
@@ -97,8 +108,9 @@ again.
 
 Removing a box writes `/opt/ficus/archive/<box>-<epoch>.tar.gz`. They are kept
 for 14 days, one per box. Until now only the next removal on the same machine
-applied that, so a machine without removals kept them. The cleanup now applies
-the age on every run as well. The files of December 14 to 26, 2026 were still
+applied that, so a machine without removals kept them. In mode `auto` the cleanup
+now applies the age on every run as well; a dry run leaves them to the next
+removal. The files of December 14 to 26, 2026 were still
 inside the retention.
 
 ## Settings
@@ -106,27 +118,28 @@ inside the retention.
 Defaults apply without any file. To change them on a machine, write
 `/etc/ficus/nix-store-cleanup.env` as root:
 
-| Setting                          | Default | Meaning                                                     |
-| -------------------------------- | ------- | ----------------------------------------------------------- |
-| `FICUS_NIX_CLEANUP_MODE`         | `auto`  | `dry-run` never deletes packages; `off` does nothing at all |
-| `FICUS_NIX_CLEANUP_DISK_PERCENT` | `80`    | Delete only when the disk is at least this full             |
-| `FICUS_NIX_CLEANUP_MIN_MB`       | `1024`  | Delete only when at least this much can go                  |
-| `FICUS_NIX_CLEANUP_UNUSED_DAYS`  | `3`     | How long a package must have been unused (at least 1)       |
-| `FICUS_ARCHIVE_RETENTION_DAYS`   | `14`    | Age after which the cleanup deletes a box archive           |
+| Setting                          | Default   | Meaning                                                              |
+| -------------------------------- | --------- | -------------------------------------------------------------------- |
+| `FICUS_NIX_CLEANUP_MODE`         | `dry-run` | `dry-run` deletes nothing; `auto` deletes; `off` does nothing at all |
+| `FICUS_NIX_CLEANUP_DISK_PERCENT` | `80`      | Delete only when the disk is at least this full                      |
+| `FICUS_NIX_CLEANUP_MIN_MB`       | `1024`    | Delete only when at least this much can go                           |
+| `FICUS_NIX_CLEANUP_UNUSED_DAYS`  | `3`       | How long a package must have been unused (at least 1)                |
+| `FICUS_ARCHIVE_RETENTION_DAYS`   | `14`      | Age after which the cleanup deletes a box archive                    |
 
 An invalid value means the default.
 
 ## Checking a machine
 
 `ficus system storage` has a `nixStore` entry per machine: size of the store,
-how much is unused, the last check and its result, the last deletion, and the
-box archives. It is read with the disk usage during a storage scan. As root on
+how much is unused, the last check and its result, what made it incomplete, the
+largest unused packages and who mentions them, the last deletion, and the box
+archives. It is read with the disk usage during a storage scan. As root on
 the machine:
 
 ```bash
 systemctl list-timers ficus-nix-store-cleanup.timer
 journalctl -u ficus-nix-store-cleanup.service          # sizes, reasons, largest packages
-bash /opt/ficus/bin/nix-store-cleanup.sh --dry-run     # check now, delete no package
+bash /opt/ficus/bin/nix-store-cleanup.sh --dry-run     # check now, delete nothing
 systemctl start ficus-nix-store-cleanup.service        # run now, under the usual conditions
 nix-store -q --roots /nix/store/<package>              # who keeps a package
 ```
@@ -146,7 +159,11 @@ nix-store -q --roots /nix/store/<package>              # who keeps a package
 ## Known limits
 
 - A file that names a package but is of none of the kinds in step 2 (for example
-  a text note) does not keep it. Packages fetched with `nix shell` or `nix run`
+  a project's JSON or TOML configuration, or a note) does not keep it. The report
+  shows how much this matters: `MENTIONED in` marks a large unused package that
+  such a file names (text and configuration files up to 1 MB, outside
+  `node_modules` and `.git`). This needs an answer before deleting becomes the
+  default. Packages fetched with `nix shell` or `nix run`
   have no root either, which is how Nix itself treats them; they are downloaded
   again on the next use.
 - A home that keeps the only copy of a package it built itself keeps it only

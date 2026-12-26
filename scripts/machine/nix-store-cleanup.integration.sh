@@ -81,7 +81,7 @@ sleep 3600 3<"${running}" &
 
 printf '#!/bin/sh\nprintf "F 1024-blocks Used Available Capacity M\\n/dev/x 100 9 1 91%%%% /\\n"\n' >/usr/local/bin/df
 chmod +x /usr/local/bin/df
-export FICUS_NIX_CLEANUP_SERVICE=1 FICUS_NIX_CLEANUP_MIN_MB=0 FICUS_NIX_CLEANUP_LOCK_WAIT_SECONDS=5 PATH="/usr/local/bin:${PATH}"
+export FICUS_NIX_CLEANUP_SERVICE=1 FICUS_NIX_CLEANUP_MODE=auto FICUS_NIX_CLEANUP_MIN_MB=0 FICUS_NIX_CLEANUP_LOCK_WAIT_SECONDS=5 PATH="/usr/local/bin:${PATH}"
 state=/var/lib/ficus/nix-store-cleanup
 later() {
   awk '{ print $1, $2 - 345600 }' "${state}/unused" >/tmp/unused && cp /tmp/unused "${state}/unused"

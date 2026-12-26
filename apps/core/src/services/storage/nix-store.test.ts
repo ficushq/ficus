@@ -6,6 +6,7 @@ import { NIX_STORE_STATUS_PATH, parseNixStoreStatus } from './nix-store'
 const script = readFileSync(join(import.meta.dir, '../../../../../scripts/machine/nix-store-cleanup.sh'), 'utf8')
 const status = {
   version: 1,
+  mode: 'auto',
   result: 'cleaned',
   checkedAt: 1798329600,
   storeBytes: 46_000_000_000,
@@ -19,11 +20,16 @@ const status = {
   archives: 520,
   archiveBytes: 5_600,
   archivesRemoved: 2,
+  incompleteCount: 1,
+  incomplete: ['box_aaaaaaaaaaaa: its files could not be read in time'],
+  mentionsComplete: true,
+  largest: [{ name: 'gcc', bytes: 300, paths: 2, mentionedIn: ['box/box_aaaaaaaaaaaa'] }],
 }
 
 describe('Nix store status', () => {
   test('reads a complete status', () => {
     expect(parseNixStoreStatus(JSON.stringify(status))).toEqual({
+      mode: 'auto',
       result: 'cleaned',
       checkedAt: '2026-12-27T00:00:00.000Z',
       bytes: 46_000_000_000,
@@ -32,6 +38,10 @@ describe('Nix store status', () => {
       unusedPaths: 3,
       readyBytes: 0,
       lastCleanup: { at: '2026-12-26T23:58:20.000Z', freedBytes: 12_000, paths: 4 },
+      incomplete: ['box_aaaaaaaaaaaa: its files could not be read in time'],
+      incompleteCount: 1,
+      largestUnused: [{ name: 'gcc', bytes: 300, paths: 2, mentionedIn: ['box/box_aaaaaaaaaaaa'] }],
+      mentionsComplete: true,
       boxArchives: { count: 520, bytes: 5_600 },
     })
   })
@@ -54,7 +64,7 @@ describe('Nix store status', () => {
     expect(script).toContain('STATE_DIR="${FICUS_HOST_ROOT}/var/lib/ficus/nix-store-cleanup"')
     expect(script).toContain('STATUS_FILE="${STATE_DIR}/status.json"')
     expect(NIX_STORE_STATUS_PATH).toBe('/var/lib/ficus/nix-store-cleanup/status.json')
-    const fields = /printf '\{(.*)\}\\n'/.exec(script)![1]!
+    const fields = /printf '\{("version".*)\}\\n'/.exec(script)![1]!
     expect([...fields.matchAll(/"(\w+)":/g)].map((match) => match[1]!)).toEqual(Object.keys(status))
     const results = new Set([...script.matchAll(/RESULT=([a-z-]+)/g)].map((match) => match[1]!))
     expect(results.size).toBeGreaterThan(5)

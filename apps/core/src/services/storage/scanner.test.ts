@@ -315,6 +315,11 @@ describe('incremental storage scanner', () => {
     await rested()
     await scan({ nixStatus })
     const reported = {
+      mode: 'dry-run',
+      incomplete: [],
+      incompleteCount: 0,
+      largestUnused: [],
+      mentionsComplete: false,
       result: 'dry-run',
       checkedAt: '2026-12-27T00:00:00.000Z',
       bytes: 46,

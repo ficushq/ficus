@@ -127,10 +127,11 @@ R=''
 new_host() {
   R=$(mktemp -d "${TMP}/host.XXXXXX")
   local box="${R}/home/box_aaaaaaaaaaaa"
-  mkdir -p "${R}/nix/store" "${R}/nix/var/nix/gcroots" "${R}/run" "${R}/etc/systemd/system" "${R}/opt/ficus/archive" \
+  mkdir -p "${R}/nix/store" "${R}/nix/var/nix/gcroots" "${R}/run" "${R}/proc/self" "${R}/etc/systemd/system" "${R}/opt/ficus/archive" \
     "${R}/root" "${R}/tmp/home" "${box}/.ficus/devbox/.devbox/nix/profile" "${box}/workspace/bin"
   echo 'box_aaaaaaaaaaaa:x:1001:1001::/home/box_aaaaaaaaaaaa:/bin/bash' >"${R}/etc/passwd"
   echo 91 >"${R}/disk"
+  echo '1 0 8:1 / / rw - ext4 /dev/x rw' >"${R}/proc/self/mountinfo"
   printf '1 0 systemd /sbin/init\n50 1 nix-daemon nix-daemon --daemon\n' >"${R}/processes"
   local mib=1048576
   cat >"${R}/nix/fake-db" <<EOF
@@ -164,7 +165,7 @@ EOF
 run_cleanup() {
   : >"${R}/calls"
   FICUS_HOST_ROOT="${R}" FICUS_NIX_STORE_BIN="${TMP}/bin/nix-store" PATH="${TMP}/bin:${PATH}" \
-    FICUS_NIX_CLEANUP_SERVICE="${AS_SERVICE-1}" FICUS_NIX_CLEANUP_LOCK_WAIT_SECONDS=0 "${TEST_BASH}" "${TARGET}" "$@" >"${R}/log" 2>&1
+    FICUS_NIX_CLEANUP_MODE="${MODE-auto}" FICUS_NIX_CLEANUP_SERVICE="${AS_SERVICE-1}" FICUS_NIX_CLEANUP_LOCK_WAIT_SECONDS=0 "${TEST_BASH}" "${TARGET}" "$@" >"${R}/log" 2>&1
   RC=$?
 }
 STATE() { printf '%s/var/lib/ficus/nix-store-cleanup' "${R}"; }
@@ -192,7 +193,7 @@ expect_eq 'first run: roots what the archive names' "$(roots archive/box_bbbbbbb
 expect_eq 'first run: roots what the machine names' "$(roots machine/host)" k
 expect_eq 'first run: records exactly the unused packages' "$(cut -c1 "$(STATE)/unused" | sort | tr -d '\n')" gijmn
 expect_eq 'first run: logs how much is unused' "$(grep -c 'DRY RUN unused: 5 paths, 1716 MB' "${R}/log")" 1
-expect_eq 'first run: logs the largest packages by name' "$(grep -c 'DRY RUN   1700 MB in 3 path(s): go$' "${R}/log")" 1
+expect_eq 'first run: logs the largest packages by name' "$(grep -c 'DRY RUN   1700 MB in 3 path(s): go; MENTIONED in box/box_aaaaaaaaaaaa$' "${R}/log")" 1
 expect_eq 'first run: logs what qualifies' "$(grep -c 'would delete now: 0 paths' "${R}/log")" 1
 expect_eq 'first run: reports the store' "$(status storePaths) $(status storeBytes) $(status unusedPaths)" "12 $((2362 * 1048576 + 1000)) 5"
 expect_eq 'first run: reports the archives and no deletion' "$(status archives) $(status lastCleanupAt)" '1 None'
@@ -219,6 +220,21 @@ expect_eq 'never ignores liveness' "$(grep -c ignore-liveness "${R}/calls")" 0
 rm -f "$(STATE)/last-check"
 run_cleanup
 expect_eq 'nothing left to delete' "$(left) $(status result) $(status lastCleanupPaths)" 'abcdefkmn dry-run 3'
+
+# --- without a setting a machine only reports ----------------------------------
+new_host
+MODE='' run_cleanup
+age_unused
+touch -d '20 days ago' "${R}"/opt/ficus/archive/box_*.tar.gz
+MODE='' run_cleanup
+expect_eq 'the default deletes no package' "$(left) $(status mode) $(status result) $(deletes)" "${ALL} dry-run dry-run 0"
+expect_eq 'and no box archive' "$(ls "${R}/opt/ficus/archive" | wc -l | tr -d ' ') $(status archivesRemoved)" '1 0'
+expect_eq 'but logs both' \
+  "$(grep -c 'box archives: DRY RUN 1 older than 14 days would be removed' "${R}/log") $(grep -c 'would delete now: 5 paths' "${R}/log")" '1 1'
+run_cleanup --dry-run
+expect_eq 'a manual dry run deletes nothing in any mode' "$(left) $(ls "${R}/opt/ficus/archive" | wc -l | tr -d ' ')" "${ALL} 1"
+expect_eq 'the report names the largest packages and who mentions them' \
+  "$(status largest)" "[{'name': 'go', 'bytes': $((1700 * 1048576 + 1000)), 'paths': 3, 'mentionedIn': ['box/box_aaaaaaaaaaaa']}, {'name': 'shared', 'bytes': $((9 * 1048576)), 'paths': 1, 'mentionedIn': []}, {'name': 'new', 'bytes': $((7 * 1048576)), 'paths': 1, 'mentionedIn': []}]"
 
 # --- a removed box and its archive ---------------------------------------------
 new_host
@@ -260,13 +276,13 @@ rm -f "$(STATE)/last-check"
 FICUS_NIX_CLEANUP_MIN_MB=5000 run_cleanup
 expect_eq 'a small gain is not worth it' "$(left) $(status result)" "${ALL} too-little"
 rm -f "$(STATE)/last-check"
-FICUS_NIX_CLEANUP_MODE=dry-run run_cleanup
+MODE=dry-run run_cleanup
 expect_eq 'mode dry-run never deletes' "$(left) $(status result)" "${ALL} dry-run"
-FICUS_NIX_CLEANUP_MODE=typo run_cleanup --dry-run
+MODE=typo run_cleanup --dry-run
 expect_eq 'an unknown mode never deletes' "$(left)" "${ALL}"
 AS_SERVICE='' run_cleanup
 expect_eq 'only the service, which a provision can stop, deletes' "${RC} $(wc -l <"${R}/calls" | tr -d ' ')" '2 0'
-FICUS_NIX_CLEANUP_MODE=off run_cleanup
+MODE=off run_cleanup
 expect_eq 'mode off does nothing' "$(wc -l <"${R}/calls" | tr -d ' ')" 0
 rm -f "$(STATE)/last-check"
 FICUS_NIX_CLEANUP_UNUSED_DAYS=0 FICUS_NIX_CLEANUP_DISK_PERCENT=x FICUS_NIX_CLEANUP_MIN_MB=-1 run_cleanup --dry-run
@@ -316,10 +332,29 @@ printf '#!/bin/sh\ncase "$*" in *home/box_*-xdev*) echo "find: x: Permission den
 chmod +x "${TMP}/bin/find"
 run_cleanup
 expect_eq 'a home that cannot be read stops the deletion' "$(left) $(status result)" "${ALL} incomplete"
+expect_eq 'and the status names the home and the reason' "$(status incompleteCount) $(status incomplete)" \
+  "1 ['box_aaaaaaaaaaaa: its files could not be listed: find: x: Permission denied']"
 printf '#!/bin/sh\n%s "$@"\ncase "$*" in *home/box_*-xdev*) echo "find: x: No such file or directory" >&2; exit 1 ;; esac\n' "${real_find}" >"${TMP}/bin/find"
 run_cleanup
 expect_eq 'files that disappear while a live home is read do not' "$(left) $(status result)" 'abcdefk cleaned'
 rm "${TMP}/bin/find"
+
+# One home that takes too long is named, with its largest file.
+new_host
+run_cleanup
+age_unused
+printf '#!/bin/sh\ncase "$*" in *workspace/bin/slow*) exec sleep 20 ;; esac\nexec %s "$@"\n' "$(command -v cat)" >"${TMP}/bin/cat"
+chmod +x "${TMP}/bin/cat"
+truncate -s 5000 "${R}/home/box_aaaaaaaaaaaa/workspace/bin/slow"
+chmod +x "${R}/home/box_aaaaaaaaaaaa/workspace/bin/slow"
+FICUS_NIX_CLEANUP_OWNER_SECONDS=1 run_cleanup
+rm "${TMP}/bin/cat"
+expect_eq 'a home that takes too long is named with its largest file' "$(left) $(status incomplete | sed "s#${R}##")" \
+  "${ALL} ['box_aaaaaaaaaaaa: its files could not be read in time; largest file: 5000 bytes /home/box_aaaaaaaaaaaa/workspace/bin/slow']"
+echo "2 1 0:50 / ${R}/home/box_aaaaaaaaaaaa/mnt rw - fuse x rw" >>"${R}/proc/self/mountinfo"
+run_cleanup
+expect_eq 'a file system mounted in a home stops the deletion and is named' \
+  "$(left) $(status incomplete | grep -c 'box_aaaaaaaaaaaa: a mounted file system is not read: .*/mnt')" "${ALL} 1"
 
 new_host
 run_cleanup

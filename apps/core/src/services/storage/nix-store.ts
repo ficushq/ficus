@@ -32,11 +32,15 @@ export function parseNixStoreStatus(text: string): NixStoreStatus | null {
     const seconds = number(key)
     return seconds === null || seconds > 8_640_000_000_000 ? null : new Date(seconds * 1000).toISOString()
   }
+  const strings = (value: unknown) =>
+    Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
+  const largest = Array.isArray(raw.largest) ? (raw.largest as Array<Record<string, unknown> | null>) : []
   const result = RESULTS.find((value) => value === raw.result)
   const checkedAt = time('checkedAt')
   if (!result || !checkedAt) return null
   const lastCleanupAt = time('lastCleanupAt')
   return {
+    mode: raw.mode === 'auto' ? 'auto' : 'dry-run',
     result,
     checkedAt,
     bytes: number('storeBytes'),
@@ -49,6 +53,14 @@ export function parseNixStoreStatus(text: string): NixStoreStatus | null {
       freedBytes: number('lastCleanupBytes') ?? 0,
       paths: number('lastCleanupPaths') ?? 0,
     },
+    incomplete: strings(raw.incomplete),
+    incompleteCount: number('incompleteCount') ?? 0,
+    largestUnused: largest.flatMap((item) =>
+      item && typeof item.name === 'string' && typeof item.bytes === 'number' && typeof item.paths === 'number'
+        ? [{ name: item.name, bytes: item.bytes, paths: item.paths, mentionedIn: strings(item.mentionedIn) }]
+        : []
+    ),
+    mentionsComplete: raw.mentionsComplete === true,
     boxArchives: { count: number('archives') ?? 0, bytes: number('archiveBytes') ?? 0 },
   }
 }

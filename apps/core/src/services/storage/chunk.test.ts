@@ -48,7 +48,7 @@ describe('chunk protocol', () => {
     expect(TOTAL_SSH_TIMEOUT_MS).toBe((180 + 5 + 15) * 1000)
     expect(TOTAL_COMMAND).toBe(
       'export LC_ALL=C; df -B1 --output=used,size /home; ' +
-        "printf '\\001'; head -c 4096 /var/lib/ficus/nix-store-cleanup/status.json 2>/dev/null; printf '\\0'; " +
+        "printf '\\001'; head -c 16384 /var/lib/ficus/nix-store-cleanup/status.json 2>/dev/null; printf '\\0'; " +
         'sudo -n timeout -k 5s 180s nice -n 19 ionice -c 3 xargs -0 -r -n 1 sh -c ' +
         '\'cd -P -- "$1" 2>/dev/null && here="$(/bin/pwd -P; echo x)" && ' +
         '[ "${here%?x}" = "$(cd -P /home && /bin/pwd -P)${1#/home}" ] && ' +

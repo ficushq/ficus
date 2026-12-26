@@ -38,6 +38,9 @@ NIX_STORE="${FICUS_NIX_STORE_BIN:-/nix/var/nix/profiles/default/bin/nix-store}"
 
 SCAN_SECONDS="${FICUS_NIX_CLEANUP_SCAN_SECONDS:-5400}"
 DELETE_SECONDS="${FICUS_NIX_CLEANUP_DELETE_SECONDS:-1200}"
+# One home that takes longer than this must not use up the time of all others.
+OWNER_SECONDS="${FICUS_NIX_CLEANUP_OWNER_SECONDS:-1800}"
+MENTION_SECONDS=120
 LOCK_WAIT_SECONDS="${FICUS_NIX_CLEANUP_LOCK_WAIT_SECONDS:-600}"
 CHECK_INTERVAL_SECONDS=72000 # 20 hours: with a 6-hour timer, about once a day
 FULL_SCAN_SECONDS=2592000    # 30 days
@@ -49,6 +52,9 @@ MANUAL=false # --dry-run: check now, and leave the timer's schedule alone
 INTERRUPTED=false
 CHILD=''
 INCOMPLETE=''
+INCOMPLETE_COUNT=0
+MENTIONS_COMPLETE=true
+LARGEST=''
 WORK=''
 STORE_BYTES=null
 STORE_PATHS=null
@@ -66,7 +72,8 @@ setting() {
     *) if [ "$((10#$1))" -ge "$3" ]; then printf '%s' "$((10#$1))"; else printf '%s' "$2"; fi ;;
   esac
 }
-MODE="${FICUS_NIX_CLEANUP_MODE:-auto}"
+# Deleting is opt-in for now: without a setting a machine only reports.
+MODE="${FICUS_NIX_CLEANUP_MODE:-dry-run}"
 DISK_PERCENT="$(setting "${FICUS_NIX_CLEANUP_DISK_PERCENT:-}" 80 0)"
 MIN_MB="$(setting "${FICUS_NIX_CLEANUP_MIN_MB:-}" 1024 0)"
 UNUSED_DAYS="$(setting "${FICUS_NIX_CLEANUP_UNUSED_DAYS:-}" 3 1)"
@@ -82,10 +89,15 @@ epoch() {
   esac
 }
 
-# An incomplete picture never deletes. The first reason is kept for the log.
+# An incomplete picture never deletes. The first five reasons go into the status
+# as a JSON list, reduced to characters that need no escaping there.
 incomplete() {
+  local reason
   log "INCOMPLETE $1"
-  [ -n "${INCOMPLETE}" ] || INCOMPLETE="$1"
+  INCOMPLETE_COUNT=$((INCOMPLETE_COUNT + 1))
+  [ "${INCOMPLETE_COUNT}" -le 5 ] || return 0
+  reason="$(printf '%s' "$1" | tr -c 'A-Za-z0-9 ._/+@:(),;=-' '?' | cut -c1-300)"
+  INCOMPLETE="${INCOMPLETE:+${INCOMPLETE},}\"${reason}\""
 }
 
 on_signal() {
@@ -97,6 +109,12 @@ on_signal() {
 scan_left() {
   local left=$((SCAN_UNTIL - $(now)))
   [ "${left}" -gt 0 ] || left=1
+  printf '%s' "${left}"
+}
+owner_left() {
+  local left
+  left="$(scan_left)"
+  [ "${left}" -le "${OWNER_SECONDS}" ] || left="${OWNER_SECONDS}"
   printf '%s' "${left}"
 }
 scan_expired() { "${INTERRUPTED}" || [ "$(now)" -ge "${SCAN_UNTIL}" ]; }
@@ -130,7 +148,15 @@ CONTENT_FILES=(
   -o -path "${FICUS_HOST_ROOT}/etc/*"
 )
 
-# scan_owner <kind> <name> <directory>...: refresh refs/<kind>/<name>.
+# Files that may name a package without that keeping it (a known limit): the
+# report says which unused packages they name, so that the limit can be judged.
+MENTION_FILES=(
+  -name '*.json' -o -name '*.toml' -o -name '*.y*ml' -o -name '*.nix' -o -name '*.lock' -o -name '*.ini' -o -name '*.cfg'
+  -o -name '*.conf' -o -name '*.txt' -o -name '*.md' -o -name '*.xml' -o -name '*.sh' -o -name '*.py' -o -name '*.log'
+)
+
+# scan_owner <kind> <name> <directory>...: refresh refs/<kind>/<name>. On failure
+# SCAN_ERROR says what could not be read.
 #
 # Links are read completely every time. Contents are read completely the first
 # time and every 30 days, and in between only where the inode changed since; what
@@ -138,8 +164,9 @@ CONTENT_FILES=(
 # swapped for a link between find and cat can only make root read a file whose
 # hashes are then kept.
 scan_owner() {
-  local refs="${STATE_DIR}/refs/$1/$2" started full=0 last=0 newer rc
+  local refs="${STATE_DIR}/refs/$1/$2" started full=0 last=0 newer mention_newer rc
   shift 2
+  SCAN_ERROR='its references could not be saved'
   started="$(now)"
   [ ! -f "${refs}.scan" ] || read -r full last <"${refs}.scan"
   full="$(epoch "${full}")"
@@ -150,27 +177,34 @@ scan_owner() {
   fi
   # Two minutes of overlap for clocks and files written during the last scan.
   newer="@$((last > 120 ? last - 120 : 0))"
+  mention_newer="${newer}"
+  [ "${last}" -gt 0 ] && [ -f "${refs}.mentions" ] || mention_newer=@0
+  : >"${WORK}/mention-files"
   : >"${WORK}/links"
   : >"${WORK}/files"
   : >"${WORK}/devbox"
-  timeout "$(scan_left)" find "$@" -xdev \
+  timeout "$(owner_left)" find "$@" -xdev \
     \( -type d \( -path '*/.local/share/docker' -o -path "${ARCHIVE_DIR}" -o -path "${FICUS_HOST_ROOT}/opt/ficus/cache" \) -prune \) \
     -o \( -type d -name .devbox -fprintf "${WORK}/devbox" '%p\0' \) \
     -o \( -type l -lname '/nix/store/*' -fprintf "${WORK}/links" '%l\n' \) \
     -o \( -type f -newerct "${newer}" \( "${CONTENT_FILES[@]}" \) -fprintf "${WORK}/files" '%D:%i %p\0' \) \
+    -o \( -type f -newerct "${mention_newer}" -size -1025k \( "${MENTION_FILES[@]}" \) \
+    ! -path '*/node_modules/*' ! -path '*/.git/*' -fprintf "${WORK}/mention-files" '%p\0' \) \
     2>"${WORK}/errors"
   rc=$?
   if [ "${rc}" -ne 0 ] && { [ "${rc}" -ne 1 ] || ! only_vanished "${WORK}/errors"; }; then
-    log "find ended with ${rc}: $(head -n 2 "${WORK}/errors" | tr '\n' ' ')"
+    SCAN_ERROR="$(scan_error "${rc}" 'its files could not be listed')"
     return 1
   fi
   # One read per inode: package managers hard-link the same file many times.
   sort -z -u -t ' ' -k1,1 "${WORK}/files" | cut -z -d ' ' -f 2- >"${WORK}/unique" || return 1
-  timeout "$(scan_left)" xargs -0 -r cat -- <"${WORK}/unique" 2>"${WORK}/errors" | store_hashes >"${WORK}/content"
+  timeout "$(owner_left)" xargs -0 -r cat -- <"${WORK}/unique" 2>"${WORK}/errors" | store_hashes >"${WORK}/content"
   local statuses=("${PIPESTATUS[@]}")
   if [ "${statuses[1]}" -ne 0 ] ||
     { [ "${statuses[0]}" -ne 0 ] && { [ "${statuses[0]}" -ne 123 ] || ! only_vanished "${WORK}/errors"; }; }; then
-    log "reading files ended with ${statuses[*]}: $(head -n 2 "${WORK}/errors" | tr '\n' ' ')"
+    SCAN_ERROR="$(scan_error "${statuses[0]}" 'its files could not be read')"
+    [ "${statuses[0]}" -ne 124 ] ||
+      SCAN_ERROR="${SCAN_ERROR}; largest file: $(timeout 30 xargs -0 -r stat -c '%s bytes %n' -- <"${WORK}/unique" 2>/dev/null | sort -rn | sed -n 1p)"
     return 1
   fi
   store_hashes <"${WORK}/links" >"${WORK}/linked" || return 1
@@ -183,8 +217,34 @@ scan_owner() {
     sort -u "${WORK}/merged" "${WORK}/linked" >"${WORK}/refs" &&
     mv -f "${WORK}/refs" "${refs}" &&
     mv -f "${WORK}/merged" "${refs}.content" &&
-    cat "${WORK}/devbox" >>"${WORK}/devbox-dirs" &&
-    printf '%s %s\n' "${full}" "${started}" >"${refs}.scan"
+    cat "${WORK}/devbox" >>"${WORK}/devbox-dirs" || return 1
+  [ "${last}" -gt 0 ] || rm -f "${refs}.mentions"
+  scan_mentions "${refs}"
+  printf '%s %s\n' "${full}" "${started}" >"${refs}.scan"
+}
+
+# Why a read ended: the exit status of find or xargs, and what it said.
+scan_error() {
+  if [ "$1" -eq 124 ]; then
+    printf '%s in time' "$2"
+  else
+    printf '%s: %s' "$2" "$(only_vanished "${WORK}/errors" && echo "exit status $1" ||
+      grep -vE ': (No such file or directory|Not a directory)$' "${WORK}/errors" | sed -n 1p)"
+  fi
+}
+
+# Only for the report, so running out of time here blocks nothing.
+scan_mentions() {
+  local refs="$1"
+  [ -s "${WORK}/mention-files" ] || { [ -f "${refs}.mentions" ] || : >"${refs}.mentions"; return; }
+  if timeout "${MENTION_SECONDS}" xargs -0 -r cat -- <"${WORK}/mention-files" 2>/dev/null | store_hashes >"${WORK}/mentions" ||
+    [ "${PIPESTATUS[0]}" -eq 123 ]; then
+    touch "${refs}.mentions" && sort -u "${WORK}/mentions" "${refs}.mentions" >"${WORK}/merged" && mv -f "${WORK}/merged" "${refs}.mentions"
+  else
+    # Without the file the next run reads all of them again.
+    rm -f "${refs}.mentions"
+    MENTIONS_COMPLETE=false
+  fi
 }
 
 # Every home on the machine, one per line: /home/*, /root, and the home of any
@@ -215,8 +275,15 @@ owner_home() {
   esac
 }
 
+# File systems mounted below $1 (as mountinfo writes them), which find -xdev
+# leaves out without a word.
+mounts_below() {
+  awk -v dir="$1/" 'index($5, dir) == 1 && index($5, "/.local/share/docker/") == 0 { print $5 }' \
+    "${FICUS_HOST_ROOT}/proc/self/mountinfo"
+}
+
 scan_homes() {
-  local home name kind real
+  local home name kind real mounted
   list_homes >"${WORK}/homes" || { incomplete 'the homes could not be listed'; return; }
   while IFS= read -r home; do
     [ -d "${home}" ] || continue
@@ -229,11 +296,17 @@ scan_homes() {
     case "${name}" in box_*) kind=box ;; esac
     # /home is root's, so a link in it is the operator's.
     real="$(readlink -f "${home}")" || { incomplete "${home} could not be resolved"; continue; }
+    mounted="$(mounts_below "${real}")" || { incomplete 'the mounts of this machine could not be read'; return; }
+    [ -z "${mounted}" ] ||
+      incomplete "${name}: a mounted file system is not read: $(printf '%s\n' "${mounted}" | sed -n 1p)"
     set -- "${real}"
     [ "${kind}" = home ] || [ ! -d "${BOX_TMP_ROOT}/${name}" ] || set -- "$@" "${BOX_TMP_ROOT}/${name}"
     # A home that went away meanwhile looks empty, not unreadable.
-    scan_owner "${kind}" "${name}" "$@" </dev/null && [ -d "${real}" ] ||
-      incomplete "${home} could not be read completely"
+    if ! scan_owner "${kind}" "${name}" "$@" </dev/null; then
+      incomplete "${name}: ${SCAN_ERROR}"
+    elif [ ! -d "${real}" ]; then
+      incomplete "${name}: the home went away while it was read"
+    fi
   done <"${WORK}/homes"
 }
 
@@ -244,16 +317,22 @@ scan_machine() {
     [ ! -d "${FICUS_HOST_ROOT}/${dir}" ] || set -- "$@" "${FICUS_HOST_ROOT}/${dir}"
   done
   [ "$#" -gt 0 ] || return 0
-  scan_owner machine host "$@" || incomplete 'the machine configuration could not be read completely'
+  scan_owner machine host "$@" || incomplete "machine configuration: ${SCAN_ERROR}"
 }
 
+# The retention of box archives, a step of its own next to the package cleanup.
 # Same names and age as prune_box_archives in box-provision.sh, which runs only
-# when a box is removed.
+# when a box is removed. A dry run only counts.
 prune_archives() {
+  local expired
   [ -d "${ARCHIVE_DIR}" ] || return 0
+  if "${DRY_RUN}"; then
+    expired="$(find "${ARCHIVE_DIR}" -maxdepth 1 -type f -name 'box_*.tar.gz' -mtime "+${ARCHIVE_DAYS}" | wc -l | tr -d ' ')"
+    log "box archives: DRY RUN ${expired} older than ${ARCHIVE_DAYS} days would be removed"
+    return 0
+  fi
   ARCHIVES_REMOVED="$(find "${ARCHIVE_DIR}" -maxdepth 1 -type f -name 'box_*.tar.gz' -mtime "+${ARCHIVE_DAYS}" -print -delete | wc -l | tr -d ' ')"
-  [ "${ARCHIVES_REMOVED}" -eq 0 ] ||
-    log "removed ${ARCHIVES_REMOVED} box archive(s) older than ${ARCHIVE_DAYS} days"
+  log "box archives: removed ${ARCHIVES_REMOVED} older than ${ARCHIVE_DAYS} days"
 }
 
 # An archive never changes, so its unpacked content is read once.
@@ -305,7 +384,8 @@ forget_removed_owners() {
         ! cut -d: -f1 "${FICUS_HOST_ROOT}/etc/passwd" | grep -Fxq -- "${name}" || continue
       fi
       rm -rf "${ROOTS_DIR:?}/${kind}/${name}"
-      rm -f "${STATE_DIR}/refs/${kind}/${name}" "${STATE_DIR}/refs/${kind}/${name}.content" "${entry}"
+      rm -f "${STATE_DIR}/refs/${kind}/${name}" "${STATE_DIR}/refs/${kind}/${name}.content" \
+        "${STATE_DIR}/refs/${kind}/${name}.mentions" "${entry}"
     done
   done
 }
@@ -409,12 +489,42 @@ record_unused() {
   log "DRY RUN store: ${STORE_PATHS} paths, $(mb "${STORE_BYTES}")"
   log "DRY RUN unused: ${UNUSED_PATHS} paths, $(mb "${UNUSED_BYTES}"): not needed by any of $(count_owners box) box(es), $(count_owners home) other home(s), $(count_owners archive) box archive(s), the machine or a running process"
   log "DRY RUN would delete now: $(wc -l <"${WORK}/plan" | tr -d ' ') paths, $(mb "${READY_BYTES}"): unused for at least ${UNUSED_DAYS} day(s)"
-  # Largest unused packages, all versions of a name together.
-  awk '{ name = substr($1, 34); sub(/-[0-9][^-]*.*$/, "", name); size[name] += $2; n[name]++ }
-       END { for (name in size) printf "%.0f %d %s\n", size[name], n[name], name }' "${WORK}/dead-sizes" |
-    sort -rn | sed -n 1,20p | while read -r bytes paths name; do
-    log "DRY RUN   $(mb "${bytes}") in ${paths} path(s): ${name}"
-  done
+  report_largest
+}
+
+# The 20 largest unused packages, all versions of a name together, and which homes
+# mention one of them in a file that does not keep it (MENTION_FILES).
+report_largest() {
+  local file kind bytes paths name owners json
+  for file in "${STATE_DIR}"/refs/*/*.mentions; do
+    [ -e "${file}" ] || continue
+    kind="${file%/*}"
+    name="${file##*/}"
+    sed "s#\$# ${kind##*/}/${name%.mentions}#" "${file}"
+  done >"${WORK}/mentioned"
+  awk '
+    FILENAME == ARGV[1] { if (index(" " where[$1] ",", " " $2 ",") == 0) where[$1] = where[$1] (where[$1] ? ", " : "") $2; next }
+    {
+      name = substr($1, 34); sub(/-[0-9][^-]*.*$/, "", name); size[name] += $2; n[name]++
+      count = split(where[substr($1, 1, 32)], homes, ", ")
+      for (i = 1; i <= count; i++) if (!((name, homes[i]) in seen)) {
+        seen[name, homes[i]] = 1
+        if (++shown[name] <= 3) owners[name] = owners[name] (owners[name] ? "," : "") homes[i]
+      }
+    }
+    END { for (name in size) printf "%.0f %d %s %s\n", size[name], n[name], name, (name in owners) ? owners[name] : "-" }
+  ' "${WORK}/mentioned" "${WORK}/dead-sizes" | sort -rn | sed -n 1,20p >"${WORK}/largest"
+  "${MENTIONS_COMPLETE}" || log 'DRY RUN not every file that could mention a package was read in time'
+  while read -r bytes paths name owners; do
+    if [ "${owners}" = - ]; then
+      log "DRY RUN   $(mb "${bytes}") in ${paths} path(s): ${name}; no mention found in a home"
+      json=''
+    else
+      log "DRY RUN   $(mb "${bytes}") in ${paths} path(s): ${name}; MENTIONED in ${owners}"
+      json="\"$(printf '%s' "${owners}" | sed 's/,/","/g')\""
+    fi
+    LARGEST="${LARGEST:+${LARGEST},}{\"name\":\"${name}\",\"bytes\":${bytes},\"paths\":${paths},\"mentionedIn\":[${json}]}"
+  done <"${WORK}/largest"
 }
 
 count_owners() { find "${STATE_DIR}/refs/$1" -name '*.scan' 2>/dev/null | wc -l | tr -d ' '; }
@@ -589,16 +699,16 @@ write_status() {
   [ ! -f "${STATE_DIR}/last-cleanup" ] || read -r at freed paths <"${STATE_DIR}/last-cleanup"
   count="$(find "${ARCHIVE_DIR}" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')"
   bytes="$(find "${ARCHIVE_DIR}" -maxdepth 1 -type f -printf '%s\n' 2>/dev/null | awk '{ sum += $1 } END { printf "%.0f", sum }')"
-  printf '{"version":1,"result":"%s","checkedAt":%s,"storeBytes":%s,"storePaths":%s,"unusedBytes":%s,"unusedPaths":%s,"readyBytes":%s,"lastCleanupAt":%s,"lastCleanupBytes":%s,"lastCleanupPaths":%s,"archives":%s,"archiveBytes":%s,"archivesRemoved":%s}\n' \
-    "$1" "$(now)" "${STORE_BYTES}" "${STORE_PATHS}" "${UNUSED_BYTES}" "${UNUSED_PATHS}" "${READY_BYTES}" \
-    "${at}" "${freed}" "${paths}" "${count}" "${bytes}" "${ARCHIVES_REMOVED}" >"${STATUS_FILE}.new" &&
+  printf '{"version":1,"mode":"%s","result":"%s","checkedAt":%s,"storeBytes":%s,"storePaths":%s,"unusedBytes":%s,"unusedPaths":%s,"readyBytes":%s,"lastCleanupAt":%s,"lastCleanupBytes":%s,"lastCleanupPaths":%s,"archives":%s,"archiveBytes":%s,"archivesRemoved":%s,"incompleteCount":%s,"incomplete":[%s],"mentionsComplete":%s,"largest":[%s]}\n' \
+    "$("${DRY_RUN}" && echo dry-run || echo auto)" "$1" "$(now)" "${STORE_BYTES}" "${STORE_PATHS}" "${UNUSED_BYTES}" "${UNUSED_PATHS}" "${READY_BYTES}" \
+    "${at}" "${freed}" "${paths}" "${count}" "${bytes}" "${ARCHIVES_REMOVED}" \
+    "${INCOMPLETE_COUNT}" "${INCOMPLETE}" "${MENTIONS_COMPLETE}" "${LARGEST}" >"${STATUS_FILE}.new" &&
     chmod 0644 "${STATUS_FILE}.new" && mv -f "${STATUS_FILE}.new" "${STATUS_FILE}"
   log "result: $1"
 }
 
 # Sets RESULT.
 run() {
-  prune_archives
   read_store || { RESULT=failed; log 'the Nix database could not be read'; return; }
   : >"${WORK}/devbox-dirs"
   scan_machine
@@ -678,6 +788,7 @@ main() {
   trap 'rm -rf "${WORK}"' EXIT
   SCAN_UNTIL=$(($(now) + SCAN_SECONDS))
   RESULT=failed
+  prune_archives
   run
   write_status "${RESULT}"
   [ "${RESULT}" != failed ]
