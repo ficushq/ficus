@@ -8,6 +8,7 @@ import { effectiveMachineScripts, type PrebuiltReadOpts } from './machine-prebui
 import { BOX_PROVISION_REMOTE_PATH } from './box-provision-artifact'
 import type { Machine } from './queries'
 import { updateMachine as updateMachineDefault } from './queries'
+import { boxSetAsideWarnings } from './machine-layout-preflight'
 import { buildScratchFileCommand } from './provision-scratch'
 import { defaultSshRunner } from './ssh'
 import type { SshRunner } from './ssh'
@@ -305,6 +306,7 @@ export async function bootstrapMachine(machine: Machine, deps: BootstrapDeps = {
           (result.stderr.trim() || result.stdout.trim())
       )
     }
+    for (const warning of boxSetAsideWarnings(result.stderr)) log.warn(`${machine.name}: ${warning}`)
     const capabilities = parseCapabilities(result.stdout)
     capabilities.appliedBootstrapVersion = bootstrapVersion
     if (capabilities.bunConvergence === 'current')

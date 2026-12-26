@@ -573,7 +573,15 @@ the script with real accounts.
 - **The machine does not depend on a box.** Each provision records the layout in
   the root-only `/var/lib/ficus/box-tmp/<user>/layout`, before it asks the box's
   own manager anything. The layout check before a machine bootstrap accepts a box
-  with that record and looks into the home only without it. A removal deletes it.
+  with that record. A removal deletes it. Only root-owned state refuses a machine:
+  its old root, browser or units, an unfinished migration journal, or the limits
+  file (`50-tau-box.conf`) from before the rename for a box without a record. The
+  release that migrated boxes deleted that file; a provision today leaves it, but
+  writes the record, which settles it. A box without a record whose home looks unexpected is set aside by
+  itself: the bootstrap continues, changes nothing in that home, and logs a
+  warning with the machine and the box (`box <user> set aside`). To settle it,
+  check the home for a `.tau` directory with files that are still needed, then
+  provision the box again, which writes the record.
 - **Not covered:** what a user-mode box configures in its own systemd user manager
   or Docker daemon (drop-ins, `daemon.json`) can still keep its own services from
   starting.
