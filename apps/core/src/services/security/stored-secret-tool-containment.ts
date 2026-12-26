@@ -1,5 +1,6 @@
 import type { BeforeToolCallContext, BeforeToolCallResult } from '@earendil-works/pi-agent-core'
 import { createLogger } from '../../lib/infra/logger'
+import { withDeadline } from '../../lib/infra/deadline'
 import type { ContentSafetyPort } from './content-safety'
 import {
   recordStoredSecretToolAudit,
@@ -15,6 +16,9 @@ const log = createLogger('stored-secret-containment')
  */
 export const STORED_SECRET_TOOL_REFUSAL =
   'A protected credential value appeared in this tool payload. The call was refused before execution; you must not retry using that value.'
+
+/** How long the end of a run waits for audit writes; a write that never answers must not hold it. */
+const AUDIT_SETTLE_DEADLINE_MS = 2 * 60_000
 
 export type StoredSecretToolAuditSink = (input: StoredSecretToolAuditInput) => Promise<void>
 
@@ -114,9 +118,12 @@ export class StoredSecretToolContainment {
     await this.#write(toolCallId, storedKeys, 'already_executed')
   }
 
-  /** Resolve once every queued audit write has settled. */
+  /** Resolve once every queued audit write has settled, or its deadline has passed. */
   async waitForAuditWrites(): Promise<void> {
-    await Promise.allSettled(this.#pending)
+    if (this.#pending.length === 0) return
+    await withDeadline('Stored-secret tool audit', AUDIT_SETTLE_DEADLINE_MS, () =>
+      Promise.allSettled(this.#pending)
+    ).catch((error) => log.error(`Audit writes of execution=${this.#executionId} have not settled:`, error))
   }
 
   async #write(

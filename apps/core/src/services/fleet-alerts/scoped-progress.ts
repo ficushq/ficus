@@ -1,6 +1,6 @@
 import { sql } from 'drizzle-orm'
-import { db } from '../../db'
-import { currentWorkflowActorSql } from '../workflows/membership-sql'
+import { currentWorkflowActorIdsSql } from '../workflows/membership-sql'
+import { SnapshotTimeLimit } from './snapshot-time-limit'
 
 export interface StreamDemandRoute {
   key: string
@@ -27,16 +27,42 @@ interface ClockRow extends Record<string, unknown> {
  * survive turn boundaries. Dispatch and closed admission waits start a fresh
  * eligibility window without pretending that an execution already ran.
  */
-export async function getStreamDemandClocks(routes: StreamDemandRoute[], now: Date) {
+export async function getStreamDemandClocks(routes: StreamDemandRoute[], now: Date, limit = new SnapshotTimeLimit()) {
   if (routes.length === 0) return new Map<string, ClockRow>()
-  const rows = await db.execute<ClockRow>(sql`
+  const rows = await limit.read<ClockRow>(streamDemandClocksQuery(routes, now))
+  return new Map(rows.map((row) => [row.key, row]))
+}
+
+/** Like the snapshot's base read, this runs every minute: it looks up each route's own rows only. */
+export function streamDemandClocksQuery(routes: StreamDemandRoute[], now: Date) {
+  return sql`
     WITH routes(key, stream_id, agent_id, attempt_id, step_id, delivery_version, request_id, ready_at) AS (VALUES ${sql.join(
       routes.map(
         (route) => sql`(${route.key}::text, ${route.streamId}::uuid, ${route.agentId ?? null}::uuid,
         ${route.attemptId ?? null}::integer, ${route.stepId ?? null}::text, ${route.deliveryVersion ?? null}::int, ${route.responseRequestId ?? null}::uuid, ${route.readyAt.toISOString()}::timestamptz)`
       ),
       sql`, `
-    )})
+    )}), open_stream_members AS MATERIALIZED (
+      SELECT stream.id AS stream_id, member.agent_id
+      FROM work_streams AS stream
+      LEFT JOIN LATERAL (
+        SELECT run.state, run.attempt_agents FROM work_stream_flow_runs AS run
+        WHERE run.work_stream_id = stream.id AND run.activated OFFSET 0
+      ) AS flow ON true
+      CROSS JOIN LATERAL (
+        SELECT unnest(stream.agent_ids)::text
+        UNION
+        SELECT actor.agent_id FROM (${currentWorkflowActorIdsSql(sql`flow`)}) AS actor(agent_id)
+      ) AS member(agent_id)
+      WHERE stream.status IN ('active', 'queued')
+    ), shared_routes AS MATERIALIZED (
+      -- Routes without an attempt whose agent also belongs to another open stream.
+      SELECT DISTINCT route.key
+      FROM routes AS route
+      JOIN open_stream_members AS member
+        ON member.agent_id = route.agent_id::text AND member.stream_id <> route.stream_id
+      WHERE route.attempt_id IS NULL
+    )
     SELECT route.key,
       GREATEST(route.ready_at, dispatch.created_at, receipt.created_at, closed_wait.closed_at,
         admission.ready_at, progress.at) AS "unservedSince",
@@ -92,27 +118,31 @@ export async function getStreamDemandClocks(routes: StreamDemandRoute[], now: Da
         AND waiter.ended_at <= ${now.toISOString()}::timestamptz
     ) AS admission ON true
     LEFT JOIN LATERAL (
-      SELECT execution.id, execution.agent_id, execution.status, execution.run_started_at, execution.ended_at
-      FROM executions AS execution
-      WHERE execution.agent_id = route.agent_id
-        AND execution.run_started_at IS NOT NULL AND execution.run_started_at <= ${now.toISOString()}::timestamptz
-        AND (
-          (execution.flow_context->>'workStreamId' = route.stream_id::text
+      SELECT * FROM (
+        (SELECT execution.id, execution.agent_id, execution.status, execution.started_at, execution.run_started_at, execution.ended_at
+          FROM executions AS execution
+          WHERE execution.agent_id = route.agent_id
+            AND execution.run_started_at IS NOT NULL AND execution.run_started_at <= ${now.toISOString()}::timestamptz
+            AND execution.flow_context IS NOT NULL AND execution.flow_context->>'workStreamId' = route.stream_id::text
             AND (route.attempt_id IS NULL OR (
               execution.flow_context->>'attemptId' = route.attempt_id::text
               AND execution.flow_context->>'stepId' = route.step_id
               AND (execution.flow_context->>'deliveryVersion') IS NOT DISTINCT FROM route.delivery_version::text
-            )))
-          OR (route.attempt_id IS NULL AND execution.flow_context IS NULL AND NOT EXISTS (
-            -- Legacy executions lack pinned provenance. Only an unambiguous
-            -- owner/stream association may use their progress as a fallback.
-            SELECT 1 FROM work_streams AS other
-            WHERE other.id <> route.stream_id AND other.status IN ('active', 'queued')
-              AND (route.agent_id = ANY(COALESCE(other.agent_ids, '{}'::uuid[]))
-                OR ${currentWorkflowActorSql(sql`other.id`, sql`route.agent_id`)})
-          ))
-        )
-      ORDER BY execution.run_started_at DESC, execution.started_at DESC, execution.id DESC
+            ))
+          ORDER BY execution.run_started_at DESC, execution.started_at DESC, execution.id DESC
+          LIMIT 1)
+        UNION ALL
+        -- Legacy executions lack pinned provenance. Only an unambiguous
+        -- owner/stream association may use their progress as a fallback.
+        (SELECT execution.id, execution.agent_id, execution.status, execution.started_at, execution.run_started_at, execution.ended_at
+          FROM executions AS execution
+          WHERE route.attempt_id IS NULL AND route.key NOT IN (SELECT key FROM shared_routes)
+            AND execution.agent_id = route.agent_id AND execution.flow_context IS NULL
+            AND execution.run_started_at IS NOT NULL AND execution.run_started_at <= ${now.toISOString()}::timestamptz
+          ORDER BY execution.run_started_at DESC, execution.started_at DESC, execution.id DESC
+          LIMIT 1)
+      ) AS candidate
+      ORDER BY run_started_at DESC, started_at DESC, id DESC
       LIMIT 1
     ) AS execution ON true
     LEFT JOIN LATERAL (
@@ -125,6 +155,5 @@ export async function getStreamDemandClocks(routes: StreamDemandRoute[], now: Da
             AND message.created_at >= execution.run_started_at AND message.created_at <= ${now.toISOString()}::timestamptz
           ORDER BY message.created_at DESC LIMIT 1)) AS at
     ) AS progress ON true
-  `)
-  return new Map(rows.map((row) => [row.key, row]))
+  `
 }

@@ -10,6 +10,8 @@
  * namespaces, label selectors) is server-side only, driven by env config.
  */
 
+import type { Readable } from 'node:stream'
+
 /** Logical components a client may request — the ONLY values accepted from clients. */
 export type SystemLogComponent = 'api' | 'worker'
 
@@ -28,7 +30,14 @@ export interface SystemLogStreamResult {
 export type SystemLogProviderId = 'k8s' | 'pm2' | 'systemd' | 'docker' | 'file' | 'unavailable'
 
 export type SystemLogErrorCode =
-  'CONFIG_INVALID' | 'PROVIDER_UNAVAILABLE' | 'TARGET_NOT_FOUND' | 'ACCESS_DENIED' | 'STREAM_FAILED'
+  | 'CONFIG_INVALID'
+  | 'PROVIDER_UNAVAILABLE'
+  | 'TARGET_NOT_FOUND'
+  | 'ACCESS_DENIED'
+  | 'STREAM_FAILED'
+  | 'SEARCH_INVALID'
+  | 'SEARCH_UNSUPPORTED'
+  | 'SEARCH_BUSY'
 
 /** A stable, client-safe error from a system log provider. */
 export class SystemLogProviderError extends Error {
@@ -49,6 +58,20 @@ export interface SystemLogProviderDescriptor {
     component: SystemLogComponent
     kind: 'pod' | 'process' | 'unit' | 'container' | 'file'
   }>
+}
+
+export interface LogSearchRange {
+  sinceMs: number
+  untilMs: number
+}
+
+/** One target of a search (a unit, file, container or pod). */
+export interface LogSearchSource {
+  component: SystemLogComponent
+  /** Put before every line; empty when the search has a single target. */
+  prefix: string
+  /** Open the target's log, oldest line first and limited to the range. Destroying the stream frees its resources. */
+  open: (signal: AbortSignal) => Promise<Readable>
 }
 
 /**
@@ -83,6 +106,9 @@ export interface SystemLogProvider {
     onError?: (err: Error) => void,
     onEnd?: () => void
   ): SystemLogStreamResult
+
+  /** Find the targets of a time-range search. Left out by providers that cannot read a time range. */
+  search?(components: SystemLogComponent[], range: LogSearchRange): Promise<LogSearchSource[]>
 }
 
 /** Maximum tail lines accepted from clients. */

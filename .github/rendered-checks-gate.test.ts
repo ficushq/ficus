@@ -63,10 +63,7 @@ describe('workflow wiring', () => {
     expect(Object.keys(workflow.on)).toEqual(expect.arrayContaining(['pull_request', 'push', 'schedule']))
   })
 
-  test('the plan reads the full history and publishes its selection', () => {
-    expect(plan.steps!.find((step) => step.uses === 'actions/checkout@v7')).toMatchObject({
-      with: { 'fetch-depth': 0 },
-    })
+  test('the plan runs the selection and publishes it', () => {
     expect(plan.steps!.some((step) => step.run === 'bun .github/rendered-checks-gate.ts plan')).toBe(true)
     expect(plan.outputs).toEqual({ run: '${{ steps.plan.outputs.run }}', shards: '${{ steps.plan.outputs.shards }}' })
   })

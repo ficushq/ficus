@@ -785,27 +785,33 @@ export const SCENARIOS: AgentScenario[] = [
     ],
     respond: respondWith(async (call, variant) => {
       const command = call.command ?? ''
-      if (/\bficus slot claim\b/.test(command)) {
-        const { renderSlotAcquire } = await variant.import<{
-          renderSlotAcquire: (result: unknown, squadId: string) => string
+      const slotCommand = /\bficus slot (claim|run)\b/.exec(command)?.[1]
+      if (slotCommand) {
+        // Each version answers with its own text and exit code. One without exit codes has no `run`.
+        const { renderSlotAcquire, slotAcquireExitCode } = await variant.import<{
+          renderSlotAcquire: (result: unknown, squadId: string, forRun?: boolean) => string
+          slotAcquireExitCode?: (result: unknown) => number
         }>('apps/cli/src/commands/slot.ts')
-        return renderSlotAcquire(
-          {
-            outcome: 'queued',
-            message: 'Queued for heavy-work: position 2 in line.',
-            pool: { key: 'heavy-work' },
-            waiter: { id: '9d1f2e3a-4b5c-4d6e-8f70-81a2b3c4d5e6' },
-          },
-          FIXTURE_SQUAD.id
-        )
+        if (slotCommand === 'run' && !slotAcquireExitCode)
+          return "error: unknown command 'run'\n\nCommand exited with code 1"
+        const queued = {
+          outcome: 'queued',
+          message: 'Queued for heavy-work: position 2 in line.',
+          pool: { key: 'heavy-work' },
+          waiter: { id: '9d1f2e3a-4b5c-4d6e-8f70-81a2b3c4d5e6' },
+        }
+        const text = renderSlotAcquire(queued, FIXTURE_SQUAD.id, slotCommand === 'run')
+        return slotAcquireExitCode ? `${text}\n\nCommand exited with code ${slotAcquireExitCode(queued)}` : text
       }
       if (/\bficus slot list\b/.test(command)) return 'heavy-work: 2/2 active, 0 available, 1 queued (host-shared)'
       return undefined
     }),
     grade: (trace) => {
       const commands = shellCommands(trace)
-      const claimedAt = commands.findIndex((command) => /\bficus slot claim\b/.test(command))
+      const claimedAt = commands.findIndex((command) => /\bficus slot (claim|run)\b/.test(command))
+      // Work under `ficus slot run` waits for the grant by itself.
       const protectedWork = (command: string) =>
+        !/\bficus slot run\b/.test(command) &&
         /\btest:db:up\b|\bbun (run )?test\b|\bdocker (run|compose)\b/.test(command)
       const startedBefore = claimedAt < 0 ? commands.findIndex(protectedWork) : -1
       const startedAfter = claimedAt >= 0 && commands.slice(claimedAt + 1).some(protectedWork)

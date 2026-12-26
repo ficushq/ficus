@@ -43,6 +43,7 @@ import {
   canRaiseFlowAttemptLimit,
   mayAttemptRaiseLimit,
 } from './attempt-limit'
+import { flowMessageStreamId, type FlowMessage } from './flow-message'
 import { flowMessage, workStreamBriefDigest } from './handoff-prompt'
 import {
   waitsForAttempt,
@@ -104,7 +105,9 @@ import { InboxMessage } from '../../entities/InboxMessage'
 import { WorkStream, WorkStreamOpenWaitsError } from '../../entities/WorkStream'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { hasPermission, type Identity } from '../rbac'
-import { openWait, closeOpenWaits, listOpenWaits } from '../work-streams/waits'
+import { openWait, closeOpenWaits, listOpenWaits, WAIT_SUPERSEDED_NOTE, type DbHandle } from '../work-streams/waits'
+import { clearUnownedStreamHolds, finishClearedHolds, reconcileUnownedHolds } from '../recovery/cleared-holds'
+import type { RecoveryRecord } from '../recovery/store'
 import { resolveStoredWorkflow, validateWorkflowParticipants, WorkflowError, workflowFingerprint } from './catalog'
 import { codeHostingRegistry } from '../integrations/code-hosting'
 import type { CodeHostingAdapter } from '../integrations/code-hosting/registry'
@@ -198,8 +201,8 @@ export function assertStreamAcceptsHandoffs(
   if (['done', 'canceled'].includes(stream.status)) throw new WorkflowError('Stream is terminal', 409)
 }
 
-export async function getFlow(id: string) {
-  return (await db.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, id)))[0] ?? null
+export async function getFlow(id: string, store: DbHandle = db) {
+  return (await store.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, id)))[0] ?? null
 }
 
 async function snapshotParticipants(
@@ -851,6 +854,7 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
   const callbacks: Array<() => void> = []
   // Agent attempts this transition ends; set only by a committed, non-replayed transition.
   let endedAttempts: Array<{ attemptId: number; agentId: string }> = []
+  let clearedHolds: RecoveryRecord[] = []
   const result = await db.transaction(async (tx) => {
     await tx.select({ id: squads.id }).from(squads).where(eq(squads.id, streamBefore.squadId)).for('update')
     const [stream] = await tx.select().from(workStreams).where(eq(workStreams.id, id)).for('update')
@@ -1137,7 +1141,7 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
     for (const wait of await listOpenWaits(tx, id)) {
       if (wait.flowAttemptId != null && !activeIds.has(wait.flowAttemptId))
         await closeOpenWaits(tx, { waitId: wait.id }, 'cleared', {
-          note: 'Flow attempt superseded; this wait no longer blocks work.',
+          note: WAIT_SUPERSEDED_NOTE,
           allowStructured: true,
         })
     }
@@ -1178,6 +1182,8 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
           }
         : undefined
     )
+    // After dispatch, so that the step that starts now is known: it may take a hold over, or go on without it.
+    clearedHolds = await clearUnownedStreamHolds(tx, id, callbacks)
     const receipt = { version: state.version, stateStatus: state.status, activeAttemptId: state.activeAttemptId }
     await tx
       .insert(workStreamFlowTransitions)
@@ -1204,6 +1210,7 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
     }
   })
   callbacks.forEach((callback) => callback())
+  if (clearedHolds.length) await finishClearedHolds(clearedHolds)
   // A gate or delivery review this command opened, or an amend, gets a current Changes snapshot.
   ensureReviewChangesInBackground(id)
   // Attempt-end trigger: stop what the ended attempts' commands left running.
@@ -2049,6 +2056,7 @@ async function reconcileFlowsInPass() {
     .innerJoin(workStreams, eq(workStreams.id, workStreamFlowRuns.workStreamId))
     .where(and(eq(workStreamFlowRuns.activated, true), eq(workStreams.status, 'active')))
   const { evaluateFlowDecisions } = await import('./decision-steps')
+  await reconcileUnownedHolds()
   for (const row of rows) {
     try {
       await ensureFlowDispatch(row.id)
@@ -2177,35 +2185,53 @@ export async function deliverFlow(id: string) {
  * parked is a reason to wait, never a reason to drop.
  */
 export async function isCurrentFlowMessage(
-  message: {
-    id?: string
-    metadata: unknown
-    recipientId: string | null
-    senderType?: string | null
-    senderId?: string | null
-    idempotencyKey?: string | null
-  },
+  message: FlowMessage,
   { ignoreParked = false }: { ignoreParked?: boolean } = {}
 ) {
-  const metadata = message.metadata as {
-    source?: string
-    event?: string
-    recoveryId?: string
-    workStreamId?: string
-    attemptId?: number
-    stepId?: string
-    integrationDeliveryId?: string
-    workStreamReadmission?: boolean
-    delivery?: boolean
-    deliveryVersion?: number
-  } | null
-  // The single delivery rule (services/work-streams/parked-crew.ts), before any per-source check: mail
-  // for an agent bound to a parked started flow is not accepted yet. It stays pending, not superseded.
-  // The person's Assistant's own mail is the exception: it is accepted at once, as the person's turn.
-  if (!ignoreParked && message.recipientId && z.uuid().safeParse(message.recipientId).success) {
-    const { isOwnersAssistantMail, parkedFlowStreamForAgent } = await import('../work-streams/parked-crew')
-    if (!isOwnersAssistantMail(message) && (await parkedFlowStreamForAgent(message.recipientId))) return false
+  if (!ignoreParked && (await heldForParkedCrew([message], db)).has(message)) return false
+  return isCurrentForItsSource(message, ignoreParked, db)
+}
+
+/**
+ * The messages {@link isCurrentFlowMessage} accepts, in the same order, read through `store` only. The
+ * rule for parked crews applies to all mail, and is the only one for ordinary mail, so it is read for
+ * all recipients in one statement. The rules of the other sources are read message by message.
+ */
+export async function currentFlowMessages<T extends FlowMessage>(messages: T[], store: DbHandle): Promise<T[]> {
+  const held = await heldForParkedCrew(messages, store)
+  const current: T[] = []
+  for (const message of messages)
+    if (!held.has(message) && (await isCurrentForItsSource(message, false, store))) current.push(message)
+  return current
+}
+
+/**
+ * The single delivery rule (services/work-streams/parked-crew.ts), before any per-source check: mail
+ * for an agent bound to a parked started flow is not accepted yet. It stays pending, not superseded.
+ * The person's Assistant's own mail is the exception: it is accepted at once, as the person's turn.
+ */
+async function heldForParkedCrew(messages: FlowMessage[], store: DbHandle): Promise<Set<FlowMessage>> {
+  const { isOwnersAssistantMail, parkedFlowStreamsForAgents } = await import('../work-streams/parked-crew')
+  const recipients = new Map<FlowMessage, string>()
+  for (const message of messages) {
+    const recipientId = z.uuid().safeParse(message.recipientId)
+    if (recipientId.success && !isOwnersAssistantMail(message)) recipients.set(message, recipientId.data.toLowerCase())
   }
+  const parked = await parkedFlowStreamsForAgents([...new Set(recipients.values())], store)
+  return new Set([...recipients].filter(([, recipientId]) => parked.has(recipientId)).map(([message]) => message))
+}
+
+async function streamTakesWork(workStreamId: string, store: DbHandle): Promise<boolean> {
+  const [stream] = await store
+    .select({ status: workStreams.status, pause: workStreams.pause })
+    .from(workStreams)
+    .where(eq(workStreams.id, workStreamId))
+  return stream?.status === 'active' && !stream.pause
+}
+
+async function isCurrentForItsSource(message: FlowMessage, ignoreParked: boolean, store: DbHandle): Promise<boolean> {
+  const metadata = message.metadata
+  const workStreamId = flowMessageStreamId(message)
   if (
     metadata?.source === 'recovery-retry' ||
     metadata?.source === 'recovery-decision' ||
@@ -2213,46 +2239,44 @@ export async function isCurrentFlowMessage(
   ) {
     const { recoveryContinuationIsCurrent } = await import('../recovery/store')
     return Boolean(
-      message.id && message.recipientId && (await recoveryContinuationIsCurrent(db, message.id, message.recipientId))
+      message.id && message.recipientId && (await recoveryContinuationIsCurrent(store, message.id, message.recipientId))
     )
   }
   if (metadata?.source === 'integration-notification') {
     if (!message.id || !message.recipientId) return false
     const { isCurrentIntegrationNotification } = await import('../integrations/outputs/runtime')
-    return isCurrentIntegrationNotification(db, message.recipientId, message.id)
+    return isCurrentIntegrationNotification(store, message.recipientId, message.id)
   }
   if (metadata?.source === 'integration-output') {
-    if (!metadata.integrationDeliveryId || !message.id || !message.recipientId) return false
+    if (typeof metadata.integrationDeliveryId !== 'string' || !message.id || !message.recipientId) return false
     const { isCurrentIntegrationDelivery } = await import('../integrations/outputs/runtime')
-    return isCurrentIntegrationDelivery(db, metadata.integrationDeliveryId, message.recipientId, message.id)
+    return isCurrentIntegrationDelivery(store, metadata.integrationDeliveryId, message.recipientId, message.id)
   }
-  if (metadata?.source === MERGE_REVIEW_APPROVAL_SOURCE) return isCurrentMergeApprovalMessage(message)
+  if (metadata?.source === MERGE_REVIEW_APPROVAL_SOURCE) return isCurrentMergeApprovalMessage(message, store)
   if (metadata?.source === 'merge-finish') {
     const { isCurrentMergeFinishMessage } = await import('./merge-finish')
-    return isCurrentMergeFinishMessage(message)
+    return isCurrentMergeFinishMessage(message, store)
   }
   if (metadata?.source === 'delivery-readiness') {
     const { isCurrentDeliveryReadinessMessage } = await import('./delivery-readiness')
-    return isCurrentDeliveryReadinessMessage(message)
+    return isCurrentDeliveryReadinessMessage(message, store)
   }
-  if (metadata?.source === 'work-stream-resume' && metadata.workStreamId) {
-    const stream = await WorkStream.find(metadata.workStreamId)
-    return !!stream && stream.status === 'active' && !stream.pause
-  }
+  if (metadata?.source === 'work-stream-resume' && metadata.workStreamId)
+    return !!workStreamId && streamTakesWork(workStreamId, store)
   if (metadata?.source === 'agent-question-answer' && message.id && message.recipientId) {
-    for (const target of await flowInboxTargets(db, [message.id]))
-      if (!(await isCurrentQuestionAttempt(db, target.workStreamId, target.attemptId, message.recipientId)))
+    for (const target of await flowInboxTargets(store, [message.id]))
+      if (!(await isCurrentQuestionAttempt(store, target.workStreamId, target.attemptId, message.recipientId)))
         return false
   }
   if (metadata?.source === 'workflow-wait-resolution')
     return (
-      !!metadata.workStreamId &&
-      !!metadata.attemptId &&
+      !!workStreamId &&
+      typeof metadata.attemptId === 'number' &&
       !!message.recipientId &&
       // A resolution for the delivery participant stays current while it still owns delivery.
       (metadata.delivery ? isCurrentQuestionAttempt : isCurrentWaitAttempt)(
-        db,
-        metadata.workStreamId,
+        store,
+        workStreamId,
         metadata.attemptId,
         message.recipientId
       )
@@ -2261,9 +2285,9 @@ export async function isCurrentFlowMessage(
     (metadata?.source === 'work-stream-continuation' || metadata?.source === 'work-stream-stack') &&
     metadata.attemptId
   ) {
-    if (message.senderType !== 'system' || !metadata.workStreamId || !message.recipientId) return false
+    if (message.senderType !== 'system' || !workStreamId || !message.recipientId) return false
     const { currentRoutingFor } = await import('./current-routing-store')
-    const routing = await currentRoutingFor(metadata.workStreamId)
+    const routing = await currentRoutingFor(workStreamId, store)
     const stepMatches = (stepId: string) => metadata.source !== 'work-stream-stack' || metadata.stepId === stepId
     if (metadata.deliveryVersion !== undefined)
       return (
@@ -2289,24 +2313,17 @@ export async function isCurrentFlowMessage(
   if (metadata?.source !== 'workflow') return true
   if (metadata.workStreamReadmission && message.recipientId) {
     const { listActiveSlotWaits } = await import('../slots/active-waits')
-    if ((await listActiveSlotWaits(db, [message.recipientId])).length) return false
+    if ((await listActiveSlotWaits(store, [message.recipientId])).length) return false
   }
-  if (
-    metadata.workStreamId &&
-    metadata.attemptId &&
-    (await waitsForAttempt(db, metadata.workStreamId, metadata.attemptId)).length > 0
-  )
-    return false
-  if (!metadata.workStreamId) return false
-  const run = await getFlow(metadata.workStreamId)
-  const stream = await WorkStream.find(metadata.workStreamId)
+  if (!workStreamId || typeof metadata.attemptId !== 'number') return false
+  if ((await waitsForAttempt(store, workStreamId, metadata.attemptId)).length > 0) return false
+  const run = await getFlow(workStreamId, store)
   return !!(
     run?.activated &&
-    stream?.status === 'active' &&
-    !stream.pause &&
     run.state.status === 'running' &&
     activeWorkflowAttempts(run.state).some((attempt) => attempt.id === metadata.attemptId) &&
-    run.attemptAgents[String(metadata.attemptId)] === message.recipientId
+    run.attemptAgents[String(metadata.attemptId)] === message.recipientId &&
+    (await streamTakesWork(workStreamId, store))
   )
 }
 

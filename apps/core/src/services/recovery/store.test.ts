@@ -7,6 +7,7 @@ import { AgentType } from '../../entities/AgentType'
 import { Squad } from '../../entities/Squad'
 import { storedLegacyWorkStream } from '../../test-utils/stored-legacy-work-stream'
 import { createTestAdmin, cleanupTestRbac } from '../../test-utils'
+import { heldWaitCloseConfirmation } from '../../test-utils/wait-close-confirmation'
 import type { WorkStream } from '../../entities/WorkStream'
 import type { Execution } from '../../entities/Execution'
 
@@ -836,6 +837,7 @@ test('real bash nonzero exits, confirmed timeouts and file validation never cons
     return Object.assign(emitter, {
       invocationId: 'feedback',
       cancel: () => {},
+      disconnect: () => {},
       cancelAndWait: async () => {},
     }) as ReturnType<typeof client.bash>
   }
@@ -1420,6 +1422,43 @@ test('explained feedback is not confirmation that a previously failing operation
   expect(record!.state.state).toBe('resolved')
 }, 10000)
 
+test('a queued slot claim is a confirmed answer, never a failed command', async () => {
+  const { Type } = await import('@sinclair/typebox')
+  const { wrapToolWithRecovery } = await import('./runtime')
+  const { recoveryEpisodes } = await import('../../db')
+  const { SLOT_QUEUED_HEADLINE } = await import('@ficus/shared')
+  let lost = true
+  const tool = wrapToolWithRecovery(
+    {
+      name: 'bash',
+      label: 'Bash',
+      description: 'fixture',
+      parameters: Type.Any(),
+      execute: async () => {
+        if (lost) throw new Error('Lost outcome')
+        return {
+          content: [{ type: 'text' as const, text: `${SLOT_QUEUED_HEADLINE}\n\nCommand exited with code 75` }],
+          details: {},
+          isError: true,
+          structuredContent: { output: SLOT_QUEUED_HEADLINE, exit_code: 75 },
+        }
+      },
+    },
+    () => ({ agentId: worker.id, executionId: execution.id })
+  )
+  const claim = { command: 'ficus slot claim heavy-work' }
+  await expect(executeTool(tool, 'lost', claim)).rejects.toThrow('Lost outcome')
+  lost = false
+  // More often than the unexplained-failure budget allows.
+  for (let index = 0; index < 4; index++)
+    expect(await executeTool(tool, `queued-${index}`, claim)).toMatchObject({
+      isError: false,
+      structuredContent: { exit_code: 75 },
+    })
+  const records = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.agentId, worker.id))
+  expect(records.map((record) => record.state.state)).toEqual(['resolved'])
+}, 10000)
+
 test('temporary manager unavailability escalates only the current record', async () => {
   const api = await store()
   const managerId = squad.managerAgentId!
@@ -1481,6 +1520,7 @@ test('executor error frames with exit 127 count; completed commands with exit 12
     return Object.assign(emitter, {
       invocationId: 'feedback',
       cancel: () => {},
+      disconnect: () => {},
       cancelAndWait: async () => {},
     }) as ReturnType<typeof client.bash>
   }
@@ -2329,7 +2369,7 @@ test.each([
 ] as const)('a %s execution failure cannot rebind to the current session', async (origin, attemptId) => {
   const { createBlankWorkflow, createWorkflowRun, resolveWorkflow } = await import('@ficus/shared')
   const { executions, workStreamFlowRuns, workflowBindings } = await import('../../db')
-  const { recoveryContinuationIsCurrent, recordRecoveryFailure, decideRecovery } = await store()
+  const { recordRecoveryFailure } = await store()
   const definition = createBlankWorkflow()
   const state = createWorkflowRun(definition)
   const first = state.attempts[0]!
@@ -2399,19 +2439,17 @@ test.each([
   const { recoveryEpisodes } = await import('../../db')
   const [untouched] = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.id, successorRecord.id))
   expect(untouched?.state).toMatchObject({ state: 'recovering', failures: 1, cycleFailures: 1 })
-  expect(record.flowAttemptId).toBe(attemptId)
+  // Counted for the agent, not for either attempt, and its old request is not run again.
+  expect(record.flowAttemptId).toBeNull()
   expect(record.waitId).toBeNull()
-  expect(record.state).toMatchObject({ state: 'waiting-owner', failures: 1, cycleFailures: 1 })
-  await expect(
-    decideRecovery(record.id, { action: 'continue', expectedVersion: record.version }, { userId: ownerId })
-  ).rejects.toThrow('owning attempt')
-  const diagnostics = await db
-    .select()
-    .from(inbox)
-    .where(sql`${inbox.metadata}->>'recoveryId' = ${record.id}`)
-  expect(diagnostics.some((row) => row.recipientId === ownerId && row.recipientType === 'user')).toBe(true)
+  expect(record.state).toMatchObject({ state: 'recovering', failures: 1, cycleFailures: 1, withoutAttempt: true })
+  expect(
+    await db
+      .select()
+      .from(inbox)
+      .where(sql`${inbox.metadata}->>'recoveryId' = ${record.id}`)
+  ).toHaveLength(0)
   expect(await db.select().from(inbox).where(eq(inbox.recipientId, worker.id))).toHaveLength(before.length)
-  for (const message of diagnostics) expect(await recoveryContinuationIsCurrent(db, message.id, worker.id)).toBe(false)
 })
 
 test('recovery for an actionable delivery retains its exact completed attempt and flow version', async () => {
@@ -2505,14 +2543,13 @@ async function waitDismissalHarness(waitId: string) {
   dismissals.recordPush(['user-a', 'user-b'], `action:${waitId}`, [pushRef.wait(waitId)])
   const announced: string[][] = []
   const offAnnounced = eventEmitter.on('workStream.waitsClosed', (data) => announced.push(data.waitIds))
-  const offTriggers = registerPushDismissTriggers(eventEmitter, () => dismissals, {
-    delayMs: 20,
-    closedWaitIds: committedClosedWaitIds,
-  })
+  const { confirmation, settled } = heldWaitCloseConfirmation(committedClosedWaitIds)
+  const offTriggers = registerPushDismissTriggers(eventEmitter, () => dismissals, confirmation)
   return {
     announced,
+    /** Call once the decision has returned, so its transaction has committed. */
     async dismissedUsers() {
-      await Bun.sleep(150)
+      await settled()
       const users = queue.pendingUsers().sort()
       await queue.flushAll()
       return users

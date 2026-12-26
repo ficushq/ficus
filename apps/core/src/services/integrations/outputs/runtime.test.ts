@@ -49,6 +49,7 @@ import { lockFlowInboxDelivery } from '../../work-streams/wait-scope'
 import { CI_DRAFT_NOTICE, githubOutputAdapter } from './github'
 import { checksFact } from '../../../test-utils/github-checks'
 import { endTurnWaitingForRow, retryUnmatchedOutputs } from '../../../test-utils/end-stalled-turn'
+import { stallCheckCounts } from '../../../test-utils/stall-check'
 
 const prefix = `outputs-${randomUUID()}`
 const eventIds: string[] = []
@@ -653,9 +654,11 @@ test('completion-ready flows retain their chosen consumer, but reopening fences 
   expect(target.version).toBe((await getFlow(id))!.version)
   const [message] = await db.select().from(inbox).where(eq(inbox.id, target.inboxId))
   expect(await isCurrentFlowMessage(message!)).toBe(true)
+  expect(await stallCheckCounts(target.inboxId)).toBe(true)
   const { reopenFlow } = await import('../../workflows/execution')
   await db.transaction((tx) => reopenFlow(tx, id))
   expect(await isCurrentFlowMessage(message!)).toBe(false)
+  expect(await stallCheckCounts(target.inboxId)).toBe(false)
 })
 
 test('a second issue assignment keeps the trigger receipt and cannot duplicate legacy routing', async () => {
@@ -1002,9 +1005,13 @@ test('native issue notices deduplicate without shell commands and require live s
     const messages = await db.select().from(inbox).where(eq(inbox.recipientId, managerId))
     expect(messages).toHaveLength(1)
     expect(messages[0]!.metadata).toMatchObject({ source: 'integration-notification', integrationEventId: ids[0] })
+    expect(await isCurrentFlowMessage(messages[0]!)).toBe(true)
+    expect(await stallCheckCounts(messages[0]!.id)).toBe(true)
     await db
       .delete(integrationConnectionAssignments)
       .where(eq(integrationConnectionAssignments.connectionId, connectionId))
+    expect(await isCurrentFlowMessage(messages[0]!)).toBe(false)
+    expect(await stallCheckCounts(messages[0]!.id)).toBe(false)
     await expect(
       publishIntegrationOutput('github', { ...assigned, eventKey: randomUUID() }, authority)
     ).rejects.toThrow('not assigned')

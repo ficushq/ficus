@@ -11,6 +11,8 @@
  * unreachable API. The plain GET never upgrades, so it cannot start a stream.
  */
 
+import type { LogSearchInput } from '@ficus/shared'
+
 export type SystemLogsComponent = 'api' | 'worker' | 'all'
 
 export interface SystemLogsWsUrlOptions {
@@ -19,6 +21,8 @@ export interface SystemLogsWsUrlOptions {
   component: SystemLogsComponent
   tail: number
   follow: boolean
+  /** Search a time range instead of reading the newest lines. Needs `follow: false`. */
+  search?: LogSearchInput
 }
 
 export interface SystemLogsWsRequest {
@@ -35,6 +39,8 @@ export function buildSystemLogsWsUrl(opts: Omit<SystemLogsWsUrlOptions, 'token'>
   params.set('component', opts.component)
   params.set('tailLines', String(Math.min(Math.max(opts.tail, 1), 5000)))
   if (!opts.follow) params.set('follow', 'false')
+  // The search itself follows as a message, because proxies record URLs and the pattern can hold something private.
+  if (opts.search) params.set('search', 'message')
   return `${wsBase}/ws/system/logs?${params}`
 }
 
@@ -128,7 +134,8 @@ export async function diagnoseSystemLogsConnection(
   if (response.status === 401) {
     message =
       `${PREFIX} (${status}): the server did not accept this CLI's credentials. ` +
-      'Sign in again with "ficus auth login", or check FICUS_TOKEN in an agent shell.'
+      'Sign in again with "ficus auth login", or check FICUS_TOKEN in an agent shell. ' +
+      'A background monitor cannot read system logs: its token is read-only and is refused here.'
   } else if (response.status === 403) {
     message =
       `${PREFIX} (${status}): this identity does not hold the system:logs permission.${said} ` +
@@ -193,6 +200,7 @@ export async function streamSystemLogs(opts: SystemLogsWsUrlOptions, deps: Strea
     let settled = false
     let stoppedByUser = false
     let serverError: string | null = null
+    let searchConfirmed = opts.search === undefined
 
     const unregister = onSignal(() => {
       stoppedByUser = true
@@ -225,6 +233,7 @@ export async function streamSystemLogs(opts: SystemLogsWsUrlOptions, deps: Strea
     }
 
     ws.onmessage = (event) => {
+      if (settled) return
       const data: unknown = event.data
       if (data instanceof ArrayBuffer) {
         stdout(new Uint8Array(data))
@@ -236,10 +245,29 @@ export async function streamSystemLogs(opts: SystemLogsWsUrlOptions, deps: Strea
       }
       if (typeof data === 'string') {
         try {
-          const msg = JSON.parse(data) as { type?: string; message?: string }
+          const msg = JSON.parse(data) as { type?: string; message?: string; search?: unknown }
+          if (msg.type === 'search-ready') {
+            // Sent as typed: the server resolves durations against its own clock, which also stamps the logs.
+            ws.send(JSON.stringify({ type: 'search', ...opts.search }))
+            return
+          }
+          if (msg.type === 'info' && !searchConfirmed) {
+            // A server that does not know search messages sends the newest lines, which would look like a result.
+            if (!msg.search) {
+              finish(
+                new Error(
+                  'This Ficus server does not support --since, --until and --grep for system logs. Update the server first.'
+                )
+              )
+              ws.close(1000, 'client')
+              return
+            }
+            searchConfirmed = true
+          }
           if (msg.type === 'error') {
             serverError = msg.message ?? 'error'
-            stderr(`\x1b[31m[${serverError}]\x1b[0m\n`)
+            // A failed search has nothing else to show, so its reason is the error of the command.
+            if (!opts.search) stderr(`\x1b[31m[${serverError}]\x1b[0m\n`)
           } else if (msg.type === 'info') stderr(`\x1b[33m[${msg.message ?? 'info'}]\x1b[0m\n`)
         } catch {
           stdout(data)
@@ -255,6 +283,7 @@ export async function streamSystemLogs(opts: SystemLogsWsUrlOptions, deps: Strea
     ws.onclose = (event) => {
       if (!opened) return failBeforeOpen()
       if (event.code === 1000 || stoppedByUser) return finish()
+      if (opts.search && serverError) return finish(new Error(`The log search failed: ${serverError}`))
       const detail = serverError ? ` The server reported: ${serverError}.` : ''
       finish(new Error(`System log stream closed unexpectedly (${describeClose(event)}).${detail}`))
     }

@@ -12,6 +12,11 @@ permissions:
 concurrency:
   group: cla-${{ github.event.pull_request.number || github.event.issue.number }}
   cancel-in-progress: false
+env:
+  # Give up on a git download that stays under 1,000 bytes a second for 30 seconds.
+  # actions/checkout and .github/fetch-with-retry.sh then try again (docs/wiki/ci-cd.md).
+  GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+  GIT_HTTP_LOW_SPEED_TIME: '30'
 jobs:
   cla:
     name: CLA automation

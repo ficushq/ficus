@@ -39,6 +39,7 @@ import { useRef } from 'react'
 import { useVisualViewportShell } from './hooks/useVisualViewportShell'
 import { DesktopNotifications } from './components/DesktopNotifications'
 import { NeedsYouNotifications } from './components/NeedsYouNotifications'
+import { RecoveryClearedNotice } from './components/RecoveryClearedNotice'
 import { ScreenshotFiling } from './components/ScreenshotFiling'
 import { useDesktopShellChrome } from './hooks/useDesktopShellChrome'
 
@@ -166,6 +167,7 @@ export default function App() {
           <div className="relative grow min-h-0 flex flex-col overflow-hidden overscroll-none">
             {/* A new question or review for the signed-in user: a card at the top right of every page */}
             <NeedsYouNotifications />
+            <RecoveryClearedNotice />
             <main
               data-testid="app-scroll-container"
               className="ficus-app-main grow min-h-0 flex flex-col overflow-y-auto overscroll-contain [-webkit-overflow-scrolling:touch] max-w-7xl w-full mx-auto p-4 md:pt-6 md:px-6"

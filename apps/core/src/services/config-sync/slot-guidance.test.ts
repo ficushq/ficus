@@ -14,6 +14,10 @@ test('the generated Slot Pools section defines the complete slot use protocol', 
     // `queued` is not ownership rather than sending agents to `subscribe`.
     'queues you automatically',
     'not ownership',
+    // The exit code stops chained work, but an older CLI still exits 0 when queued.
+    '75 when it is `queued`',
+    'still read the returned `outcome`',
+    'ficus slot run <key> -- <command>',
     'end the turn',
     'grant wake',
     'Renew only',

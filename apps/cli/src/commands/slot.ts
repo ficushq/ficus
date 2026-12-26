@@ -1,3 +1,4 @@
+import { SLOT_NOT_HELD_EXIT_CODE, SLOT_QUEUED_EXIT_CODE, SLOT_QUEUED_HEADLINE } from '@ficus/shared'
 import { Command } from 'commander'
 import {
   apiDelete as defaultApiDelete,
@@ -5,7 +6,8 @@ import {
   apiPatch as defaultApiPatch,
   apiPost as defaultApiPost,
 } from '../client'
-import { output as defaultOutput, outputError } from '../output'
+import { isQuietMode, output as defaultOutput, outputError } from '../output'
+import { catchSignals, runCommandWithClaim, systemSlotRunDependencies, type SlotRunDependencies } from './slot-run'
 
 const MAX_CAPACITY = 1_000
 const DEFAULT_HISTORY_LIMIT = 50
@@ -13,6 +15,7 @@ const MAX_HISTORY_LIMIT = 100
 const MIN_TIMEOUT_MS = 60_000
 const MAX_TIMEOUT_MS = 86_400_000
 const MAX_USAGE_LENGTH = 1_000
+const CLAIM_TIMEOUT_MS = 30_000
 const DURATION = /^(\d+)(ms|s|m|h|d)$/
 
 type SlotOptions = { squad?: string }
@@ -22,6 +25,9 @@ export interface SlotCommandDependencies {
   apiPatch: typeof defaultApiPatch
   apiDelete: typeof defaultApiDelete
   output: typeof defaultOutput
+  setExitCode?: (code: number) => void
+  /** How `slot run` starts and stops its command. */
+  runner?: Omit<SlotRunDependencies, 'apiPost' | 'apiDelete'>
 }
 
 const defaultDependencies: SlotCommandDependencies = {
@@ -244,7 +250,63 @@ export function renderSlotHistory(page: SlotHistoryPage, key: string, squadId: s
   return lines.join('\n')
 }
 
-export function renderSlotAcquire(result: SlotAcquireResponse, squadId: string): string {
+/**
+ * What a claim or subscribe tells the shell: 0 only when the protected work may start, so that a
+ * command chained with `&&` never runs without the slot. An answer this CLI does not know is an error.
+ */
+export function slotAcquireExitCode(result: Pick<SlotAcquireResponse, 'outcome'>): number {
+  switch (result.outcome) {
+    case 'granted':
+    case 'disabled':
+      return 0
+    case 'queued':
+      return SLOT_QUEUED_EXIT_CODE
+    case 'unavailable':
+      return SLOT_NOT_HELD_EXIT_CODE
+    default:
+      throw new Error(`The server gave an unknown claim outcome: ${String(result.outcome)}. Do not start the work.`)
+  }
+}
+
+const EXIT_CODE_HELP = `
+Exit codes:
+  0   the protected work may start: the slot is granted, or the pool is disabled (not enforced)
+  ${SLOT_QUEUED_EXIT_CODE}  queued. Not an error: nothing may start yet, and a message wakes you when the slot is
+      granted. End your turn instead of claiming again; you keep your place in the queue
+  ${SLOT_NOT_HELD_EXIT_CODE}  no slot and not queued
+  1   error`
+
+const RUN_HELP = `
+Claims the pool, runs the command only once the slot is granted, renews the claim while the command
+runs, and releases it when the command ends or this process is told to stop (SIGINT, SIGTERM, SIGHUP).
+A claim you already hold is used, and released at the end like any other. A disabled pool is not
+enforced, so the command runs without a claim.
+
+  ficus slot run heavy-work -- bun run build
+  ficus slot run heavy-work -- bash -c 'cd apps/core && bun run test src/x.test.ts'
+
+Everything after -- is one command. Put several in bash -c '...': anything after an unquoted && or ;
+runs without the slot. Run one at a time per pool: you hold one claim per pool, and the first command
+to finish releases it. Keep the work in the foreground: what the command leaves running is not covered.
+
+Give your tool call a timeout longer than the command needs. A tool timeout kills this process outright,
+so the claim stays held until you release it or it expires. To stop in time, put a shorter limit in
+front: timeout 50m ficus slot run heavy-work -- bun run build
+
+If the claim is lost while the command runs (it expired or was released elsewhere), the command is
+stopped: SIGTERM, then SIGKILL after 10 seconds. A server that does not answer is not a loss: the
+command keeps running and renewal is retried.
+
+Exit codes:
+  the command's own exit code (128 + the signal number when a signal ended it), or
+  ${SLOT_QUEUED_EXIT_CODE}  queued, and the command was not started. Not an error: end your turn, and run the same
+      command again when the grant wakes you
+  ${SLOT_NOT_HELD_EXIT_CODE}  the claim was lost: the command was stopped, or not started
+  126, 127  the command could not be started
+  1   error, and the command was not started
+A command can use these codes itself; messages on stderr starting with [ficus slot run] say which it was.`
+
+export function renderSlotAcquire(result: SlotAcquireResponse, squadId: string, forRun = false): string {
   if (result.outcome === 'disabled') {
     return `${result.message}\nYOU DO NOT OWN CAPACITY AND ARE NOT QUEUED. The pool is not enforced while disabled.`
   }
@@ -254,7 +316,11 @@ export function renderSlotAcquire(result: SlotAcquireResponse, squadId: string):
   if (result.outcome === 'queued') {
     return [
       result.message,
-      'YOU DO NOT OWN CAPACITY YET. Wait for the grant before starting protected work.',
+      `${SLOT_QUEUED_HEADLINE} This is not an error. YOU DO NOT OWN CAPACITY YET. Nothing this pool protects may start.`,
+      ...(forRun ? ['The command was not started.'] : []),
+      'Do not claim again or poll: you keep your place in the queue. End your turn, and a message wakes you when the slot is granted.',
+      ...(forRun ? ['Then run this same command again; it uses the claim you were granted.'] : []),
+      `Exit code ${SLOT_QUEUED_EXIT_CODE} means queued, so a command chained with && does not run.`,
       `Waiter ID: ${result.waiter!.id}`,
       `Unsubscribe: ficus slot unsubscribe ${result.waiter!.id}`,
     ].join('\n')
@@ -323,7 +389,15 @@ async function run(action: () => Promise<void>): Promise<void> {
 
 export function registerSlotCommands(program: Command, dependencies = defaultDependencies): void {
   const { apiDelete, apiGet, apiPatch, apiPost, output } = dependencies
+  const setExitCode =
+    dependencies.setExitCode ??
+    ((code: number) => {
+      process.exitCode = code
+    })
   const slot = program.command('slot').description('Coordinate squad-scoped capacity slots')
+  // Without this, `slot` itself consumes the `--` of `slot run <key> -- <command> --flag`, and the
+  // command's own flags are then read as flags of `run`.
+  slot.enablePositionalOptions()
 
   withSquad(slot.command('list [key]').description('List slot pools or show one pool')).action(
     (key: string | undefined, options: SlotOptions) =>
@@ -472,6 +546,7 @@ export function registerSlotCommands(program: Command, dependencies = defaultDep
       .command('claim <key>')
       .description('Claim capacity, queueing when none is free')
       .option('--no-subscribe', 'Fail immediately instead of queueing when no capacity is available')
+      .addHelpText('after', EXIT_CODE_HELP)
   ).action((key: string, options: SlotOptions & { subscribe?: boolean }) =>
     run(async () => {
       const squadId = resolveSlotSquadId(options.squad)
@@ -479,7 +554,50 @@ export function registerSlotCommands(program: Command, dependencies = defaultDep
       // when opting out, so older servers keep their queueing default.
       const query = options.subscribe === false ? '?subscribe=false' : ''
       const result = await apiPost<SlotAcquireResponse>(path(squadId, `/${segment(key)}/claims${query}`), {})
+      const exitCode = slotAcquireExitCode(result)
       output(result, renderSlotAcquire(result, squadId))
+      setExitCode(exitCode)
+    })
+  )
+
+  withSquad(
+    slot
+      .command('run <key> <command...>')
+      .usage('[options] <key> -- <command> [args...]')
+      .description('Run a command under a granted claim, renewing it meanwhile and releasing it afterwards')
+      .addHelpText('after', RUN_HELP)
+  ).action((key: string, command: string[], options: SlotOptions) =>
+    run(async () => {
+      const squadId = resolveSlotSquadId(options.squad)
+      const runner = dependencies.runner ?? systemSlotRunDependencies
+      // Caught from before the claim is sent, so that a claim granted meanwhile is still released.
+      const signals = catchSignals(runner)
+      try {
+        const result = await apiPost<SlotAcquireResponse>(
+          path(squadId, `/${segment(key)}/claims`),
+          {},
+          { timeoutMs: CLAIM_TIMEOUT_MS }
+        ).catch((error: Error) => {
+          throw new Error(
+            `${error.message} The command was not started. Check for a claim with: ficus slot list ${key}`
+          )
+        })
+        if (slotAcquireExitCode(result) !== 0) {
+          output(result, renderSlotAcquire(result, squadId, true))
+          return setExitCode(slotAcquireExitCode(result))
+        }
+        if (result.outcome === 'disabled') runner.note(`${result.message} Running the command without a claim.`)
+        setExitCode(
+          await runCommandWithClaim(
+            { key, command, claimPath: (id) => resourcePath(`/claims/${segment(id)}`), quiet: isQuietMode() },
+            result.outcome === 'granted' ? result.claim! : undefined,
+            signals,
+            { ...runner, apiPost, apiDelete }
+          )
+        )
+      } finally {
+        signals.stop()
+      }
     })
   )
 
@@ -503,13 +621,19 @@ export function registerSlotCommands(program: Command, dependencies = defaultDep
       })
     )
 
-  withSquad(slot.command('subscribe <key>').description('Join the durable priority-ordered wait queue')).action(
-    (key: string, options: SlotOptions) =>
-      run(async () => {
-        const squadId = resolveSlotSquadId(options.squad)
-        const result = await apiPost<SlotAcquireResponse>(path(squadId, `/${segment(key)}/waiters`), {})
-        output(result, renderSlotAcquire(result, squadId))
-      })
+  withSquad(
+    slot
+      .command('subscribe <key>')
+      .description('Join the durable priority-ordered wait queue')
+      .addHelpText('after', EXIT_CODE_HELP)
+  ).action((key: string, options: SlotOptions) =>
+    run(async () => {
+      const squadId = resolveSlotSquadId(options.squad)
+      const result = await apiPost<SlotAcquireResponse>(path(squadId, `/${segment(key)}/waiters`), {})
+      const exitCode = slotAcquireExitCode(result)
+      output(result, renderSlotAcquire(result, squadId))
+      setExitCode(exitCode)
+    })
   )
 
   slot

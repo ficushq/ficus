@@ -345,6 +345,9 @@ describe('query audit follow-up migrations', () => {
     'idx_inbox_work_stream_id',
     'idx_executions_agent_run_runtime',
     'idx_messages_chat_source_page',
+    'idx_slot_waiters_owner_status_ended',
+    'idx_work_stream_waits_stream_closed',
+    'idx_inbox_agent_undelivered',
   ]) {
     test(`${indexName} has an isolated concurrent migration`, () => {
       const matching = migrations.filter((migration) =>

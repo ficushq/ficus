@@ -52,6 +52,7 @@ import { BashOutcomeUnknownError, SandboxHttpError, type SandboxClient } from '.
 import { createVerifiedEditTool, type VerifiedEditOperations } from './verified-edit'
 import { withSharedWorkspaceHint } from './private-bash-hint'
 import { createLogger } from '../lib/infra/logger'
+import { scheduleTimeout, withDeadline, type Schedule } from '../lib/infra/deadline'
 import {
   commandRefusedForRestartError,
   commandCanceledForRestartError,
@@ -100,6 +101,19 @@ export interface SandboxToolsManager {
 }
 
 /**
+ * How long after a command's own limit Core waits for the box's answer. The box starts the command's
+ * clock only once it runs: Docker may take 30s to come up first, admission 5s, and a timed-out
+ * command's processes are stopped before the box replies.
+ */
+export const BASH_REPLY_MARGIN_MS = 60_000
+/** The box ends the stream right after the exit code; past this, Core takes the exit code as final. */
+export const BASH_STREAM_END_GRACE_MS = 10_000
+/** Stopping a lost command: two 12s cancel requests and the connection recovery between them. */
+export const BASH_CLEANUP_DEADLINE_MS = 45_000
+/** Asking whether the box is down (status probes, the recovery watch) must not hold back the failure. */
+export const OUTAGE_MAPPING_DEADLINE_MS = 30_000
+
+/**
  * Failure mapper bound to one sandbox: when an op fails because the box is
  * down (live pod check is the tiebreaker), the raw transport error becomes a
  * structured outage error, a recovery watch is registered for the agent, and
@@ -108,11 +122,21 @@ export interface SandboxToolsManager {
 function createOutageMapper(
   manager: SandboxToolsManager,
   sandboxId: string,
-  agentId?: string
+  agentId?: string,
+  schedule: Schedule = scheduleTimeout
 ): (original: Error) => Promise<Error> {
   const resolvedAgentId = agentId ?? agentIdFromSandboxId(sandboxId) ?? undefined
   const deps = createManagerOutageDeps(manager)
-  return (original) => mapSandboxExecFailure({ sandboxId, agentId: resolvedAgentId, original }, deps)
+  return (original) =>
+    withDeadline(
+      'sandbox outage check',
+      OUTAGE_MAPPING_DEADLINE_MS,
+      () => mapSandboxExecFailure({ sandboxId, agentId: resolvedAgentId, original }, deps),
+      schedule
+    ).catch((error) => {
+      log.warn(`Could not tell whether ${sandboxId} is down: ${(error as Error).message}`)
+      return original
+    })
 }
 
 /**
@@ -559,7 +583,10 @@ export function createHttpEditOperations(
  * already asked the box to stop the command, and the only answer is whether that was confirmed.
  */
 export function lostCommandOutcomeError(outcome: BashOutcomeUnknownError, cleanupError?: Error): Error {
-  const lost = `Lost the connection to this command before it reported an exit code (invocation ${outcome.invocationId}).`
+  const lost =
+    outcome.failureClass === 'deadline'
+      ? `Ficus got no exit code for this command within its time limit and stopped waiting (invocation ${outcome.invocationId}). Its outcome is unknown.`
+      : `Lost the connection to this command before it reported an exit code (invocation ${outcome.invocationId}).`
   const message = cleanupError
     ? `${lost} Ficus tried to stop it but could not confirm it stopped (${cleanupError.message}), so it may still ` +
       'be running on the box. Check with `ps` and the files or services it touches before re-running it or ' +
@@ -587,9 +614,12 @@ export function createHttpBashOperations(
     toolCallKey?: string
     resolveFlowOwnership?: (executionId: string) => Promise<BashFlowOwnership | undefined>
     resolveHeldSlotClaims?: (agentId: string) => Promise<string[] | undefined>
+    /** Schedules the call's deadlines; tests pass their own clock. */
+    schedule?: Schedule
   }
 ): BashOperations {
-  const mapFailure = createOutageMapper(manager, sandboxId, opts?.agentId)
+  const schedule = opts?.schedule ?? scheduleTimeout
+  const mapFailure = createOutageMapper(manager, sandboxId, opts?.agentId, schedule)
   const resolveFlowOwnership = opts?.resolveFlowOwnership ?? executionFlowOwnership
   const resolveHeldSlotClaims = opts?.resolveHeldSlotClaims ?? heldSlotClaimIds
   return {
@@ -665,9 +695,18 @@ export function createHttpBashOperations(
         // What reached us before a lost outcome, for the diagnostic log below.
         const trace = { startedAt: Date.now(), lastFrameAt: 0, frames: 0, outputBytes: 0, started: false }
 
+        // Core's own deadline: a box that never answers, or whose exit never arrives, must not hold the agent.
+        let cancelDeadline = () => {}
+        let stopListening = () => {}
+        const claim = () => {
+          settled = true
+          cancelDeadline()
+          stopListening()
+        }
+
         const settle = (fn: () => void) => {
           if (!settled) {
-            settled = true
+            claim()
             fn()
           }
         }
@@ -675,7 +714,7 @@ export function createHttpBashOperations(
         // The worker is shutting down and this command outlived the drain window.
         cancelForRestart = async (restart) => {
           if (settled) return
-          settled = true
+          claim()
           let cleanupError: Error | undefined
           await stream.cancelAndWait('core_restart', restart).catch((error: Error) => {
             cleanupError = error
@@ -712,6 +751,13 @@ export function createHttpBashOperations(
           }
           if (response.exitCode !== undefined) {
             finalExitCode = response.exitCode
+            if (!settled) {
+              cancelDeadline()
+              cancelDeadline = schedule(() => {
+                settle(() => resolve({ exitCode: finalExitCode }))
+                stream.disconnect()
+              }, BASH_STREAM_END_GRACE_MS)
+            }
           }
         })
 
@@ -720,7 +766,7 @@ export function createHttpBashOperations(
           // surfacing the transport failure. If cleanup cannot be proven, the
           // invocation fence remains nonterminal and prevents a replay.
           if (settled) return
-          settled = true
+          claim()
           const lostAt = Date.now()
           let recoveredTransport = false
           const proveCleanup = async () => {
@@ -736,7 +782,7 @@ export function createHttpBashOperations(
           void (async () => {
             let cleanupError: Error | undefined
             try {
-              await proveCleanup()
+              await withDeadline('stopping the command', BASH_CLEANUP_DEADLINE_MS, proveCleanup, schedule)
             } catch (error) {
               cleanupError = error as Error
             }
@@ -769,6 +815,10 @@ export function createHttpBashOperations(
           })()
         }
         stream.on('error', handleStreamError)
+        cancelDeadline = schedule(
+          () => handleStreamError(new BashOutcomeUnknownError(stream.invocationId, 'deadline')),
+          timeout * 1000 + BASH_REPLY_MARGIN_MS
+        )
 
         stream.on('end', () => {
           if (finalExitCode === null) {
@@ -785,7 +835,7 @@ export function createHttpBashOperations(
             // Cancelling the HTTP reader can emit end before the remote cleanup
             // promise settles. Claim the result first: end is not an exit code.
             if (settled) return
-            settled = true
+            claim()
             void stream.cancelAndWait('tool-abort').then(
               () => reject(new Error('Command aborted')),
               (error) =>
@@ -805,14 +855,7 @@ export function createHttpBashOperations(
           }
 
           options.signal.addEventListener('abort', abortHandler, { once: true })
-
-          // Clean up listener when stream ends
-          stream.on('end', () => {
-            options.signal?.removeEventListener('abort', abortHandler)
-          })
-          stream.on('error', () => {
-            options.signal?.removeEventListener('abort', abortHandler)
-          })
+          stopListening = () => options.signal?.removeEventListener('abort', abortHandler)
         }
       })
       trackCommand({ sandboxId, settled: running, cancelForRestart: (restart) => cancelForRestart(restart) })

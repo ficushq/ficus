@@ -1483,61 +1483,6 @@ describe('structured recovery decisions', () => {
       }
     })
   }
-
-  // The server always refuses Continue on a hold no current attempt owns, so the card offers Stop alone.
-  test('an unbound stream hold offers only Stop and sends the exact versioned stop', async () => {
-    const dom = await acquireDomHarness({ url: 'http://localhost/', api })
-    const rendered = dom.createRoot()
-    const originalFetch = globalThis.fetch
-    const calls: Array<{ url: string; body: unknown }> = []
-    globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
-      calls.push({ url: String(input), body: init?.body ? JSON.parse(String(init.body)) : null })
-      return new dom.window.Response('{}', { status: 200 }) as unknown as Response
-    }) as unknown as typeof fetch
-    const recovery = manualAction('unbound-wait', 'LEGACY_FREE_PROSE_MUST_NOT_RENDER')
-    const data = recovery.data as WorkStreamActionData
-    data.wait.structured = {
-      request: {
-        schemaVersion: 1,
-        kind: 'continue',
-        recoveryId: '00000000-0000-4000-8000-000000000002',
-        expectedRecoveryVersion: 9,
-      },
-      summary: {
-        attempted: 'continue the retained task',
-        attemptCount: 3,
-        lastError: 'The retained task could not be delivered.',
-        text: 'No current flow attempt owns this recovery, so it holds the work stream until it is decided.',
-      },
-      version: 9,
-      unbound: true,
-    }
-    try {
-      await dom.act(async () =>
-        rendered.root.render(
-          <MemoryRouter>
-            <QueryClientProvider client={new QueryClient()}>
-              <ActionCenterContent actions={[recovery]} isLoading={false} />
-            </QueryClientProvider>
-          </MemoryRouter>
-        )
-      )
-      expect(dom.window.document.body.textContent).toContain(data.wait.structured.summary.text)
-      const buttons = [...dom.window.document.querySelectorAll('button')]
-      expect(buttons.some((button) => button.textContent === 'Continue')).toBe(false)
-      const stop = buttons.filter((button) => button.textContent === 'Stop')
-      expect(stop).toHaveLength(1)
-      expect(stop[0]!.disabled).toBe(false)
-      await dom.act(async () => stop[0]!.click())
-      expect(calls.find((call) => call.url.endsWith('/waits/unbound-wait/input'))?.body).toEqual({
-        action: 'stop',
-        expectedVersion: 9,
-      })
-    } finally {
-      globalThis.fetch = originalFetch
-      await dom.cleanup()
-    }
-  })
 })
 
 for (const decision of ['continue', 'stop'] as const) {

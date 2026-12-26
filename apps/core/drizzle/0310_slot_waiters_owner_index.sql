@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY "idx_slot_waiters_owner_status_ended" ON "slot_waiters" USING btree ("owner_agent_id","status","ended_at");
