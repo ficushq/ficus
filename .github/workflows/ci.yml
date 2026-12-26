@@ -864,6 +864,10 @@ jobs:
             --health-retries 10 \
             paradedb/paradedb:latest
 
+      - name: Sample database memory (temporary)
+        run: |
+          nohup bash -c 'while sleep 3; do echo "$(docker exec postgres-test df -m /var/lib/postgresql | tail -n 1 | awk "{print \$3}") $(free -m | awk "/^Mem:/{print \$2, \$7}")"; done' > /tmp/db-memory.log 2>&1 &
+
       - name: Wait for PostgreSQL
         run: |
           for i in {1..60}; do
@@ -970,6 +974,13 @@ jobs:
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5433/ficus_secret_boundary_test
           SECRET_BOUNDARY_REQUIRE_ISOLATED_DB: '1'
+
+      - name: Report database memory (temporary)
+        if: always()
+        run: |
+          echo "samples=$(wc -l < /tmp/db-memory.log)"
+          awk 'NF==3{if($1>m)m=$1; if(l==""||$3<l)l=$3; t=$2} END{print "database peak MB=" m, "runner total MB=" t, "lowest available MB=" l}' /tmp/db-memory.log
+          free -m; df -m /; docker exec postgres-test du -sm /var/lib/postgresql/18/docker/pg_wal /var/lib/postgresql/18/docker/base
 
       - name: Validate persistent restart provisioning
         run: bun test ./fifo-restart-provisioning.test.ts
@@ -1266,6 +1277,10 @@ jobs:
             --health-retries 10 \
             "$image"
 
+      - name: Sample database memory (temporary)
+        run: |
+          nohup bash -c 'while sleep 3; do echo "$(docker exec postgres-test df -m /var/lib/postgresql | tail -n 1 | awk "{print \$3}") $(free -m | awk "/^Mem:/{print \$2, \$7}")"; done' > /tmp/db-memory.log 2>&1 &
+
       - name: Wait for PostgreSQL
         timeout-minutes: 1
         run: |
@@ -1400,6 +1415,13 @@ jobs:
           FICUS_BIGBRAIN_SHARED_ARTIFACT: ${{ runner.temp }}/bigbrain-shared
           FICUS_BIGBRAIN_SHARED_DEPS: ${{ runner.temp }}/bigbrain-shared-deps
           FICUS_BIGBRAIN_REQUIRE_SHARED_SMOKE: '1'
+
+      - name: Report database memory (temporary)
+        if: always()
+        run: |
+          echo "samples=$(wc -l < /tmp/db-memory.log)"
+          awk 'NF==3{if($1>m)m=$1; if(l==""||$3<l)l=$3; t=$2} END{print "database peak MB=" m, "runner total MB=" t, "lowest available MB=" l}' /tmp/db-memory.log
+          free -m; df -m /; docker exec postgres-test du -sm /var/lib/postgresql/18/docker/pg_wal /var/lib/postgresql/18/docker/base
 
       - name: Report lane wall time
         if: always()
@@ -1652,6 +1674,10 @@ jobs:
             --health-timeout 5s \
             --health-retries 10 \
             paradedb/paradedb:latest
+
+      - name: Sample database memory (temporary)
+        run: |
+          nohup bash -c 'while sleep 3; do echo "$(docker exec postgres-test df -m /var/lib/postgresql | tail -n 1 | awk "{print \$3}") $(free -m | awk "/^Mem:/{print \$2, \$7}")"; done' > /tmp/db-memory.log 2>&1 &
 
       - name: Wait for PostgreSQL
         run: |
@@ -1987,6 +2013,13 @@ jobs:
           "
           bun apps/cli/src/index.ts server stop --instance ficus
           bun apps/cli/src/index.ts server status --instance ficus --json | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{const s=JSON.parse(d); if (s.health!=='unreachable') { console.error('expected unreachable, got: '+s.health); process.exit(1) }})"
+
+      - name: Report database memory (temporary)
+        if: always()
+        run: |
+          echo "samples=$(wc -l < /tmp/db-memory.log)"
+          awk 'NF==3{if($1>m)m=$1; if(l==""||$3<l)l=$3; t=$2} END{print "database peak MB=" m, "runner total MB=" t, "lowest available MB=" l}' /tmp/db-memory.log
+          free -m; df -m /; docker exec postgres-test du -sm /var/lib/postgresql/18/docker/pg_wal /var/lib/postgresql/18/docker/base
 
       - name: Show logs on failure
         if: failure()
