@@ -726,8 +726,12 @@ The current repository has these distinct lifetime controls:
     Core skips the line, and its bytes keep that Core's connection open too.
   - The client counts silence (`silence-watch.ts`). After a heartbeat it gives up when 12
     intervals (three minutes) pass without a byte, with failure class `timeout`. An older
-    box server sends no heartbeat, so there a command with a limit gets that limit plus
-    two minutes, and one without gets five minutes.
+    box server sends no heartbeat until its box is provisioned again, and there silence
+    cannot be told from a dead connection. A lost SSH connection is still noticed after
+    about a minute, because its keepalives close the tunnel. When only the box server hangs,
+    an agent's command ends at its own limit plus one minute (`BASH_REPLY_MARGIN_MS`): four
+    minutes by default, 61 at most. Core's own commands end at their limit plus two to
+    about seven minutes, or after about five minutes when they have no limit.
 - Other requests on the same connection need no heartbeat. Reads, writes, uploads and the
   other single-answer calls have a total limit of five minutes or less. A file or archive
   download keeps Bun's limit: 300 seconds in which the box sends nothing ends it, while a

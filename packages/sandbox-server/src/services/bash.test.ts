@@ -992,6 +992,33 @@ describe('the heartbeat of a bash stream', () => {
     expect(collectOutput(await consumeSSE(response)).exitCode).toBe(0)
   })
 
+  it('does not hide a caller whose connection closed before the command started', async () => {
+    const docker = Promise.withResolvers<boolean>()
+    const noticed = Promise.withResolvers<void>()
+    const decided = Promise.withResolvers<string>()
+    const server = Bun.serve({
+      port: 0,
+      fetch: () =>
+        handleBash(quiet('docker ps'), undefined, {
+          heartbeatIntervalMs: 20,
+          waitForDockerReady: () => docker.promise,
+          onAdmissionFenced: noticed.resolve,
+          onSpawnDecision: decided.resolve,
+        }),
+    })
+    try {
+      const caller = new AbortController()
+      const response = await fetch(server.url, { method: 'POST', signal: caller.signal })
+      await response.body!.getReader().read()
+      caller.abort()
+      await noticed.promise
+      docker.resolve(true)
+      expect(await decided.promise).toBe('cancelled')
+    } finally {
+      server.stop(true)
+    }
+  })
+
   it('ends with the stream, by exit or by a caller that leaves', async () => {
     const clear = spyOn(globalThis, 'clearInterval')
     const start = spyOn(globalThis, 'setInterval')

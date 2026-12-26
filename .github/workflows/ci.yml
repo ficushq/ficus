@@ -1325,6 +1325,7 @@ jobs:
           src/services/machines/cli-bundle.test.ts
           src/services/machines/host-bun-preview.test.ts
           src/services/machines/installed-machine-bundles.test.ts
+          src/services/machines/quiet-command.integration.test.ts
           src/services/sandbox/box-command-restart.test.ts
           src/services/sandbox/vm/manager.test.ts
           src/db/model-tiers-migration.test.ts

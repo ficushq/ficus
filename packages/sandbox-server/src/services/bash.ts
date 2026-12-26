@@ -450,9 +450,11 @@ export function handleBash(
         } catch {
           // Controller may be closed externally (client disconnect, idleTimeout)
           closed = true
+          streamCancelled = true
           clearInterval(heartbeat)
         }
       }
+      const callerLeft = () => streamCancelled || controller.desiredSize === null
 
       // From the start, so that Core knows at once that this box sends them.
       if (dependencies.heartbeatIntervalMs > 0) {
@@ -460,6 +462,7 @@ export function handleBash(
           try {
             controller.enqueue(encoder.encode(bashHeartbeatFrame(dependencies.heartbeatIntervalMs)))
           } catch {
+            streamCancelled = true
             clearInterval(heartbeat)
           }
         }
@@ -502,7 +505,7 @@ export function handleBash(
 
         // Observe transport cancellation before acquiring ownership so a
         // disconnected caller can never spawn.
-        if (streamCancelled || cancelRequested) {
+        if (callerLeft() || cancelRequested) {
           dependencies.onSpawnDecision?.('cancelled')
           settleAdmissionFence()
           done()
@@ -534,7 +537,7 @@ export function handleBash(
           // acquire() has populated the registry's active map. From here onward
           // that map, rather than the request reservation, blocks idle exit.
           settleAdmissionFence()
-          if (streamCancelled || cancelRequested) {
+          if (callerLeft() || cancelRequested) {
             await lease.complete('failed')
             dependencies.onSpawnDecision?.('cancelled')
             done()
