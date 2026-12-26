@@ -853,7 +853,7 @@ jobs:
         run: |
           docker run -d \
             --name postgres-test \
-            --tmpfs /var/lib/postgresql \
+            --tmpfs /var/lib/postgresql:size=4g \
             -e POSTGRES_USER=postgres \
             -e POSTGRES_PASSWORD=postgres \
             -e POSTGRES_DB=ficus_test \
@@ -1255,6 +1255,7 @@ jobs:
           done
           docker run -d \
             --name postgres-test \
+            --tmpfs /var/lib/postgresql:size=4g \
             -e POSTGRES_USER=postgres \
             -e POSTGRES_PASSWORD=postgres \
             -e POSTGRES_DB=ficus_test \
@@ -1641,6 +1642,7 @@ jobs:
         run: |
           docker run -d \
             --name postgres-test \
+            --tmpfs /var/lib/postgresql:size=4g \
             -e POSTGRES_USER=postgres \
             -e POSTGRES_PASSWORD=postgres \
             -e POSTGRES_DB=ficus_test \
