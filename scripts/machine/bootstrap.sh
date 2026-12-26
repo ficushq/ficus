@@ -2439,7 +2439,7 @@ remove_old_provisioning_files() {
 # C-FIN normal paths refuse old/pending layouts before any host effects.
 # Kept byte-identical to Core's privileged automatic-bootstrap preflight.
 require_machine_layout_ready() {
-  local result
+  local result line box
   if ! result=$("${SUDO[@]}" bash -s -- "${FICUS_HOST_ROOT}" <<'FICUS_LAYOUT_PREFLIGHT'
 set -eu
 root=$1
@@ -2470,35 +2470,64 @@ if account_exists group tau-browser && ! account_exists group ficus-browser; the
 if [ -e "$root/opt/ficus" ] || [ -L "$root/opt/ficus" ]; then
   [ -d "$root/opt/ficus" ] && [ ! -L "$root/opt/ficus" ] || needs_operator
 fi
+aside=
 for home in "$root"/home/box_*; do
-  [ -e "$home" ] || [ -L "$home" ] || continue
-  [ -d "$home" ] && [ ! -L "$home" ] || needs_operator
   name=$(basename "$home")
-  # Root's record that box-provision.sh set this box up with the current layout.
-  # Without it, look into the home, which the box user controls.
+  if [ ! -e "$home" ] && [ ! -L "$home" ]; then
+    # The pattern itself: no box homes. Otherwise a home root cannot read.
+    if [ "$name" = "box_*" ]; then continue; fi
+  elif [ ! -d "$home" ] || [ -L "$home" ]; then
+    needs_operator
+  fi
+  # Written by root when box-provision.sh set this box up with the current layout.
   proof="$root/var/lib/ficus/box-tmp/$name/layout"
   if [ -f "$proof" ] && [ ! -L "$proof" ]; then continue; fi
-  if [ -e "$home/.tau" ] && [ ! -L "$home/.tau" ]; then needs_operator; fi
-  for old_unit in "$home/.config/systemd/user/tau-sandbox-server.service" "$home/.config/systemd/user/tau-sandbox-server.socket" "$home/.config/systemd/user/tau-sandbox-server-proxy.service"; do
-    if [ -f "$old_unit" ] && [ ! -L "$old_unit" ]; then needs_operator; fi
+  # Every provision before the rename left this root-owned limits file, and only
+  # a provision after it (or a removal) deletes it: such a box still needs the
+  # migration, and so does its machine.
+  account=$(getent passwd "$name") || {
+    rc=$?
+    [ "$rc" = 2 ] || exit "$rc"
+  }
+  uid=$(printf "%s\n" "$account" | cut -d: -f3)
+  for old_limits in "$root/etc/systemd/system/user-$uid.slice.d/50-tau-box.conf" "$root/etc/systemd/system/tau-box-$name.slice.d/50-tau-box.conf"; do
+    if [ -f "$old_limits" ]; then needs_operator; fi
   done
-  [ -d "$home/.ficus" ] && [ ! -L "$home/.ficus" ] || needs_operator
+  # The home decides only whether this box is reported, never whether the
+  # machine is ready.
+  unexpected=
+  if [ -e "$home/.tau" ] && [ ! -L "$home/.tau" ]; then unexpected=1; fi
+  for old_unit in "$home/.config/systemd/user/tau-sandbox-server.service" "$home/.config/systemd/user/tau-sandbox-server.socket" "$home/.config/systemd/user/tau-sandbox-server-proxy.service"; do
+    if [ -f "$old_unit" ] && [ ! -L "$old_unit" ]; then unexpected=1; fi
+  done
+  if [ ! -d "$home/.ficus" ] || [ -L "$home/.ficus" ]; then unexpected=1; fi
   system="$root/etc/systemd/system/ficus-box-$name.service"
   user="$home/.config/systemd/user/ficus-sandbox-server.service"
-  if [ -f "$system" ] && [ ! -L "$system" ]; then continue; fi
-  if [ -f "$user" ] && [ ! -L "$user" ]; then continue; fi
-  needs_operator
+  if [ ! -f "$system" ] || [ -L "$system" ]; then
+    if [ ! -f "$user" ] || [ -L "$user" ]; then unexpected=1; fi
+  fi
+  [ -n "$unexpected" ] || continue
+  # A machine with boxes but without the current root was never set up with it.
+  [ -d "$root/opt/ficus" ] || needs_operator
+  aside="$aside $name"
 done
+for name in $aside; do printf "%s\n" "FICUS_MACHINE_BOX_SET_ASIDE=$name"; done
 printf '%s\n' 'FICUS_MACHINE_LAYOUT=ready'
 FICUS_LAYOUT_PREFLIGHT
   ); then
     echo 'machine layout inventory failed; nothing was changed' >&2
     return 3
   fi
-  if [ "${result}" != FICUS_MACHINE_LAYOUT=ready ]; then
+  if [ "${result##*$'\n'}" != FICUS_MACHINE_LAYOUT=ready ]; then
     echo 'this machine or box predates the finalized Ficus layout — upgrade through the ficus-host-layout-bridge Core release first; interrupted journals require its recovery tools' >&2
     return 3
   fi
+  # Core logs these lines (see boxSetAsideWarnings in machine-layout-preflight.ts).
+  while IFS= read -r line; do
+    box="${line#FICUS_MACHINE_BOX_SET_ASIDE=}"
+    [ "${box}" != "${line}" ] || continue
+    echo "bootstrap.sh: WARNING box ${box} set aside: /home/${box} does not have the expected layout. The machine setup continues and nothing in that home was changed. Check it for a .tau directory with files that are still needed, then provision the box again, which records its layout" >&2
+  done <<<"${result}"
 }
 
 main() {
