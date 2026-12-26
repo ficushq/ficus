@@ -210,12 +210,15 @@ cluster is left alone (`--rebuild-image` forces the image), builds are
 incremental, and starting an already-running pair is a restart.
 
 The PostgreSQL step never calls `docker compose`. It runs the container itself —
-`docker run -d --name postgres-ficus --restart unless-stopped -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=ficus -p 127.0.0.1:5432:5432 -v ficus_postgres-data:/var/lib/postgresql paradedb/paradedb:latest`
+`docker run -d --name postgres-ficus --restart unless-stopped -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=ficus -p 127.0.0.1:5432:5432 -v ficus_postgres-data:/var/lib/postgresql paradedb/paradedb:latest-pg18`
 (the name, volume and port come from the instance; a first run pulls the image,
 which takes minutes) — or, when a container of that name already exists,
 **starts** it and adopts the port it publishes. A container `docker compose`
 created for this checkout is exactly such a container, so an existing dev
-install is reused rather than duplicated. Setup then waits until the database
+install is reused rather than duplicated. A volume that already holds data keeps
+its PostgreSQL major version: setup and `ficus server start` read the version from
+the volume and run the matching image, or stop when it holds more than one
+(see [PostgreSQL major versions](../upgrade/postgres-major-version.md)). Setup then waits until the database
 answers three times in a row (ParadeDB restarts once during first init) and
 creates the database if it is missing. A `DATABASE_URL` on loopback whose
 credentials are not the container's is a PostgreSQL **you** run: setup treats it
@@ -538,12 +541,12 @@ unreferenced. Converge the two by hand, once, with the app stopped:
    does not already exist):
    ```bash
    docker run --rm -v <old volume>:/from:ro -v ficus_postgres-data:/to \
-     paradedb/paradedb:latest sh -c 'cp -a /from/. /to/'
+     paradedb/paradedb:latest-pg18 sh -c 'cp -a /from/. /to/'
    ```
 4. Start Postgres only and rename the database inside the copy (the running
    container is now `postgres-ficus`, on the copied data):
    ```bash
-   docker compose up -d postgres
+   bun run docker:up postgres
    docker compose exec postgres psql -U postgres -c 'ALTER DATABASE "<old database name>" RENAME TO ficus'
    ```
 5. Update `DATABASE_URL` in `.env` to name `ficus`, then start the rest
@@ -792,7 +795,9 @@ differently, or debug a step that failed:
    `FICUS_PM2_WORKER_NAME` and `HOME_DIR`. See
    [the managed-keys table](#what-it-writes) for the values setup picks.
 4. **PostgreSQL.**
-   `docker run -d --name postgres-ficus --restart unless-stopped -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=ficus -p 127.0.0.1:5432:5432 -v ficus_postgres-data:/var/lib/postgresql paradedb/paradedb:latest`
+   `docker run -d --name postgres-ficus --restart unless-stopped -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=ficus -p 127.0.0.1:5432:5432 -v ficus_postgres-data:/var/lib/postgresql paradedb/paradedb:latest-pg18`
+   This is for a new volume. If the volume already holds data, use the image of
+   [the version that wrote it](../upgrade/postgres-major-version.md#how-ficus-chooses-the-version).
    (`docker start postgres-ficus` if that container already exists — one created
    by `docker compose` counts). Wait until
    `docker exec postgres-ficus psql -U postgres -tAc 'SELECT 1'` succeeds
@@ -855,6 +860,7 @@ end-to-end proof.
 | Problem                                                                             | Solution                                                                                                                                                                                                                                                                                                                                    |
 | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `bun is not installed and its installer needs unzip`                                | bun's installer unpacks a zip and stock Ubuntu/Debian images ship without `unzip`: `sudo apt install unzip` (Fedora: `sudo dnf install unzip`) and re-run, or install bun yourself first with `curl -fsSL https://bun.sh/install \| bash`.                                                                                                  |
+| PostgreSQL keeps restarting, or setup says a volume holds another version           | The container runs another PostgreSQL major version than its data. The data is intact: keep the volume and follow [PostgreSQL restarts in a loop](../upgrade/postgres-major-version.md#postgresql-restarts-in-a-loop).                                                                                                                      |
 | `Docker is required for …` (preflight)                                              | Install it — macOS: [Docker Desktop](https://docs.docker.com/get-docker/); Linux: `curl -fsSL https://get.docker.com \| sh`, then `sudo usermod -aG docker $USER` and log out and back in for the group change to take effect.                                                                                                              |
 | `Preflight failed: docker info failed`                                              | Docker is installed but the daemon is not running — start Docker Desktop, or `sudo systemctl start docker`. Docker is only needed for the managed PostgreSQL container and the container runtimes; `--runtime host` with `--database-url` pointing at an existing PostgreSQL needs none.                                                    |
 | `pm2 already runs ficus-api for instance "<label>" from another checkout`           | Another checkout is running this instance's pm2 apps. Give this one its own label (`--instance <other-label>`), or unregister the other (`ficus server uninstall --root <that checkout>`). Only online pm2 apps block; stopped ones are ignored. See [Multiple instances](#multiple-instances).                                             |

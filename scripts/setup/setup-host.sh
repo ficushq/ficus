@@ -344,7 +344,8 @@ case "${POOL_ENABLED}" in true | false) ;; *) die "config: database.pool.enabled
 # artifacts yet) makes phase_artifacts a no-op — byte-identical to a run that
 # never had this key.
 ARTIFACTS_DIR=$(expand_tilde "$(cfg_get '.artifacts.dir')")
-DB_IMAGE='paradedb/paradedb:latest'
+# For a new database; an existing volume keeps its own major version (phase_database).
+DB_IMAGE=$(postgres_image "${POSTGRES_MAJOR}")
 case "${DB_MODE}" in
   container) ;;
   external)
@@ -816,6 +817,7 @@ if [[ ${DRY_RUN} -eq 1 ]]; then
   if [[ ${DB_MODE} == container ]]; then
     plan "unmask+start docker if needed (ficus-machine masks rootful docker for BOX security; the core host is not a box host)"
     plan "docker run -d --name ${DB_CONTAINER} --restart unless-stopped -p 127.0.0.1:5432:5432 -v ${DB_VOLUME}:/var/lib/postgresql ${DB_IMAGE}"
+    plan "if ${DB_VOLUME} already holds data: run the image of that PostgreSQL major version instead"
     plan "wait: pg_isready; ensure database '${DB_NAME}' exists (reuses container + password from ${ENV_FILE} on re-run)"
   else
     [[ -n ${DB_CA_PATH} ]] &&
@@ -1243,13 +1245,16 @@ phase_database() {
       log_info "reusing running ${DB_CONTAINER} container"
     fi
   else
+    volume_postgres_major "${DB_VOLUME}"
+    DB_IMAGE=$(postgres_image "${VOLUME_POSTGRES_MAJOR:-${POSTGRES_MAJOR}}")
     log_info "starting ${DB_IMAGE} as ${DB_CONTAINER} (ParadeDB: postgres + pgvector + pg_search)"
     as_root docker run -d --name "${DB_CONTAINER}" --restart unless-stopped \
       -e POSTGRES_USER=postgres -e "POSTGRES_PASSWORD=${DB_PASSWORD}" -e "POSTGRES_DB=${DB_NAME}" \
       -p 127.0.0.1:5432:5432 -v "${DB_VOLUME}:/var/lib/postgresql" \
       "${DB_IMAGE}" >/dev/null
   fi
-  retry_until 120 2 'postgres stably ready' pg_stably_ready || die "postgres did not become ready"
+  retry_until 120 2 'postgres stably ready' pg_stably_ready ||
+    die "postgres did not become ready — see 'docker logs ${DB_CONTAINER}'. If it reports data of another PostgreSQL version, remove only the container (docker rm -f ${DB_CONTAINER}), keep the volume ${DB_VOLUME}, and run this again; see https://github.com/ficushq/ficus/blob/main/docs/upgrade/postgres-major-version.md"
   if ! as_root docker exec "${DB_CONTAINER}" psql -U postgres -tAc "SELECT 1 FROM pg_database WHERE datname='${DB_NAME}'" | grep -q 1; then
     log_info "creating database '${DB_NAME}'"
     as_root docker exec "${DB_CONTAINER}" createdb -U postgres "${DB_NAME}"

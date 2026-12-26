@@ -47,6 +47,12 @@ Two checks run their own server on disk. The persistent restart test
 rows survive a container restart, and a restart empties a tmpfs. The rootless box
 containment job runs PostgreSQL as a box user would, in the box's home.
 
+`test / core` and `subprocess-tests` use the PostgreSQL major version new installs
+get, from `.postgres-version`. `local-setup` uses PostgreSQL 19, which installs
+first made in late December 2026 run: it sets up Ficus, migrates and starts Core on
+it, and `.github/postgres-version-e2e.ts` proves with both versions that existing
+data is always opened by the version that wrote it.
+
 ### What blocks a merge
 
 The ruleset for `main` requires three checks: `lint`, `test` and `CLA Check`.

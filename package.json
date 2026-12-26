@@ -9,7 +9,7 @@
     "packages/*"
   ],
   "scripts": {
-    "start": "docker compose up -d && pm2 start ecosystem.config.js",
+    "start": "bun scripts/compose-up.ts && pm2 start ecosystem.config.js",
     "decisions:eval": "bun apps/core/src/scripts/decision-eval.ts",
     "agents:eval": "bun apps/core/src/scripts/agent-eval.ts",
     "setup": "bun apps/cli/src/index.ts server setup",
@@ -17,7 +17,7 @@
     "start:core": "pm2 start ecosystem.config.js --only $(bun scripts/pm2-name.ts api),$(bun scripts/pm2-name.ts worker)",
     "stop": "pm2 stop ecosystem.config.js && docker compose down",
     "stop:core": "pm2 stop $(bun scripts/pm2-name.ts api) $(bun scripts/pm2-name.ts worker)",
-    "reload": "docker compose up -d && pm2 reload ecosystem.config.js --update-env",
+    "reload": "bun scripts/compose-up.ts && pm2 reload ecosystem.config.js --update-env",
     "reload:api": "pm2 reload ecosystem.config.js --update-env --only $(bun scripts/pm2-name.ts api)",
     "reload:worker": "pm2 reload ecosystem.config.js --update-env --only $(bun scripts/pm2-name.ts worker)",
     "reload:core": "bun reload:api && bun reload:worker",
@@ -76,7 +76,7 @@
     "pm2:restart": "pm2 restart ecosystem.config.js",
     "pm2:logs": "pm2 logs",
     "pm2:status": "pm2 status",
-    "docker:up": "docker compose up -d",
+    "docker:up": "bun scripts/compose-up.ts",
     "docker:up:test": "bun run test:db:up",
     "docker:down": "docker compose down",
     "docker:down:test": "bun run test:db:down",

@@ -377,15 +377,15 @@ describe('subprocess lane PostgreSQL pull retry', () => {
     expect(result.exitCode).toBe(0)
     expect(result.step['timeout-minutes']).toBe(3)
     const pulls = result.calls.filter((call) => call.startsWith('docker pull'))
-    expect(pulls).toEqual(Array(3).fill('docker pull --quiet paradedb/paradedb:latest'))
+    expect(pulls).toEqual(Array(3).fill('docker pull --quiet paradedb/paradedb:latest-pg18'))
     // Each attempt is bounded well inside the step limit.
     expect(result.calls.filter((call) => call.startsWith('timeout'))).toEqual(
-      Array(3).fill('timeout --kill-after=5s 50s docker pull --quiet paradedb/paradedb:latest')
+      Array(3).fill('timeout --kill-after=5s 50s docker pull --quiet paradedb/paradedb:latest-pg18')
     )
     expect(result.output.match(/::warning::/g)).toHaveLength(2)
     const run = result.calls.at(-1)!
     expect(run).toStartWith('docker run -d --name postgres-test')
-    expect(run).toEndWith(' paradedb/paradedb:latest')
+    expect(run).toEndWith(' paradedb/paradedb:latest-pg18')
   })
 
   test('fails after three attempts without starting a container', () => {
@@ -393,7 +393,9 @@ describe('subprocess lane PostgreSQL pull retry', () => {
     expect(result.exitCode).not.toBe(0)
     expect(result.calls.filter((call) => call.startsWith('docker pull'))).toHaveLength(3)
     expect(result.calls.some((call) => call.startsWith('docker run'))).toBe(false)
-    expect(result.output).toContain('::error::docker pull paradedb/paradedb:latest failed or stalled on all 3 attempts')
+    expect(result.output).toContain(
+      '::error::docker pull paradedb/paradedb:latest-pg18 failed or stalled on all 3 attempts'
+    )
   })
 
   test('the subprocess lane runs the same PostgreSQL image as the test-core job', () => {
