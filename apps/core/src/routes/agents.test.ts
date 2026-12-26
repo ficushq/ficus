@@ -37,6 +37,7 @@ import * as modelSelection from '../services/model-selection'
 import { applyAgentModelNow } from '../services/agent/model-apply'
 import { eventEmitter } from '../lib/infra/event-emitter'
 import { Agent, setAgentSelectedModel } from '../entities/Agent'
+import { manualSchedule } from '../test-utils/manual-schedule'
 import { listen } from '../lib/infra/local-events'
 import { Squad } from '../entities/Squad'
 import { Execution } from '../entities/Execution'
@@ -1715,14 +1716,20 @@ describe('POST /api/agents/:id/abort-tool', () => {
     expect(res.status).toBe(410)
   })
 
-  it('returns 200 and sends signal when execution is running', async () => {
+  it.each([
+    ['aborting', ['squad_bash'], true, 'Told squad_bash to stop'],
+    ['no_tool_running', [], false, 'No tool is running, so nothing was aborted'],
+    ['results_lost', [], true, 'Ficus continues the run'],
+  ] as const)('passes the abort to the worker and reports its answer: %s', async (code, tools, success, text) => {
     const execution = await testAgent.queueExecution({ message: 'test' })
     await execution.start()
-
-    // Listen for the control signal
-    const received: string[] = []
     const unlisten = await listen('agent_control', (payload) => {
-      received.push(payload)
+      const signal = JSON.parse(payload)
+      expect(signal).toMatchObject({ action: 'abort-tool', agentId: testAgentId, executionId: execution.id })
+      const answer = { agentId: testAgentId, executionId: execution.id, code, tools: [...tools] }
+      // Another request's answer is not this one's.
+      eventEmitter.emit('agent.tool-abort-answered', { ...answer, requestId: 'other', code: 'aborting' })
+      eventEmitter.emit('agent.tool-abort-answered', { ...answer, requestId: signal.requestId })
     })
 
     try {
@@ -1732,18 +1739,22 @@ describe('POST /api/agents/:id/abort-tool', () => {
       })
       expect(res.status).toBe(200)
       const body = await res.json()
-      expect(body.success).toBe(true)
-
-      // Wait for async notification delivery
-      await new Promise((r) => setTimeout(r, 300))
-
-      expect(received.length).toBe(1)
-      const parsed = JSON.parse(received[0])
-      expect(parsed.action).toBe('abort-tool')
-      expect(parsed.agentId).toBe(testAgentId)
+      expect(body).toMatchObject({ success, code, tools: [...tools] })
+      expect(body.message).toContain(text)
+      if (code === 'no_tool_running') expect(body.message).toContain(`ficus agent stop ${testAgentId}`)
     } finally {
       await unlisten()
     }
+  })
+
+  it('never reports success when no worker answers', async () => {
+    const { ABORT_TOOL_ACK_TIMEOUT_MS, abortTool } = await import('../services/agent/abort-tool')
+    const execution = await testAgent.queueExecution({ message: 'test' })
+    await execution.start()
+    const clock = manualSchedule()
+    const result = abortTool(execution, clock.schedule)
+    await clock.advance(ABORT_TOOL_ACK_TIMEOUT_MS)
+    expect(await result).toMatchObject({ success: false, code: 'not_confirmed' })
   })
 
   it('returns 403 for unprivileged identity', async () => {

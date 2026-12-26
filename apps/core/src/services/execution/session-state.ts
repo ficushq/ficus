@@ -1,5 +1,6 @@
 import type { StreamEventCollector } from '../streaming/events'
 import type { StreamBuffer } from '../streaming/buffer'
+import type { ToolAbortOutcome } from '../../tools/tool-call-tracker'
 import { streamManager } from '../streaming/buffer'
 import { AgentSession } from '../../entities/AgentSession'
 import {
@@ -28,6 +29,10 @@ export interface ActiveSession {
    * coordinator; see ModelFailoverCoordinator.applyConfiguredChain).
    */
   applyModel?: (priorityList: string) => Promise<{ switched: boolean; selected: string; previous?: string }>
+  /** Stop the running tool calls, or report that none is running. */
+  abortTools?: () => ToolAbortOutcome
+  /** Finish a stop this session did not answer to, with the notices its settlement would have given. */
+  stopStuckSession?: () => Promise<void>
 }
 
 // ---------------------------------------------------------------------------

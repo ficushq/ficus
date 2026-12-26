@@ -271,6 +271,16 @@ export type EventMap = {
     code?: string
   }
 
+  /** The owning worker's answer to an `abort-tool` control signal, matched by request and execution. */
+  'agent.tool-abort-answered': {
+    agentId: string
+    executionId: string
+    requestId: string
+    code: 'aborting' | 'results_lost' | 'no_tool_running'
+    /** Names of the tools that were told to stop. */
+    tools: string[]
+  }
+
   /**
    * Ask the worker that runs `executionId` to switch its live session to the agent's configured
    * model now. An event rather than an `agent_control` action, so a worker that predates it ignores

@@ -70,6 +70,11 @@ const IDLE_CLOSE_MS = 10 * 60_000
  * its result or its next request follows within milliseconds, and API retries are announced.
  */
 const HELD_SILENCE_MS = 5 * 60_000
+/**
+ * How long a tool result may lie here without Claude Code asking for it, while it says nothing at all.
+ * It asks for every result before it calls the model, so this is not the model thinking.
+ */
+const UNCLAIMED_RESULT_MS = 3 * 60_000
 /** The key of a one-off call's session; such a session is never continued or resumed. */
 const ONE_OFF_PREFIX = 'unsessioned-'
 /**
@@ -191,6 +196,9 @@ class Bridge {
   private readonly ready = new Map<string, CallToolResult>()
   private cancelIdle: (() => void) | undefined
   private cancelHeld: (() => void) | undefined
+  /** Results given to this turn that Claude Code has not asked for yet. */
+  private readonly unclaimed = new Set<string>()
+  private cancelUnclaimed: (() => void) | undefined
 
   constructor(
     readonly key: string,
@@ -232,6 +240,8 @@ class Bridge {
       const ready = this.ready.get(toolUseId)
       if (ready) {
         this.ready.delete(toolUseId)
+        this.unclaimed.delete(toolUseId)
+        this.watchUnclaimed()
         return ready
       }
       return new Promise<CallToolResult>((resolve) => this.waiting.set(toolUseId, resolve))
@@ -246,7 +256,11 @@ class Bridge {
     if (waiting) {
       this.waiting.delete(result.toolCallId)
       waiting(payload)
-    } else this.ready.set(result.toolCallId, payload)
+    } else {
+      this.ready.set(result.toolCallId, payload)
+      this.unclaimed.add(result.toolCallId)
+      this.watchUnclaimed()
+    }
   }
 
   send(content: Parameters<typeof claudeUserMessage>[0]) {
@@ -257,6 +271,7 @@ class Bridge {
   begin(turn: TurnTranslator) {
     this.clearIdle()
     turn.internalTools = this.builtinTools
+    this.unclaimed.clear()
     this.turn = turn
   }
 
@@ -284,6 +299,7 @@ class Bridge {
     this.closed = true
     this.clearIdle()
     this.clearHeld()
+    this.clearUnclaimed()
     this.turn?.fail('error', CLAUDE_CODE_SESSION_CLOSED)
     this.interrupt()
     this.input.close()
@@ -321,6 +337,27 @@ class Bridge {
     }, HELD_SILENCE_MS)
   }
 
+  private clearUnclaimed() {
+    this.cancelUnclaimed?.()
+    this.cancelUnclaimed = undefined
+  }
+
+  /**
+   * End a turn whose tool results Claude Code never asks for. The turn fails as a lost connection, so
+   * pi asks again, and the fresh session is seeded with the results. No tool runs again.
+   */
+  private watchUnclaimed() {
+    this.clearUnclaimed()
+    if (this.unclaimed.size === 0 || !this.busy() || this.closed) return
+    this.cancelUnclaimed = this.schedule(() => {
+      this.cancelUnclaimed = undefined
+      if (this.unclaimed.size === 0 || !this.busy()) return
+      log.warn(`Claude Code session ${this.key} did not ask for ${this.unclaimed.size} tool result(s); closing it`)
+      this.desynced = true
+      this.close()
+    }, UNCLAIMED_RESULT_MS)
+  }
+
   /**
    * Close the process once it has sat idle. Never under a live turn: a previous turn's `result`
    * can arrive after pi has started the next one, and closing then would fail that turn.
@@ -346,6 +383,7 @@ class Bridge {
       for await (const message of this.query) {
         this.handle(message)
         this.watchHeld()
+        this.watchUnclaimed()
       }
       this.turn?.fail('error', CLAUDE_CODE_EXITED)
     } catch (error) {
@@ -355,6 +393,7 @@ class Bridge {
       this.closed = true
       this.clearIdle()
       this.clearHeld()
+      this.clearUnclaimed()
       this.input.close()
     }
   }
@@ -376,6 +415,8 @@ class Bridge {
         this.desynced = true
         return
       }
+      // The model is answering, so Claude Code has every result it is going to ask for.
+      this.unclaimed.clear()
       const stop = turn.handle(message.event as StreamEvent)
       if (stop) this.completed(turn)
       return

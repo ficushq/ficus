@@ -104,6 +104,43 @@ if [[ ${FICUS_TEST_ROOT_INSTALL} -eq 1 && ${EUID} -eq 0 ]]; then
   expect_match 'toolkit_mktemp: root refuses a linked directory' \
     "$( (PROVISION_SCRATCH_ROOT=${TS_T}/linked/provision; toolkit_mktemp) 2>&1 || true)" '^refusing linked provisioning directory'
   expect_eq 'toolkit_mktemp: ...and writes nothing through it' "$(ls -A "${TS_T}/elsewhere")" ''
+
+  # Real users (ids without accounts): root and two admin users whose runs
+  # overlap, and a box user. /var/lib/ficus exists with a strict mode.
+  TS_P=${TS_T}/strict/provision
+  ts_as() { local id=$1; shift; setpriv --reuid="${id}" --regid="${id}" --clear-groups -- "$@"; }
+  ts_run() { sh -c "${PROVISION_SCRATCH_PROGRAM}" sh "${TS_P}" "$1" "$1"; }
+  ts_try() { "$@" >/dev/null 2>&1 && printf 'yes' || printf 'no'; }
+  chmod 711 "${TS_T}"
+  install -d -m 0700 "${TS_P%/*}"
+  mkdir -m 0755 "${TS_P%/*}/open-dir"
+  echo private >"${TS_P%/*}/open-file"
+  echo private >"${TS_P%/*}/open-dir/file"
+  chmod 644 "${TS_P%/*}/open-file" "${TS_P%/*}/open-dir/file"
+  ts_root=$(ts_run 0)
+  expect_eq 'provision directory: a run as root leaves a strict parent as it is' "$(stat -c %a "${TS_P%/*}")" '700'
+  ts_a=$(ts_run 64001)
+  ts_b=$(ts_run 64002)
+  ts_root2=$(ts_run 0)
+  expect_eq 'provision directory: overlapping runs of different users all keep their access' \
+    "$(ts_try touch "${ts_root}/f") $(ts_try ts_as 64001 touch "${ts_a}/f") $(ts_try ts_as 64002 touch "${ts_b}/f") $(ts_try touch "${ts_root2}/f")" \
+    'yes yes yes yes'
+  expect_eq 'provision directory: each is root-owned, closed, and has the group of its callers' \
+    "$(stat -c '%u:%g %a' "${TS_P}" "${TS_P}.64001" "${TS_P}.64002" | paste -sd, -)" '0:0 710,0:64001 710,0:64002 710'
+  expect_eq 'provision directory: a box user can enter none of them' \
+    "$(for d in "${TS_P}" "${TS_P}.64001" "${TS_P}.64002"; do ts_try ts_as 64003 test -e "${d}/."; done)" 'nonono'
+  expect_eq 'provision directory: one admin user cannot enter the directory of another' \
+    "$(ts_try ts_as 64001 test -e "${TS_P}.64002/.")" 'no'
+  expect_eq 'strict parent: other users may pass it, but not list it' \
+    "$(stat -c %a "${TS_P%/*}") $(ts_try ts_as 64003 ls "${TS_P%/*}")" '711 no'
+  expect_eq 'strict parent: what was in it stays unreadable' \
+    "$(ts_try ts_as 64003 cat "${TS_P%/*}/open-file") $(ts_try ts_as 64003 cat "${TS_P%/*}/open-dir/file")" 'no no'
+  mkdir -m 0755 "${TS_T}/usual"
+  echo public >"${TS_T}/usual/file"
+  chmod 644 "${TS_T}/usual/file"
+  (TS_P=${TS_T}/usual/provision; ts_run 64001 >/dev/null)
+  expect_eq 'usual parent: it and what is in it keep their modes' \
+    "$(stat -c %a "${TS_T}/usual" "${TS_T}/usual/file" | paste -sd' ' -)" '755 644'
 fi
 rm -rf "${TS_T}"
 
@@ -5920,6 +5957,30 @@ GES_TOKEN=$(
 )
 expect_eq 'git_env_setup: git-https with a token keeps the x-access-token askpass path' \
   "${GES_TOKEN}" 'https://x-access-token@github.com/example-org/ficus.git|askpass'
+# An entrypoint with a run directory and a trap of its own keeps that trap.
+GES_T=$(mktemp -d)
+cat >"${GES_T}/entry.sh" <<'EOF'
+source "$1/lib.sh" >/dev/null 2>&1
+T=$2
+as_root() { if [[ $1 == sh ]]; then mkdir "${T}/run" && printf '%s\n' "${T}/run"; else "$@"; fi; }
+SRC_MODE=git-https SRC_REPO=https://github.com/example-org/ficus.git GH_TOKEN=ghp_test
+if [[ $3 == own-trap ]]; then
+  trap 'printf "own trap ran\n"; toolkit_scratch_cleanup' EXIT
+  toolkit_scratch_init
+else
+  toolkit_mktemp() { mktemp "${T}/tmp.XXXXXXXX"; }
+fi
+git_env_setup 2>/dev/null
+[[ -x ${GIT_ASKPASS} ]] && printf 'helper in %s\n' "$(basename "$(dirname "${GIT_ASKPASS}")")"
+exit 3
+EOF
+GES_OUT=$(bash "${GES_T}/entry.sh" "${SCRIPT_DIR}" "${GES_T}" own-trap && echo 'exit 0' || echo "exit $?")
+expect_eq 'git_env_setup: keeps an existing EXIT trap and the exit status' \
+  "$(paste -sd, - <<<"${GES_OUT}")" 'helper in run,own trap ran,exit 3'
+expect_eq 'git_env_setup: ...so the run directory is removed with the helper in it' "$(ls "${GES_T}")" 'entry.sh'
+bash "${GES_T}/entry.sh" "${SCRIPT_DIR}" "${GES_T}" no-trap >/dev/null || true
+expect_eq 'git_env_setup: without a trap it still removes its helper on exit' "$(ls "${GES_T}")" 'entry.sh'
+rm -rf "${GES_T}"
 
 # --- ensure_system_bun_node -------------------------------------------------
 # Managed hosts expose Bun through stable system paths so Node shebangs never
@@ -5940,6 +6001,7 @@ if [[ ${FICUS_TEST_ROOT_INSTALL} -eq 1 ]]; then
   sbn_result=$(
     (
       FICUS_SYSTEM_BIN_DIR="${SBN_SYS}"
+      PROVISION_SCRATCH_ROOT="${SBN_TMP}/ficus/provision"
       as_root() { "$@"; }
       getent() { [[ $1 == passwd && $2 == ficus-runner ]] && printf 'ficus-runner:x:1:1::%s:/bin/false\n' "${SBN_TMP}/runner-home"; }
       runuser() {
@@ -5973,6 +6035,7 @@ if [[ ${FICUS_TEST_ROOT_INSTALL} -eq 1 ]]; then
   sbn_mode_repaired=$(
     (
       FICUS_SYSTEM_BIN_DIR="${SBN_SYS}"
+      PROVISION_SCRATCH_ROOT="${SBN_TMP}/ficus/provision"
       as_root() { "$@"; }
       getent() { printf 'ficus-runner:x:1:1::%s:/bin/false\n' "${SBN_TMP}/runner-home"; }
       runuser() { shift 3; "$@"; }
@@ -5981,6 +6044,24 @@ if [[ ${FICUS_TEST_ROOT_INSTALL} -eq 1 ]]; then
     ) 2>/dev/null
   )
   expect_eq 'ensure_system_bun_node repairs metadata even when Bun bytes already match' "${sbn_mode_repaired}" '755'
+
+  # The Node check runs as another user, on a host whose /var/lib/ficus is strict.
+  if [[ ${EUID} -eq 0 ]]; then
+    chmod 711 "${SBN_TMP}"
+    install -d -m 0700 "${SBN_TMP}/strict"
+    sbn_strict=$(
+      (
+        FICUS_SYSTEM_BIN_DIR="${SBN_SYS}"
+        PROVISION_SCRATCH_ROOT="${SBN_TMP}/strict/provision"
+        as_root() { "$@"; }
+        getent() { printf 'ficus-runner:x:64001:64001::%s:/bin/false\n' "${SBN_TMP}/runner-home"; }
+        runuser() { shift 3; setpriv --reuid=64001 --regid=64001 --clear-groups -- "$@"; }
+        ensure_system_bun_node ficus-runner "${SBN_SOURCE}"
+        printf '%s %s' "$(stat -c %a "${SBN_TMP}/strict")" "$(find "${SBN_TMP}/strict" -mindepth 2 | wc -l)"
+      ) 2>/dev/null
+    ) || true
+    expect_eq 'ensure_system_bun_node: a strict parent does not become readable, and nothing is left' "${sbn_strict}" '711 0'
+  fi
 
   SBN_BAD="${SBN_TMP}/bad-bun"
   printf bad >"${SBN_BAD}"

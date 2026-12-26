@@ -291,6 +291,8 @@ export class SubagentRunner extends AgentRunner {
   }
 
   protected override onError(error: string, failure?: ExecutionFailure): void {
+    // The run goes on in a new session; a result now would end the subagent under it.
+    if (this.toolCalls.resultsLost) return
     if (failure?.failureClass === 'provider_model' && failure.failureReason === REQUEST_VALIDATION_REASON) {
       // A repairable request rejection is a hold, not the child's final result.
       // Recovery publishes an idempotent non-final notice to the live parent.

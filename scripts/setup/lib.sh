@@ -89,13 +89,19 @@ die_permanent() {
 PROVISION_SCRATCH_ROOT="${FICUS_PROVISION_SCRATCH_ROOT:-/var/lib/ficus/provision}"
 PROVISION_SCRATCH_PROGRAM='set -eu
 umask 077
-root=$1 uid=$2 gid=$3
-for path in "${root%/*}" "$root"; do
+root=$1 uid=$2 gid=$3 parent=${1%/*}
+[ "$gid" = 0 ] || root=$root.$gid
+for path in "$parent" "$root"; do
   [ ! -L "$path" ] || { echo "refusing linked provisioning directory: $path" >&2; exit 3; }
 done
-[ -d "${root%/*}" ] || install -d -m 0755 -o root -g root "${root%/*}"
+[ -d "$parent" ] || install -d -m 0755 -o root -g root "$parent"
+if [ "$uid" != 0 ]; then
+  [ -n "$(find "$parent" -prune -perm -001)" ] ||
+    find "$parent" -mindepth 1 -maxdepth 1 ! -type l -exec chmod o-rwx {} +
+  chmod a+x "$parent"
+fi
 install -d -m 0710 -o root -g "$gid" "$root"
-find "$root" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf -- {} + 2>/dev/null || true
+find "$1" "$1".* -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf -- {} + 2>/dev/null || true
 [ "${4:-}" != prepare ] || exit 0
 dir=$(mktemp -d "$root/run.XXXXXXXX")
 chown "$uid:$gid" "$dir"
@@ -108,7 +114,7 @@ TOOLKIT_SCRATCH=''
 # a failed step left in it. world-writable-paths.test.ts checks that.
 toolkit_scratch_init() {
   [[ -z ${TOOLKIT_SCRATCH} ]] || return 0
-  TOOLKIT_SCRATCH=$(as_root sh -c "${PROVISION_SCRATCH_PROGRAM}" sh "${PROVISION_SCRATCH_ROOT}" "$(id -u)" "${SUDO_GID:-$(id -g)}") ||
+  TOOLKIT_SCRATCH=$(as_root sh -c "${PROVISION_SCRATCH_PROGRAM}" sh "${PROVISION_SCRATCH_ROOT}" "$(id -u)" "$(id -g)") ||
     die "could not create a private directory under ${PROVISION_SCRATCH_ROOT}"
 }
 
@@ -127,7 +133,7 @@ toolkit_mktemp() { # [-d]
   if [[ -n ${TOOLKIT_SCRATCH} ]]; then
     mktemp "$@" "${TOOLKIT_SCRATCH}/tmp.XXXXXXXX"
   elif [[ ${EUID} -eq 0 ]]; then
-    sh -c "${PROVISION_SCRATCH_PROGRAM}" sh "${PROVISION_SCRATCH_ROOT}" 0 "${SUDO_GID:-$(id -g)}" prepare || return 1
+    sh -c "${PROVISION_SCRATCH_PROGRAM}" sh "${PROVISION_SCRATCH_ROOT}" 0 0 prepare || return 1
     mktemp "$@" "${PROVISION_SCRATCH_ROOT}/tmp.XXXXXXXX"
   else
     mktemp "$@"
@@ -287,7 +293,7 @@ ensure_system_bun_node() { # RUN_USER SOURCE_BUN
   local run_user=$1 source_bun=$2
   local system_bin=${FICUS_SYSTEM_BIN_DIR:-/usr/local/bin}
   local system_bun="${system_bin}/bun" system_node="${system_bin}/node"
-  local run_home smoke output
+  local run_home ids smoke_dir output
 
   [[ -x ${source_bun} ]] || die "bun source is not executable: ${source_bun}"
   run_home=$(managed_user_home "${run_user}") || die "could not resolve home for ${run_user}"
@@ -307,18 +313,21 @@ ensure_system_bun_node() { # RUN_USER SOURCE_BUN
     PATH="${system_bin}:/usr/bin:/bin" test -x "${system_node}" ||
     die "managed Node runtime is not executable by ${run_user}"
 
-  # The run user has to execute it, so it sits next to the closed directory, in
-  # a parent only root can write to.
-  as_root install -d -m 0755 -o root -g root "${PROVISION_SCRATCH_ROOT%/*}"
-  smoke=$(as_root mktemp "${PROVISION_SCRATCH_ROOT%/*}/node-smoke.XXXXXXXX")
-  printf '#!/usr/bin/env node\nconsole.log("stable-node-ok")\n' | as_root tee "${smoke}" >/dev/null
-  as_root chmod 0755 "${smoke}"
+  # The run user writes and runs the script itself, in a private directory made
+  # for it like any other (see PROVISION_SCRATCH_PROGRAM), so /var/lib/ficus
+  # never has to be readable and root writes nothing where that user can.
+  ids=$(getent passwd "${run_user}" | awk -F: 'NR == 1 { print $3, $4 }')
+  smoke_dir=$(as_root sh -c "${PROVISION_SCRATCH_PROGRAM}" sh "${PROVISION_SCRATCH_ROOT}" "${ids% *}" "${ids#* }") ||
+    die "could not create a private directory under ${PROVISION_SCRATCH_ROOT}"
+  # shellcheck disable=SC2016 # expanded by the inner shell
   output=$(as_root runuser -u "${run_user}" -- env -i \
-    HOME="${run_home}" PATH="${system_bin}:/usr/bin:/bin" "${smoke}") || {
-    as_root rm -f "${smoke}"
+    HOME="${run_home}" PATH="${system_bin}:/usr/bin:/bin" sh -c \
+    'printf "#!/usr/bin/env node\nconsole.log(\"stable-node-ok\")\n" >"$1" && chmod 0700 "$1" && "$1"' \
+    sh "${smoke_dir}/node-smoke") || {
+    as_root rm -rf -- "${smoke_dir}"
     die "managed Node runtime is not executable by ${run_user}"
   }
-  as_root rm -f "${smoke}"
+  as_root rm -rf -- "${smoke_dir}"
   [[ ${output} == stable-node-ok ]] ||
     die "managed Node runtime smoke test returned unexpected output for ${run_user}"
 }
@@ -3998,10 +4007,10 @@ git_env_setup() {
 printf '%s\n' "${FICUS_SETUP_GIT_TOKEN:-}"
 EOF
       chmod 700 "${GIT_ASKPASS_HELPER}"
-      # An entrypoint that installed the toolkit EXIT trap
-      # (host_migrate_install_traps) already removes the helper there; replacing
-      # that trap here would also drop the host restore it runs.
-      if [[ ${TOOLKIT_EXIT_TRAP_INSTALLED:-0} -ne 1 ]]; then
+      # Never replace an EXIT trap the entrypoint already has: it removes the
+      # run's private directory, which holds the helper, and may also run the
+      # host restore (toolkit_exit_trap).
+      if [[ -z $(trap -p EXIT) ]]; then
         trap cleanup_git_askpass EXIT
       fi
       export FICUS_SETUP_GIT_TOKEN="${token}"
@@ -6200,7 +6209,6 @@ toolkit_exit_trap() { # RC
 # script, so the signals get their own traps with the conventional 128+N
 # status, which the EXIT trap then sees too (a no-op the second time).
 host_migrate_install_traps() {
-  TOOLKIT_EXIT_TRAP_INSTALLED=1
   # A dropped SSH session closes the pipes the log lines go to. Without this
   # the next write kills the script with an untrapped SIGPIPE — before any
   # trap could settle a pending migration. Ignored, the write just fails (the

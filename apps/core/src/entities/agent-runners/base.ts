@@ -27,6 +27,7 @@ import { turnHooks, type TurnContext } from '../../services/turn-hooks'
 import { createLogger } from '../../lib/infra/logger'
 import { uuidOrNull, type InferenceAttribution } from '../../services/inference-usage/types'
 import { eventEmitter } from '../../lib/infra/event-emitter'
+import { concurrencyLimiter } from '../../services/execution/concurrency-limiter-instance'
 import { executionLifecycleRegistry } from '../../services/execution/lifecycle-registry'
 import {
   AdmissionLeaseLostError,
@@ -49,6 +50,8 @@ import { SessionMessagePersistence } from './session-message-persistence'
 import { ModelFailoverCoordinator } from './model-failover'
 import { providerHealth, type ProviderHealthAttempt } from '../../services/provider-health/registry'
 import { PendingInterventionQueue } from './intervention-queue'
+import { saveReturnedToolCalls, ToolCallTracker } from '../../tools/tool-call-tracker'
+import { scheduleTimeout, withDeadline, type Schedule } from '../../lib/infra/deadline'
 import { META_COUNT, META_LAST_AT } from '../../services/sandbox/restart/types'
 import {
   createBuffer,
@@ -160,6 +163,8 @@ import { observeRobotMood } from '../../services/robot-moods'
 
 const log = createLogger('runner')
 const STRANDED_PENDING_RETRY_BUDGET = 3
+/** How long continuing a run with lost tool results waits for a step that may be what is stuck. */
+const LOST_RESULTS_STEP_DEADLINE_MS = 30_000
 
 /** Supported agent runners */
 export type AgentRunnerType = 'system-manager' | 'squad-manager' | 'squad-worker' | 'artifact-builder' | 'subagent'
@@ -199,6 +204,11 @@ export abstract class AgentRunner {
   private deliveriesReconciled = false
   protected readonly persistence: SessionMessagePersistence
   private readonly interventionQueue: PendingInterventionQueue
+  /** Follows this run's tool calls until the model has their results. */
+  protected readonly toolCalls: ToolCallTracker
+  /** Settles when the run was handed on because its tool results were lost; the stuck session never does. */
+  private readonly handedOn = Promise.withResolvers<void>()
+  private stuckSessionReleased = false
   private admissionStore: AdmissionReservationStore | null = null
   private admissionLease: AdmissionLease | null = null
   protected admissionScope: AdmissionScope | null = null
@@ -297,6 +307,10 @@ export abstract class AgentRunner {
       deliveryOwner: this.deliveryOwner,
       agent,
     })
+    this.toolCalls = new ToolCallTracker(
+      () => void this.continueWithoutLostResults(),
+      (fn, ms) => this.schedule(fn, ms)
+    )
     this.failover = new ModelFailoverCoordinator({
       agentId: agent.id,
       executionId: execution.id,
@@ -324,6 +338,9 @@ export abstract class AgentRunner {
       sink: (input) => this.recordStoredSecretToolAudit(input),
     })
   }
+
+  /** The run's timers; tests replace it with their own clock. */
+  protected schedule: Schedule = scheduleTimeout
 
   /** Sole audit write site (and the test seam replacing the DB writer). */
   protected recordStoredSecretToolAudit(input: StoredSecretToolAuditInput): Promise<void> {
@@ -713,6 +730,7 @@ export abstract class AgentRunner {
           : undefined,
       onStoredToolResult: ({ toolCallId, storedKeys }) =>
         this.storedSecretToolContainment.recordAlreadyExecuted(toolCallId, storedKeys),
+      toolCalls: this.toolCalls,
       usage: { feature: 'agent-turn', attribution: () => this.usageAttribution() },
     }
   }
@@ -805,6 +823,8 @@ export abstract class AgentRunner {
    * Subclasses can call super.onError() and add context-specific cleanup.
    */
   protected onError(error: string, failure?: ExecutionFailure): void {
+    // The run already continues elsewhere; what its stuck session reports later says nothing about it.
+    if (this.toolCalls.resultsLost) return
     const active = getSession(this.agent.id)
     if (this.session && active && active.session !== this.session) return
     log.error(`Execution ${this.execution.id} failed: ${error}`)
@@ -962,6 +982,8 @@ export abstract class AgentRunner {
         agentId: this.agent.id,
         executionId: this.execution.id,
         applyModel: (chain) => this.failover.applyConfiguredChain(chain),
+        abortTools: () => this.toolCalls.abortRunning(),
+        stopStuckSession: () => this.stopStuckSession(),
       })
     } catch (err) {
       // createSession threw (e.g. sandbox ensure failed) — fail through the existing path below.
@@ -992,7 +1014,11 @@ export abstract class AgentRunner {
 
     // Subscribe to session events — shared streaming + settled-run logic
     this.session.pi.subscribe((event: AgentSessionEvent) => {
-      if (getSession(this.agent.id)?.session !== this.session) return
+      if (!this.ownsRun()) {
+        this.toolCalls.stop()
+        return
+      }
+      this.toolCalls.observe(event)
 
       // A live failover can resend the same prompt only while this execution has
       // produced no assistant or tool output. Mark progress before any normal
@@ -1096,6 +1122,7 @@ export abstract class AgentRunner {
 
       if (event.type === 'agent_end') this.finalReply = finalReplyOf(event.messages)
       this.collector.handleEvent(event)
+      if (event.type === 'tool_execution_end') this.persistence.enqueueToolEnd(event.toolCallId)
       // Robot moods for the farm: a no-op unless someone watches this robot. Never throws or waits.
       observeRobotMood(this.agent.id, this.agent.squadId, event)
 
@@ -1125,7 +1152,128 @@ export abstract class AgentRunner {
       await this.revokeAdmissionLease()
       return
     }
-    await this.sendPromptInAgentSessionPhase()
+    await Promise.race([this.sendPromptInAgentSessionPhase(), this.handedOn.promise])
+  }
+
+  /**
+   * Whether this session still speaks for the run. A session that was given up may answer late, also
+   * while it is still being settled; nothing it reports then may end, fail or complete the run.
+   */
+  private ownsRun(): boolean {
+    return getSession(this.agent.id)?.session === this.session && !this.toolCalls.resultsLost
+  }
+
+  /**
+   * The tools of the last message ended, but their results went nowhere (see ToolCallTracker). The step
+   * that holds them cannot be ended from outside, so this gives up the session, not the run: it saves
+   * the results the tools returned, requeues the same execution and lets the next pickup continue it.
+   * A call without a result is answered as unknown there. No tool is run again.
+   */
+  private async continueWithoutLostResults(): Promise<void> {
+    if (getSession(this.agent.id)?.session !== this.session || isWorkerStopping()) return
+    log.error(
+      `Tool results of execution ${this.execution.id} (agent ${this.agent.id}) did not reach the model; continuing the run`
+    )
+    const claimToken = this.execution.runnerClaimToken
+    // From here until the row is queued again, the lease sweep must not see the run as abandoned.
+    markExecutionSettling(this.agent.id, this.execution.id)
+    try {
+      await this.settleStuckSession('Ficus has no result for this call; its outcome is unknown.')
+      // This process may pick the row up again as soon as it is queued, so free all this run holds first.
+      this.releaseStuckSession()
+      const { requeueForLostToolResults } = await import('../../services/execution/startup-recovery')
+      if (claimToken && (await requeueForLostToolResults(this.execution.id, claimToken))) return
+      // A stop that arrived meanwhile wins.
+      await this.finishStopWithoutSession()
+    } catch (error) {
+      // The lease is no longer renewed, so the abandoned-lease sweep requeues the run.
+      log.error(`Could not requeue execution ${this.execution.id} after losing its tool results:`, error)
+    } finally {
+      this.releaseStuckSession()
+      clearExecutionSettling(this.agent.id, this.execution.id)
+    }
+  }
+
+  /**
+   * Finish a stop that the session did not answer to. Its settlement would have told the chat, and a
+   * subagent's parent, that the run was stopped, so this does.
+   */
+  private async stopStuckSession(): Promise<void> {
+    // A run that is being continued notices the stop itself.
+    if (!this.ownsRun()) return
+    this.toolCalls.giveUp()
+    try {
+      await this.settleStuckSession()
+    } finally {
+      this.releaseStuckSession()
+    }
+    await this.finishStopWithoutSession()
+  }
+
+  /** Keep what the stuck session still holds: returned results, finished calls and undelivered messages. */
+  private async settleStuckSession(abortReason?: string): Promise<void> {
+    const results = this.toolCalls.unsavedResults()
+    if (results.length > 0)
+      log.info(`Keeping tool results of execution ${this.execution.id}: ${results.map((r) => r.toolName).join(', ')}`)
+    this.interventionQueue.clear()
+    try {
+      saveReturnedToolCalls(this.session.pi.sessionManager, results)
+    } catch (error) {
+      log.error(`Could not save the kept tool results of execution ${this.execution.id}:`, error)
+    }
+    for (const { toolCallId, toolName, content, details, isError } of results) {
+      this.collector.handleEvent({
+        type: 'tool_execution_end',
+        toolCallId,
+        toolName,
+        result: { content, details },
+        isError,
+      } as AgentSessionEvent)
+      this.persistence.enqueueToolEnd(toolCallId)
+    }
+    // Any of these may be what is stuck. The next pickup reconciles unfinished deliveries again.
+    await withDeadline(
+      `Settling the stuck session of execution ${this.execution.id}`,
+      LOST_RESULTS_STEP_DEADLINE_MS,
+      async () => {
+        await this.persistence.markActiveToolAborted(abortReason)
+        await this.reconcileTerminatingDeliveries()
+      },
+      this.schedule
+    ).catch((error) => log.warn(`Giving up the session of ${this.execution.id} without a full cleanup:`, error))
+  }
+
+  /** Free everything the stuck session holds in this process, once. */
+  private releaseStuckSession(): void {
+    if (this.stuckSessionReleased) return
+    this.stuckSessionReleased = true
+    this.admissionScope?.abort(new Error('This session was given up'))
+    const lifecycle = executionLifecycleRegistry.get(this.execution.id)
+    removeSessionIfCurrent(this.agent.id, this.session)
+    concurrencyLimiter.release(this.execution.id)
+    this.buffer.close()
+    lifecycle?.settle()
+    this.handedOn.resolve()
+    // Never awaited: it waits for the step that is stuck.
+    void this.session.pi.abort().catch(() => {})
+  }
+
+  private async finishStopWithoutSession(): Promise<void> {
+    await this.execution.reload()
+    // The API ends the row itself when it finds no session any more; the rest is still owed.
+    if (this.execution.status !== 'stopping' && this.execution.status !== 'stopped') return
+    await this.recordInterruptedNotice(this.persistence.currentStreamGroupId)
+    if (this.execution.status === 'stopping') await this.execution.stop(this.admissionLease ?? undefined)
+    await this.onStopCleanup()
+  }
+
+  private async recordInterruptedNotice(replyGroup: string): Promise<void> {
+    await this.agent.recordMessage({
+      role: 'assistant',
+      content: '[System] Agent was interrupted.',
+      // Ties the notice to the reply it cut off, so an edit of that turn's message replaces it too.
+      metadata: { systemMessageKey: `interrupted:${replyGroup}` },
+    })
   }
 
   private eventMakesTransportReplayUnsafe(event: AgentSessionEvent): boolean {
@@ -1146,7 +1294,7 @@ export abstract class AgentRunner {
    * Process settled agent run: save usage, check errors, check stop, then onComplete.
    */
   private async handleAgentEnd(): Promise<void> {
-    if (getSession(this.agent.id)?.session !== this.session) return
+    if (!this.ownsRun()) return
 
     // Pi emits agent_settled before prompt() resolves, i.e. before the
     // agent-session write phase has finished. Settlement (and a failover
@@ -1156,7 +1304,7 @@ export abstract class AgentRunner {
     await this.agentSessionPhase
     // The phase may have closed by failing the run (lease lost); that path
     // already tore the session down and settled the row.
-    if (getSession(this.agent.id)?.session !== this.session) return
+    if (!this.ownsRun()) return
 
     const maintenanceLifecycle = executionLifecycleRegistry.get(this.execution.id)
     if (maintenanceLifecycle?.interruptRequested) {
@@ -1326,12 +1474,7 @@ export abstract class AgentRunner {
 
     const recovered = await this.reconcileTerminatingDeliveries()
     if (!removeSessionIfCurrent(this.agent.id, this.session)) return
-    await this.agent.recordMessage({
-      role: 'assistant',
-      content: '[System] Agent was interrupted.',
-      // Ties the notice to the reply it cut off, so an edit of that turn's message replaces it too.
-      metadata: { systemMessageKey: `interrupted:${this.interruptedReplyGroup(recovered)}` },
-    })
+    await this.recordInterruptedNotice(this.interruptedReplyGroup(recovered))
     this.buffer.push({
       type: 'done',
       response: response || '[System] Agent was interrupted.',
@@ -1796,6 +1939,7 @@ export abstract class AgentRunner {
       }
       if (this._timing) logRunnerMilestone(this._timing, 'prompt-sent')
     } catch (err) {
+      if (this.toolCalls.resultsLost) return
       // Pi appends the user entry before the provider call. Let its acknowledgement land before the
       // release below: a release first fences the late acknowledgement out, so a re-dispatch would
       // claim the row again and send text the session already holds.

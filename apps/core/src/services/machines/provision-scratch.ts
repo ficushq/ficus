@@ -15,10 +15,19 @@ export const PROVISION_SCRATCH_ROOT = '/var/lib/ficus/provision'
  * Creates one private directory and prints its path. Runs as root under `sh -c`
  * with the arguments: root directory, uid and gid of the caller.
  *
- * The root directory is 0710 with the caller's group, because a passwordless
- * sudoer (not root) has to reach the directory made for it. Box users are never
- * in that group. A run that was killed before its own cleanup is removed by a
- * later one after a day, far beyond the longest provisioning budget.
+ * Root's directories are in the root directory itself. A passwordless sudoer
+ * (not root) has to reach the directory made for it, so those are in a second
+ * root-owned one next to it, named after the caller's group (`provision.1000`)
+ * and 0710 with that group. Box users are never in that group. Callers with
+ * different groups never share a directory, so none changes another's access.
+ *
+ * Such a caller also has to pass through the parent directory. One that exists
+ * with a stricter mode gets only the search permission, not read. Its entries
+ * relied on that mode, so they first lose their permissions for other users
+ * (what an entry grants to its own group stays).
+ *
+ * A run that was killed before its own cleanup is removed by a later one of any
+ * caller after a day, far beyond the longest provisioning budget.
  *
  * bootstrap.sh and scripts/setup/lib.sh are used without this module, so they
  * carry the same text; provision-scratch.test.ts keeps the copies identical.
@@ -26,13 +35,19 @@ export const PROVISION_SCRATCH_ROOT = '/var/lib/ficus/provision'
  */
 export const PROVISION_SCRATCH_PROGRAM = `set -eu
 umask 077
-root=$1 uid=$2 gid=$3
-for path in "\${root%/*}" "$root"; do
+root=$1 uid=$2 gid=$3 parent=\${1%/*}
+[ "$gid" = 0 ] || root=$root.$gid
+for path in "$parent" "$root"; do
   [ ! -L "$path" ] || { echo "refusing linked provisioning directory: $path" >&2; exit 3; }
 done
-[ -d "\${root%/*}" ] || install -d -m 0755 -o root -g root "\${root%/*}"
+[ -d "$parent" ] || install -d -m 0755 -o root -g root "$parent"
+if [ "$uid" != 0 ]; then
+  [ -n "$(find "$parent" -prune -perm -001)" ] ||
+    find "$parent" -mindepth 1 -maxdepth 1 ! -type l -exec chmod o-rwx {} +
+  chmod a+x "$parent"
+fi
 install -d -m 0710 -o root -g "$gid" "$root"
-find "$root" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf -- {} + 2>/dev/null || true
+find "$1" "$1".* -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf -- {} + 2>/dev/null || true
 [ "\${4:-}" != prepare ] || exit 0
 dir=$(mktemp -d "$root/run.XXXXXXXX")
 chown "$uid:$gid" "$dir"
@@ -65,9 +80,7 @@ export function buildScratchFileCommand(opts: {
   return [
     'set -eu',
     'sudo=; [ "$(id -u)" = 0 ] || sudo=sudo',
-    // Under sudo the group stays the SSH user's, so a root-run restore does not
-    // close the directory to a bootstrap that is running as that user.
-    `dir=$($sudo sh -c ${shellQuote(PROVISION_SCRATCH_PROGRAM)} sh ${root} "$(id -u)" "\${SUDO_GID:-$(id -g)}")`,
+    `dir=$($sudo sh -c ${shellQuote(PROVISION_SCRATCH_PROGRAM)} sh ${root} "$(id -u)" "$(id -g)")`,
     `trap '$sudo rm -rf -- "$dir"' EXIT`,
     `trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM`,
     `file="$dir/${opts.fileName}"`,

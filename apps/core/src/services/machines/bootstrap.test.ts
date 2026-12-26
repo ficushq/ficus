@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import { createHash, randomUUID } from 'crypto'
 import { spawn } from 'node:child_process'
 import {
@@ -439,6 +439,35 @@ describe('bootstrapMachine', () => {
     expect(updates[0].updates.capabilities).toEqual(caps)
     // A successful bootstrap clears any stale error from a prior failed run.
     expect(updates[0].updates.lastError).toBeNull()
+  })
+
+  it('logs each box a successful bootstrap set aside, with its machine, and stamps the machine ready', async () => {
+    const warning = 'bootstrap.sh: WARNING box box_0123456789ab set aside: check it'
+    const { runner } = makeFakeRunner(() => ({
+      exitCode: 0,
+      stdout: `${CAPS_LINE}\n`,
+      stderr: `apt noise\n${warning}\nbootstrap.sh: WARNING something else\n`,
+    }))
+    const statuses: unknown[] = []
+    const machine = makeMachine()
+    const warn = spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await bootstrapMachine(machine, {
+        waitForSshReady: async () => {},
+        prewarmDevbox: () => {},
+        runner,
+        updateMachine: async (_id, u) => {
+          statuses.push(u.status)
+          return { ...machine, ...(u as Partial<Machine>) }
+        },
+      })
+      const logged = warn.mock.calls.map((args) => args.join(' '))
+      expect(logged).toHaveLength(1)
+      expect(logged[0]).toContain(`${machine.name}: ${warning}`)
+    } finally {
+      warn.mockRestore()
+    }
+    expect(statuses).toEqual(['ready'])
   })
 
   it('clears a stale lastError on a successful bootstrap of a previously-failed machine', async () => {
@@ -3210,6 +3239,8 @@ describe('box-provision.sh unit modes (--print-units dry run)', () => {
   })
 })
 
+// The cache functions themselves run against real Git repositories in
+// scripts/machine/nix-cache.test.sh, a step of CI's `test / gates` job.
 describe('shared machine Nix cache', () => {
   it('cleans successful and failed installs without changing their exit status', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ficus-nix-install-'))
@@ -3245,21 +3276,6 @@ describe('shared machine Nix cache', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
-  })
-
-  it.skipIf(process.platform !== 'linux')('reuses public objects while preserving private cache state', async () => {
-    const proc = Bun.spawn(['bash', join(repoRoot, 'scripts/machine/nix-cache.test.sh')], {
-      stdout: 'pipe',
-      stderr: 'pipe',
-      stdin: 'ignore',
-    })
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ])
-    expect({ code, stderr }).toEqual({ code: 0, stderr: '' })
-    expect(stdout).toContain('11 cache integration checks passed')
   })
 })
 

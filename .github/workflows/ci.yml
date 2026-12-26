@@ -500,16 +500,24 @@ jobs:
           }
           if (( status != 0 )); then exit $(( status )); fi
 
+      # The only lane for this script: it starts about 200 real processes and
+      # flushes Git packs to disk, so it does not fit a unit test's 5 seconds
+      # when the runner's disk stalls. Any line that is not a PASS line fails
+      # the step, which includes everything written to stderr.
       - name: Run shared Nix cache suite
         run: |
           set -o pipefail
           status=0
           out=$(bash scripts/machine/nix-cache.test.sh 2>&1) || status=$?
           printf '%s\n' "${out}"
-          tail -n 1 <<<"${out}" | grep -Eq '^[0-9]+ cache integration checks passed$' || {
+          tail -n 1 <<<"${out}" | grep -Fxq '11 cache integration checks passed' || {
             echo '::error::nix-cache.test.sh ended without its completion line.'
             exit 1
           }
+          if sed '$d' <<<"${out}" | grep -Ev '^PASS '; then
+            echo '::error::nix-cache.test.sh printed the unexpected output above.'
+            exit 1
+          fi
           if (( status != 0 )); then exit $(( status )); fi
 
       # Cache downloaded packages only. Installed module trees are worktree/layout-specific.
@@ -838,10 +846,14 @@ jobs:
       #     key: docker-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
 
       # Start PostgreSQL container (allows caching the image)
+      # The data lives in memory, as in docker-compose.test.yml. On the runner's
+      # disk every commit waits for a flush, and one stalled flush is enough to
+      # time out a test whose queries take 5 ms (run 52001922948).
       - name: Start PostgreSQL
         run: |
           docker run -d \
             --name postgres-test \
+            --tmpfs /var/lib/postgresql \
             -e POSTGRES_USER=postgres \
             -e POSTGRES_PASSWORD=postgres \
             -e POSTGRES_DB=ficus_test \

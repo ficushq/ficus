@@ -458,6 +458,8 @@ export class SandboxClientClosedError extends Error {
 
 export interface ClientReadableStream<T> extends EventEmitter {
   readonly invocationId: string
+  /** When the connection last brought anything, heartbeats included (epoch ms); undefined before that. */
+  lastByteAt?: number
   on(event: 'data', listener: (data: T) => void): this
   on(event: 'end', listener: () => void): this
   on(event: 'error', listener: (err: Error) => void): this
@@ -649,6 +651,7 @@ export class SandboxClient {
           if (done) break
 
           silence.heard()
+          emitter.lastByteAt = Date.now()
           buffer += decoder.decode(value, { stream: true })
           const lines = buffer.split('\n')
           buffer = lines.pop() || ''

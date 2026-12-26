@@ -46,6 +46,8 @@ test('the cap trips at the limit, and a limit of 0 turns it off', () => {
 test('the notice names the count and the cause', () => {
   expect(requeueLimitNotice(5, 'lease_lapsed')).toContain('cut off 5 times')
   expect(requeueLimitNotice(5, 'lease_lapsed')).toContain('stopped renewing its lease')
+  expect(requeueLimitNotice(5, 'tool_results_lost')).toContain('did not reach the model')
+  expect(requeueLimitNotice(5, 'tool_results_lost')).not.toContain('stops Core')
   expect(requeueLimitNotice(5, 'core_restart')).toContain('Core stopped unexpectedly')
   expect(requeueLimitNotice(5, 'core_restart')).toContain('will not resume automatically')
 })

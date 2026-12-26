@@ -29,6 +29,8 @@ type PersistedMessageEvent = Extract<AgentSessionEvent, { type: 'session_message
 interface ActiveToolMessage {
   messageId: string
   pendingToolCallIds: Set<string>
+  /** Calls that returned, whether or not the session file has their result yet. */
+  endedToolCallIds: Set<string>
   /** The row's own blocks, updated live by its tools' events. */
   blocks: ContentBlock[]
   streamGroupId: string
@@ -212,6 +214,25 @@ export class SessionMessagePersistence {
     )
   }
 
+  /**
+   * A tool returned. pi puts the results of one message into the session file together, once the last
+   * of its calls has ended, so this shows a finished call's result while another one still runs.
+   */
+  enqueueToolEnd(toolCallId: string): void {
+    const save = async () => {
+      const active = this.activeMessageOf(toolCallId)
+      if (!active) return
+      active.endedToolCallIds.add(toolCallId)
+      const open = [...active.pendingToolCallIds].filter((id) => !active.endedToolCallIds.has(id))
+      // With the last call, pi's own results follow at once.
+      if (open.length === 0) return
+      const content = collectedContent(active.blocks)
+      if (content)
+        await this.updateToolMessage(active, content.response, this.withoutResults(content.metadata, new Set(open)))
+    }
+    this.enqueue(save, save)
+  }
+
   /** The last assistant row written this run (updated by tool-result patches too). */
   lastAssistant():
     { response: string; metadata: MessageMetadata | undefined; messageId: string | undefined } | undefined {
@@ -306,7 +327,14 @@ export class SessionMessagePersistence {
 
     if (toolCallIds.length > 0 && !aborted) {
       const pendingToolCallIds = new Set(toolCallIds)
-      this.activeToolMessages.add({ messageId: saved.id, pendingToolCallIds, blocks, streamGroupId, sequence })
+      this.activeToolMessages.add({
+        messageId: saved.id,
+        pendingToolCallIds,
+        endedToolCallIds: new Set(),
+        blocks,
+        streamGroupId,
+        sequence,
+      })
       for (const id of toolCallIds) {
         if (!this.resultsBeforeRow.delete(id)) continue
         const save = () => this.updatePersistedToolMessage(id)
@@ -334,8 +362,12 @@ export class SessionMessagePersistence {
     }
   }
 
+  private activeMessageOf(toolCallId: string): ActiveToolMessage | undefined {
+    return [...this.activeToolMessages].find((row) => row.pendingToolCallIds.has(toolCallId))
+  }
+
   private async updatePersistedToolMessage(toolCallId: string): Promise<void> {
-    const active = [...this.activeToolMessages].find((row) => row.pendingToolCallIds.has(toolCallId))
+    const active = this.activeMessageOf(toolCallId)
     if (!active) {
       this.resultsBeforeRow.add(toolCallId)
       return
@@ -367,7 +399,9 @@ export class SessionMessagePersistence {
       const content = collectedContent(active.blocks)
       if (!content) continue
 
-      const metadata = this.markToolCallsAbortedInMetadata(content.metadata, active.pendingToolCallIds, reason)
+      // A call that returned keeps its own result.
+      const open = new Set([...active.pendingToolCallIds].filter((id) => !active.endedToolCallIds.has(id)))
+      const metadata = this.markToolCallsAbortedInMetadata(content.metadata, open, reason)
       await this.updateToolMessage(active, content.response, metadata)
       this.activeToolMessages.delete(active)
     }

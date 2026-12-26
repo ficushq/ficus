@@ -40,6 +40,18 @@ export function commandUsesDocker(command: string): boolean {
   return DOCKER_INVOCATION.test(command)
 }
 
+/**
+ * How long a command whose shell has exited may keep sending output. Normally the output ends with the
+ * shell. A process it left running (a dev server, a file watcher) can hold the output open for as long
+ * as it lives, and the command must not appear to run until its time limit because of that.
+ */
+export const EXIT_OUTPUT_GRACE_MS = 5_000
+
+/** Told to the agent when {@link EXIT_OUTPUT_GRACE_MS} ended a command's output. */
+export const OUTPUT_HELD_NOTICE =
+  'Ficus: the command has ended, but a process it started is still running and holds its output open. ' +
+  'What that process prints from now on is not shown; redirect it to a file to read it.'
+
 export const DEFAULT_BASH_TIMEOUT_SECONDS = 180
 export const MAX_BASH_TIMEOUT_SECONDS = 3_600
 
@@ -529,6 +541,9 @@ export function handleBash(
         let proc: ChildProcess
         let lease: BashInvocationLease | undefined
         let exited: Promise<number | null> | undefined
+        let cancelTimer: (() => void) | undefined
+        let shellExited = false
+        let outputHeld = false
         try {
           const commandDigest = createHash('sha256')
             .update(JSON.stringify({ command: fullCommand, cwd, sourceEnv, activateDevbox }))
@@ -574,7 +589,21 @@ export function handleBash(
           proc.stderr?.on('data', (chunk: Buffer) => {
             send({ stderr: chunk.toString('base64') })
           })
-          exited = new Promise((resolve) => proc.once('close', resolve))
+          // `close` waits for every process holding the output, `exit` only for the shell. The output
+          // stays piped and is discarded afterwards, so what holds it neither blocks nor gets SIGPIPE.
+          exited = new Promise((resolve) => {
+            proc.once('close', resolve)
+            proc.once('exit', (code) => {
+              shellExited = true
+              // The command met its time limit; only its output is still open.
+              cancelTimer?.()
+              const cancelGrace = dependencies.scheduleTimeout(() => {
+                outputHeld = true
+                resolve(code)
+              }, EXIT_OUTPUT_GRACE_MS)
+              proc.once('close', cancelGrace)
+            })
+          })
           const admission = workloads
             ? {
                 ...dependencies,
@@ -638,10 +667,9 @@ export function handleBash(
         // Timeout handling. Settlement is delayed until the entire owned session
         // has been terminated and verified empty; a caller can therefore safely
         // retry only after receiving the terminal SSE event.
-        let cancelTimer: (() => void) | undefined
         let terminating = false
         const timeoutSeconds = normalizeBashTimeoutSeconds(req.timeoutSeconds)
-        if (timeoutSeconds !== undefined) {
+        if (timeoutSeconds !== undefined && !shellExited) {
           cancelTimer = dependencies.scheduleTimeout(() => {
             terminating = true
             void initialized
@@ -672,6 +700,7 @@ export function handleBash(
           const kills = await workloads?.takeInvocationKills(invocationId).catch(() => undefined)
           const killMessage = code !== 0 && kills ? workloadKillMessage(kills) : undefined
           if (!terminating) {
+            if (outputHeld) send({ stderr: Buffer.from(`${OUTPUT_HELD_NOTICE}\n`).toString('base64') })
             void initialized
               .then(() => lease!.complete(code === 0 ? 'success' : 'failed'))
               .then(() => {

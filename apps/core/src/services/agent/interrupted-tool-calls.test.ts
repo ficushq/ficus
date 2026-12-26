@@ -126,6 +126,16 @@ describe('the message per class', () => {
     expect(text).toContain('interrupted by an unexpected stop of the Ficus worker running it')
     expect(text).not.toContain('Core restart')
   })
+
+  test('a lost result blames no interruption, also for a repeated call', () => {
+    const text = interruptedToolResultText(
+      { toolName: 'bash', replay: 'unsafe', repeated: true },
+      { cause: 'tool_results_lost', recoveredAt: RECOVERED_AT }
+    )
+    expect(text).toContain('Its outcome is unknown')
+    expect(text).toContain('Inspect the current state before retrying')
+    expect(text).not.toContain('interrupted')
+  })
 })
 
 describe('orphan detection', () => {

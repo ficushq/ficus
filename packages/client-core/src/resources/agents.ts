@@ -320,8 +320,9 @@ export function agentsResource(t: Transport) {
     // Stop the active execution (graceful).
     stopAgent: (agentId: string): Promise<{ success: boolean }> =>
       t.request(`/agents/${agentId}/stop`, { method: 'POST' }),
-    // Abort the currently-running tool call (leaves the turn going).
-    abortTool: (agentId: string): Promise<{ success: boolean }> =>
+    // Abort the running tool calls (leaves the turn going). `success` is false when none was running or the
+    // worker did not confirm; `message` says which and what helps.
+    abortTool: (agentId: string): Promise<{ success: boolean; message?: string }> =>
       t.request(`/agents/${agentId}/abort-tool`, { method: 'POST' }),
   }
 }
