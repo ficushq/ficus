@@ -431,7 +431,7 @@ describe('CI database storage', () => {
 
   const onDisk = (workflow: string) =>
     databases(workflow)
-      .filter(({ options }) => !new RegExp(`--tmpfs[ =]${DATA_DIRECTORY}:size=\\d+g(\\s|$)`).test(options))
+      .filter(({ options }) => !new RegExp(`--tmpfs[ =]${DATA_DIRECTORY}:size=\\d+[kmg](\\s|$)`).test(options))
       .map(({ job }) => job)
 
   test('every database a workflow starts keeps its data in memory, with a size limit', () => {
@@ -470,6 +470,7 @@ jobs:
       expect(onDisk(workflow('--tmpfs /tmp:size=4g '))).toEqual(['example'])
       expect(onDisk(workflow(`--tmpfs ${DATA_DIRECTORY} `))).toEqual(['example'])
       expect(onDisk(workflow(`--tmpfs ${DATA_DIRECTORY}:size=4g `))).toEqual([])
+      expect(onDisk(workflow(`--tmpfs ${DATA_DIRECTORY}:size=512m `))).toEqual([])
     }
   })
 })
