@@ -115,6 +115,25 @@ export async function requeueAbandonedLeaseExecutions(options?: {
   })
 }
 
+/** Posted when Ficus continues a run whose finished tool results never reached the model. */
+export const TOOL_RESULTS_LOST_NOTICE =
+  '[System] The tools had finished, but their results did not reach the agent. Ficus continues the run with the results it kept; nothing is run again.'
+
+/**
+ * Requeue one execution that this process runs and gave up on, because its finished tool results never
+ * reached the model (tools/tool-call-tracker.ts). Only the exact claim of the caller is taken: a run
+ * that was stopped or taken over in the meantime is left alone and false is returned.
+ */
+export async function requeueForLostToolResults(executionId: string, runnerClaimToken: string): Promise<boolean> {
+  const recovered = await recoverExecutions([{ id: executionId }], {
+    requireLivenessProof: false,
+    notice: TOOL_RESULTS_LOST_NOTICE,
+    cause: 'tool_results_lost',
+    onlyClaimToken: runnerClaimToken,
+  })
+  return recovered.length > 0
+}
+
 /**
  * Requeue live-session executions and every `running` execution this process
  * still owns at shutdown. The first safely recoverable row for each agent is
@@ -168,6 +187,8 @@ async function recoverExecutions(
     /** The system notice posted to the agent's chat. Defaults to the unknown-interruption wording. */
     notice?: string
     restart?: RestartContext
+    /** Recover only while the execution still runs under this claim. */
+    onlyClaimToken?: string
     /** A hard interruption's cause, for the resumed run's prompt and cut-off tool results. */
     cause?: InterruptionCause
   }
@@ -179,6 +200,11 @@ async function recoverExecutions(
       await tx.execute(sql`SELECT id FROM instance_maintenance_state WHERE id = 'global' FOR SHARE`)
       const [execution] = await tx.select().from(executions).where(eq(executions.id, candidate.id)).for('update')
       if (!execution || !['running', 'queued'].includes(execution.status)) return null
+      if (
+        options.onlyClaimToken &&
+        (execution.status !== 'running' || execution.runnerClaimToken !== options.onlyClaimToken)
+      )
+        return null
       await options.afterExecutionLocked?.(execution.id)
       const [reservation] = await tx
         .select()

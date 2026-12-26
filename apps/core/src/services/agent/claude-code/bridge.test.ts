@@ -1742,3 +1742,40 @@ describe('Claude Code asks the model again after an empty reply', () => {
     expect(turn.claude.closed).toBe(true)
   })
 })
+
+describe('tool results Claude Code never asks for', () => {
+  async function delivered(sessionId: string) {
+    const harnessed = harness()
+    const first = harnessed.stream(model, context([user('list files')]), { sessionId })
+    const claude = harnessed.processes[0]!
+    await claude.nextPrompt(1)
+    claude.emit(...toolResponse('msg_1', 'toolu_1', { command: 'ls' }))
+    const history = [
+      user('list files'),
+      (await first.result()) as AssistantMessage,
+      toolResult('toolu_1', 'a.txt'),
+    ] satisfies Message[]
+    const out = harnessed.stream(model, context(history), { sessionId })
+    return { ...harnessed, claude, history, out }
+  }
+
+  test('end the turn as a lost connection, and the retry gives a fresh session the result', async () => {
+    const turn = await delivered('unclaimed')
+    expect(turn.timers.size).toBe(1)
+    turn.fireIdleTimers()
+    const message = (await turn.out.result()) as AssistantMessage
+    expect(message).toMatchObject({ stopReason: 'error', errorMessage: CLAUDE_CODE_SESSION_CLOSED })
+    expect(isRetryableAssistantError(message)).toBe(true)
+    void turn.stream(model, context(turn.history), { sessionId: 'unclaimed' })
+    expect(turn.processes).toHaveLength(2)
+    expect(JSON.stringify((await turn.processes[1]!.nextPrompt(1)).message.content)).toContain('a.txt')
+  })
+
+  test('are not waited for once Claude Code has them, however long the model then thinks', async () => {
+    const turn = await delivered('claimed')
+    expect(await turn.claude.callTool('bash', { command: 'ls' }, 'toolu_1')).toMatchObject({ isError: false })
+    expect(turn.timers.size).toBe(0)
+    turn.claude.emit(...textResponse('msg_2', 'One file'))
+    expect((await turn.out.result()).stopReason).toBe('stop')
+  })
+})

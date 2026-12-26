@@ -1420,14 +1420,18 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
   }
 
   /**
-   * Abort the currently running bash command without stopping the execution.
-   * Returns false if execution is not running.
+   * Ask the worker to abort the running tool calls without stopping the execution.
+   * Returns false if execution is not running. `request` correlates the worker's answer
+   * (`agent.tool-abort-answered`); see `abortTool` in services/agent/abort-tool.ts.
    */
-  async abortToolWithSignal(): Promise<boolean> {
+  async abortToolWithSignal(request: { requestId?: string; expiresAt?: number } = {}): Promise<boolean> {
     if (this.status !== 'running') return false
 
     const { notify } = await import('../lib/infra/local-events')
-    await notify('agent_control', JSON.stringify({ action: 'abort-tool', agentId: this.agentId }))
+    await notify(
+      'agent_control',
+      JSON.stringify({ action: 'abort-tool', agentId: this.agentId, executionId: this.id, ...request })
+    )
     return true
   }
 

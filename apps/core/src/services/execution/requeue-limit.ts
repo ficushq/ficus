@@ -41,12 +41,14 @@ export function requeueLimitReached(interruptions: number, limit: number = execu
 }
 
 function causeText(cause: InterruptionCause): string {
+  if (cause === 'tool_results_lost') return 'the results of its finished tool calls did not reach the model'
   return cause === 'lease_lapsed' ? 'the worker running it stopped renewing its lease' : 'Core stopped unexpectedly'
 }
 
 /** The chat notice startup recovery or the lease sweep posts for the interruption that reaches the cap. */
 export function requeueLimitNotice(interruptions: number, cause: InterruptionCause): string {
-  return `[System] Agent's execution was cut off ${interruptions} times without finishing, most recently because ${causeText(cause)}. It will not resume automatically: something it runs may be what stops Core. The squad manager or owner decides through the recovery hold.`
+  const why = cause === 'tool_results_lost' ? '' : ': something it runs may be what stops Core'
+  return `[System] Agent's execution was cut off ${interruptions} times without finishing, most recently because ${causeText(cause)}. It will not resume automatically${why}. The squad manager or owner decides through the recovery hold.`
 }
 
 /** What the last interruption cut off, for whoever decides Continue or Stop; undefined when it could not be read. */

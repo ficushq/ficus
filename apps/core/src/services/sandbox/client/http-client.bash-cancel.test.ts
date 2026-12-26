@@ -236,13 +236,14 @@ describe('a bash connection that says nothing', () => {
     }
     try {
       const errors: Error[] = []
-      client
+      const stream = client
         .bash({ command: 'quiet', invocationId: 'quiet', timeoutSeconds })
         .on('error', (error) => errors.push(error))
       await settle()
       await run({
         errors,
         init: inits[0]!,
+        lastByteAt: () => stream.lastByteAt,
         say: async (text) => {
           body.enqueue(new TextEncoder().encode(text))
           await settle()
@@ -260,6 +261,7 @@ describe('a bash connection that says nothing', () => {
   interface Quiet {
     errors: Error[]
     init: RequestInit
+    lastByteAt(): number | undefined
     say(text: string): Promise<void>
     advance(ms: number): Promise<void>
   }
@@ -268,6 +270,16 @@ describe('a bash connection that says nothing', () => {
   test('Bun does not get to end it: its own idle limit is off', () =>
     quietBash(3600, async ({ init }) => {
       expect(init).toMatchObject({ timeout: false })
+    }))
+
+  test('a heartbeat counts as the last byte, though it is no data', () =>
+    quietBash(3600, async ({ lastByteAt, say, advance }) => {
+      expect(lastByteAt()).toBeUndefined()
+      const start = Date.now()
+      await advance(MINUTE)
+      await say(': heartbeat 15000\n\n')
+      await advance(15_000)
+      expect(lastByteAt()).toBe(start + MINUTE)
     }))
 
   test('without a heartbeat, a limited command gets its whole limit first', () =>

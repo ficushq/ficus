@@ -1000,6 +1000,30 @@ describe('SessionMessagePersistence when the chain lags behind the stream', () =
     expect(await savedRows()).toEqual([firstRow])
   })
 
+  it('shows a finished call while another call of the message still runs, without its partial output', async () => {
+    const run = makeRun()
+    run.callStart(0, patch.id, patch.name)
+    run.callEnd(0, patch.arguments)
+    run.callStart(1, bash.id, bash.name)
+    run.callEnd(1, bash.arguments)
+    run.assistant([patch, bash])
+    run.collector.handleEvent({ type: 'tool_execution_update', toolCallId: bash.id, partialResult: 'so far' } as any)
+    run.runTool(patch.id, patch.name, patch.arguments, 'patched')
+    run.p.enqueueToolEnd(patch.id)
+    await run.p.waitForAll()
+    const patched = ['tc-patch', '{"path":"a.md"}', 'patched', false]
+    // An empty result is what the stall check reads as unanswered.
+    expect(await savedRows()).toEqual([
+      { content: '', blocks: [patched, ['tc-bash', '{"command":"git status"}', '', false]] },
+    ])
+
+    // The run is given up before pi stored either result: the finished one stays a success.
+    await run.p.markActiveToolAborted('unknown')
+    expect(await savedRows()).toEqual([
+      { content: '', blocks: [patched, ['tc-bash', '{"command":"git status"}', 'so far', true]] },
+    ])
+  })
+
   it('saves only unfinished calls as aborted when their message is not saved yet', async () => {
     const run = makeRun()
     const release = run.stall()

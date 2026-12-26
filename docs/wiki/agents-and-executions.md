@@ -721,7 +721,7 @@ POST   /api/agents/:id/steer           — Deprecated compatibility route for a 
 POST   /api/agents/:id/follow-up       — Deprecated compatibility route for a follow-up message
 POST   /api/agents/:id/messages/:messageId/edit — Edit the caller's latest message (see "Editing the latest message")
 POST   /api/agents/:id/stop            — Stop active execution
-POST   /api/agents/:id/abort-tool      — Abort current tool
+POST   /api/agents/:id/abort-tool      — Abort the running tools; reports what was aborted, or that none is running
 GET    /api/agents/:id/messages        — Page through the conversation history (newest first, opaque cursor)
 GET    /api/agents/:id/messages/search — Search this conversation's full history (see below)
 GET    /api/squads/:id/messages/search — Search the history of a squad's live and dormant agents (see below)

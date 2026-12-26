@@ -3,6 +3,7 @@ import {
   createAssistantMessageEventStream,
   type AssistantMessage,
   type Context,
+  type ToolCall,
   type Usage,
 } from '@earendil-works/pi-ai'
 import {
@@ -11,6 +12,7 @@ import {
   ModelRuntime,
   SessionManager,
   SettingsManager,
+  type ToolDefinition,
 } from '@earendil-works/pi-coding-agent'
 
 export interface ControlledPiSessionOptions {
@@ -18,6 +20,8 @@ export interface ControlledPiSessionOptions {
   contextWindow?: number
   /** Enable pi's automatic compaction (disabled by default). */
   compaction?: boolean
+  /** Tools the fixture model can call through `replyWithTools`. */
+  tools?: ToolDefinition[]
   /** Adjust the settings manager before the session is built. */
   configureSettings?: (settingsManager: SettingsManager) => void
 }
@@ -124,7 +128,8 @@ export async function controlledPiSession(
     modelRuntime: runtime,
     cwd: root,
     baseToolsOverride: {},
-    initialActiveToolNames: [],
+    customTools: options.tools ?? [],
+    initialActiveToolNames: (options.tools ?? []).map((tool) => tool.name),
   })
   session.subscribe((event) => {
     if (event.type === 'queue_update')
@@ -141,6 +146,11 @@ export async function controlledPiSession(
     },
     async waitForRequest(count: number) {
       if (requests.length < count) await new Promise<void>((resolve) => waiters.push({ count, resolve }))
+    },
+    /** Finish request `index` with one message that makes all `calls`. */
+    replyWithTools(index: number, calls: Array<Pick<ToolCall, 'id' | 'name' | 'arguments'>>) {
+      const content = calls.map((call) => ({ type: 'toolCall' as const, ...call }))
+      streams[index]!.push({ type: 'done', reason: 'toolUse', message: { ...assistant('toolUse'), content } })
     },
     /** Finish request `index`; `usage` sets the reply's reported token usage. */
     reply(index: number, usage?: Partial<Usage>) {

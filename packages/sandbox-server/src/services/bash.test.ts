@@ -13,7 +13,9 @@ import {
   buildPreamble,
   MAX_BASH_TIMEOUT_SECONDS,
   normalizeBashTimeoutSeconds,
+  EXIT_OUTPUT_GRACE_MS,
   MEMORY_KILL_EXIT_CODE,
+  OUTPUT_HELD_NOTICE,
 } from './bash'
 import { DEV_SERVER_PORT_HELD_EXIT_CODE } from './dev-server-guard'
 import { WorkloadCgroups } from './workload-cgroup'
@@ -1281,5 +1283,64 @@ describe.skipIf(process.platform !== 'linux')('handleBash leftover processes', (
         // already gone
       }
     }
+  })
+})
+
+describe('a command whose shell has exited', () => {
+  /** Runs `command`; the test owns every timer handleBash sets. */
+  async function run(command: string, onTimer: (timer: { fire: () => void; ms: number; canceled: boolean }) => void) {
+    const timers: Array<{ fire: () => void; ms: number; canceled: boolean }> = []
+    const registry = new BashInvocationRegistry({
+      runtimeDir: join(testDir, 'held-output-registry'),
+      reconcile: (record) => reconcileBashRecord(record),
+    })
+    const events = await consumeSSE(
+      handleBash({ command, cwd: testDir, timeoutSeconds: 2_400, sourceEnv: false, activateDevbox: false }, registry, {
+        scheduleTimeout: (fire, ms) => {
+          const timer = { fire, ms, canceled: false }
+          timers.push(timer)
+          onTimer(timer)
+          return () => void (timer.canceled = true)
+        },
+      })
+    )
+    return { ...collectOutput(events), timers, active: registry.hasActiveInvocations() }
+  }
+  const endGrace = (timer: { fire: () => void; ms: number }) => {
+    if (timer.ms === EXIT_OUTPUT_GRACE_MS) queueMicrotask(timer.fire)
+  }
+
+  // The incident behind this: a process the command left running kept writing, so the command seemed to
+  // run for its whole 40 minutes although its shell had ended in the first.
+  it.each([
+    ['keeps writing', 'while :; do echo tick; sleep 0.05; done'],
+    ['is silent', 'exec sleep 300'],
+  ])('ends although a process it left running holds the output and %s', async (_name, background) => {
+    const pidFile = join(testDir, 'left-running.pid')
+    const left = () => Number(readFileSync(pidFile, 'utf8').trim())
+    try {
+      const result = await run(`( ${background} ) & echo $! > ${JSON.stringify(pidFile)}; exit 3`, endGrace)
+      expect(result.exitCode).toBe(3)
+      expect(result.errors).toEqual([])
+      expect(result.stderr).toContain(OUTPUT_HELD_NOTICE)
+      expect(result.active).toBe(false)
+      // Its time limit no longer applies, and the process it left running is not touched.
+      expect(result.timers.find((timer) => timer.ms === 2_400_000)?.canceled ?? true).toBe(true)
+      expect(process.kill(left(), 0)).toBe(true)
+    } finally {
+      process.kill(left(), 'SIGKILL')
+    }
+  })
+
+  it('still returns what a short-lived child prints after the shell, without a notice', async () => {
+    const gate = join(testDir, 'gate')
+    // The child waits for the shell's exit, which the grace timer marks, before it prints.
+    const result = await run(`mkfifo gate; ( read _ < gate; echo late ) & echo first`, (timer) => {
+      if (timer.ms === EXIT_OUTPUT_GRACE_MS) writeFileSync(gate, 'go\n')
+    })
+    expect(result.stdout).toBe('first\nlate\n')
+    expect(result.exitCode).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.timers.every((timer) => timer.canceled)).toBe(true)
   })
 })

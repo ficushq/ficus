@@ -802,6 +802,8 @@ export function createHttpBashOperations(
                 outputBytes: trace.outputBytes,
                 elapsedMs: lostAt - trace.startedAt,
                 sinceLastFrameMs: trace.lastFrameAt ? lostAt - trace.lastFrameAt : null,
+                // Counts heartbeats too: far below sinceLastFrameMs, the connection worked and the command was quiet.
+                sinceLastByteMs: stream.lastByteAt === undefined ? null : lostAt - stream.lastByteAt,
                 timeoutSeconds: timeout ?? null,
                 cleanup: cleanup ? 'unconfirmed' : 'confirmed',
                 cleanupError: cleanup?.message.slice(0, 200) ?? null,

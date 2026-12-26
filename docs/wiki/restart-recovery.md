@@ -61,7 +61,8 @@ When Core dies without draining (OOM, SIGKILL, node loss), startup recovery
 (`recoverInterruptedExecutionsForStartup`) or the abandoned-lease sweep
 (`requeueAbandonedLeaseExecutions`) requeues the execution. Their chat notice
 records the cause in metadata as `interruptionCause`: `core_restart` for startup
-recovery, `lease_lapsed` for the sweep. Nothing was drained, so the pi session
+recovery, `lease_lapsed` for the sweep. A run can also requeue itself with `tool_results_lost` (see
+[below](#finished-tool-calls-whose-results-are-lost)). Nothing was drained, so the pi session
 file holds the assistant message with any tool call that was running, but not its
 result. On the next model request pi-ai would fill that gap with a generic
 `No result provided` error.
@@ -198,6 +199,50 @@ unary sandbox reads and writes classify every transport failure as `connect`, wh
 counts for every tool. It applies once those transports report response-phase
 failures. Restart-tagged cancellations stay free for every tool as before, and a
 hard crash records nothing.
+
+## Finished tool calls whose results are lost
+
+Every agent runs on pi. Claude Code is one of its model backends (`claude-code/bridge.ts`), so the way of
+a tool result is the same for all agents up to the model request:
+
+1. The tool returns through its wrappers. `ToolCallTracker` (`tools/tool-call-tracker.ts`) is the
+   outermost one, around the [tool deadline](#duration-and-silence-are-separate-from-recovery-accounting).
+2. pi waits for the listeners of the streamed output, its `tool_result` hooks, image resizing and the
+   `tool_execution_end` listeners.
+3. pi waits until **every** call of the message has got this far, and only then stores all their
+   results. One call that does not end therefore holds back the others, although they finished. Core
+   saves a finished call's result in the chat at once, while the others still run.
+4. Steering messages are taken in, the context may be compacted, context hooks run, credentials are read.
+5. The model request goes out. For Claude Code, the bridge hands each result to the call that Claude
+   Code is waiting on.
+
+Steps 2 to 4 have no deadline. The tracker watches them together: when a message's calls have ended, no
+tool runs, no compaction runs, no request with the results has gone out and nothing at all happens for
+three minutes (`LOST_RESULTS_SILENCE_MS`), the results count as lost. A running tool and a model that
+thinks are never judged, however long they take.
+
+The stuck step cannot be ended from outside, so the runner gives up the session and keeps the run
+(`continueWithoutLostResults`). It stores the results the tools returned in the session file, closes that
+file to the old session, returns undelivered steering messages to the queue and requeues the same
+execution with the interruption cause `tool_results_lost`. The next pickup continues it: the model sees
+the kept results, a call without one is answered as "outcome unknown", and the waiting messages are
+delivered. No tool is run again. The interruption counts toward the [crash-loop cap](#crash-loop-cap).
+A stop that arrives first wins.
+
+From the moment it is given up, nothing the old session reports can complete, fail or stop the run, even if
+the stuck step answers while the session is still being settled. A stop that a stuck session does not answer
+to is finished without it after about 20 seconds, with the usual notice in the chat and, for a subagent, the
+result for its parent.
+
+In step 5, a result that Claude Code does not ask for within three minutes while it says nothing ends the
+turn as a lost connection. pi's normal retry then starts a new Claude Code session from the transcript,
+results included. Once Claude Code has taken the results, its silence cannot be told from thinking, and
+nothing cuts it off.
+
+`ficus agent abort-tool` reports what it did. It stops the running tools (each still gets a result, at the
+latest after 45 seconds), or continues a run whose results have been stuck for 30 seconds, or says that no
+tool is running and names `ficus agent stop`. Without an answer from the worker within 10 seconds it does
+not claim success.
 
 ## Failed resumed runs
 
@@ -691,6 +736,10 @@ The current repository has these distinct lifetime controls:
   capped at 3600 seconds. The executor enforces that deadline by terminating the
   owned session before returning its timeout/exit-124 frame. That expected command
   timeout is not an unexplained transport loss.
+- A command ends when its own shell exits. A process it left running can hold the output open for as
+  long as it lives, so the executor waits `EXIT_OUTPUT_GRACE_MS` (5 seconds) after the exit for
+  remaining output, then reports the exit code with a notice that later output is not shown. The
+  process itself is left alone (see leftover processes); its output is discarded, not blocked.
 - Core has its own deadline behind the executor's, because a box, a stream or a database
   query can also say nothing at all. Three layers, each longer than the one inside it:
   - `createHttpBashOperations` ends a command `BASH_REPLY_MARGIN_MS` (60 seconds) after its
@@ -713,6 +762,8 @@ The current repository has these distinct lifetime controls:
   more, and a message row that is saved late still gets the results that came in meanwhile. A
   run whose saved tool call still has no result far past all of these limits is reported by the
   [squad stall alert](fleet-stall-alerts.md#stuck-tool-calls).
+- What happens after a tool has returned has no deadlines of its own; see
+  [finished tool calls whose results are lost](#finished-tool-calls-whose-results-are-lost).
 - `SandboxClient.bash` uses an explicit cancellation signal, not its unary RPC
   deadline (normally 30 seconds). It incrementally decodes SSE lines and requires a
   terminal numeric exit code. EOF, stream reset or a reader timeout without that
@@ -752,6 +803,11 @@ stream. Deterministic client regressions advance a mocked clock through ten quie
 minutes, then deliver a split terminal SSE frame; separate fixtures inject timeout,
 reset and truncated-EOF outcomes. `quiet-command.integration.test.ts` runs a silent command
 through the real client, SSH tunnel, socket proxy and box server with Bun's limit shortened.
-None of them verify a live network or deployed executor version. The reported long-foreground losses do not
-establish silence, a specific duration limit or restart as their cause. No timeout
-redesign or live restart/deployment is part of this recovery-accounting repair.
+None of them verify a live network or deployed executor version.
+
+The long foreground commands that were reported lost with failure class `timeout` were quiet ones: Bun's
+300-second limit ended their connections, which the heartbeat now prevents. A loss is logged as
+`Bash command lost its outcome`. There, `sinceLastFrameMs` is the time since the last data of the command
+and `sinceLastByteMs` the time since anything arrived, heartbeats included. If only the first one is
+long, the connection worked and the command was quiet; if both are, the box server or the connection was
+silent.

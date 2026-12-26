@@ -1709,6 +1709,8 @@ describe('createHttpBashOperations', () => {
       await new Promise((resolve) => setTimeout(resolve, 0))
       stream.emitData({ invocation: { id: 'stable-invocation' } } as BashResponse)
       stream.emitData({ stdout: Buffer.from('twelve bytes').toString('base64') })
+      // A time no data frame has, so the log can only take it from the connection.
+      stream.lastByteAt = Date.now() + 60_000
       stream.emitEnd()
       await result.catch(() => {})
     } finally {
@@ -1731,6 +1733,9 @@ describe('createHttpBashOperations', () => {
       boxOutage: false,
     })
     expect(typeof fields.elapsedMs).toBe('number')
+    // Taken from the connection, not from the data frames.
+    expect(fields.sinceLastFrameMs).toBeGreaterThanOrEqual(0)
+    expect(fields.sinceLastByteMs).toBeLessThan(0)
     expect(line).not.toContain('SECRET_COMMAND_TEXT')
   })
 

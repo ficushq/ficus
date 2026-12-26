@@ -185,8 +185,9 @@ export async function stopAgent(agentId: string): Promise<{ success: boolean }> 
   return apiFetch<{ success: boolean }>(`/agents/${agentId}/stop`, { method: 'POST' })
 }
 
-export async function abortAgentTool(agentId: string): Promise<{ success: boolean }> {
-  return apiFetch<{ success: boolean }>(`/agents/${agentId}/abort-tool`, { method: 'POST' })
+/** `success` is false when no tool was running or the worker did not confirm; `message` says which and what helps. */
+export async function abortAgentTool(agentId: string): Promise<{ success: boolean; message?: string }> {
+  return apiFetch<{ success: boolean; message?: string }>(`/agents/${agentId}/abort-tool`, { method: 'POST' })
 }
 
 export async function compactAgent(agentId: string, instructions?: string): Promise<{ success: boolean }> {
