@@ -89,13 +89,19 @@ die_permanent() {
 PROVISION_SCRATCH_ROOT="${FICUS_PROVISION_SCRATCH_ROOT:-/var/lib/ficus/provision}"
 PROVISION_SCRATCH_PROGRAM='set -eu
 umask 077
-root=$1 uid=$2 gid=$3
-for path in "${root%/*}" "$root"; do
+root=$1 uid=$2 gid=$3 parent=${1%/*}
+[ "$gid" = 0 ] || root=$root.$gid
+for path in "$parent" "$root"; do
   [ ! -L "$path" ] || { echo "refusing linked provisioning directory: $path" >&2; exit 3; }
 done
-[ -d "${root%/*}" ] || install -d -m 0755 -o root -g root "${root%/*}"
+[ -d "$parent" ] || install -d -m 0755 -o root -g root "$parent"
+if [ "$uid" != 0 ]; then
+  [ -n "$(find "$parent" -prune -perm -001)" ] ||
+    find "$parent" -mindepth 1 -maxdepth 1 ! -type l -exec chmod o-rwx {} +
+  chmod a+x "$parent"
+fi
 install -d -m 0710 -o root -g "$gid" "$root"
-find "$root" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf -- {} + 2>/dev/null || true
+find "$1" "$1".* -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf -- {} + 2>/dev/null || true
 [ "${4:-}" != prepare ] || exit 0
 dir=$(mktemp -d "$root/run.XXXXXXXX")
 chown "$uid:$gid" "$dir"
@@ -108,7 +114,7 @@ TOOLKIT_SCRATCH=''
 # a failed step left in it. world-writable-paths.test.ts checks that.
 toolkit_scratch_init() {
   [[ -z ${TOOLKIT_SCRATCH} ]] || return 0
-  TOOLKIT_SCRATCH=$(as_root sh -c "${PROVISION_SCRATCH_PROGRAM}" sh "${PROVISION_SCRATCH_ROOT}" "$(id -u)" "${SUDO_GID:-$(id -g)}") ||
+  TOOLKIT_SCRATCH=$(as_root sh -c "${PROVISION_SCRATCH_PROGRAM}" sh "${PROVISION_SCRATCH_ROOT}" "$(id -u)" "$(id -g)") ||
     die "could not create a private directory under ${PROVISION_SCRATCH_ROOT}"
 }
 
@@ -127,7 +133,7 @@ toolkit_mktemp() { # [-d]
   if [[ -n ${TOOLKIT_SCRATCH} ]]; then
     mktemp "$@" "${TOOLKIT_SCRATCH}/tmp.XXXXXXXX"
   elif [[ ${EUID} -eq 0 ]]; then
-    sh -c "${PROVISION_SCRATCH_PROGRAM}" sh "${PROVISION_SCRATCH_ROOT}" 0 "${SUDO_GID:-$(id -g)}" prepare || return 1
+    sh -c "${PROVISION_SCRATCH_PROGRAM}" sh "${PROVISION_SCRATCH_ROOT}" 0 0 prepare || return 1
     mktemp "$@" "${PROVISION_SCRATCH_ROOT}/tmp.XXXXXXXX"
   else
     mktemp "$@"
@@ -3998,10 +4004,10 @@ git_env_setup() {
 printf '%s\n' "${FICUS_SETUP_GIT_TOKEN:-}"
 EOF
       chmod 700 "${GIT_ASKPASS_HELPER}"
-      # An entrypoint that installed the toolkit EXIT trap
-      # (host_migrate_install_traps) already removes the helper there; replacing
-      # that trap here would also drop the host restore it runs.
-      if [[ ${TOOLKIT_EXIT_TRAP_INSTALLED:-0} -ne 1 ]]; then
+      # Never replace an EXIT trap the entrypoint already has: it removes the
+      # run's private directory, which holds the helper, and may also run the
+      # host restore (toolkit_exit_trap).
+      if [[ -z $(trap -p EXIT) ]]; then
         trap cleanup_git_askpass EXIT
       fi
       export FICUS_SETUP_GIT_TOKEN="${token}"
@@ -6200,7 +6206,6 @@ toolkit_exit_trap() { # RC
 # script, so the signals get their own traps with the conventional 128+N
 # status, which the EXIT trap then sees too (a no-op the second time).
 host_migrate_install_traps() {
-  TOOLKIT_EXIT_TRAP_INSTALLED=1
   # A dropped SSH session closes the pipes the log lines go to. Without this
   # the next write kills the script with an untrapped SIGPIPE — before any
   # trap could settle a pending migration. Ignored, the write just fails (the
