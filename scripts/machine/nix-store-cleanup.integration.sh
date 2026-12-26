@@ -166,6 +166,7 @@ runner=$!
 for _ in $(seq 1 3000); do pgrep -f 'nix-store --delete' >/dev/null && break; sleep 0.01; done
 kill -TERM "${runner}"
 wait "${runner}" || true
+expect 'Nix does not go on deleting after the run' sh -c '! pgrep -x nix-store >/dev/null'
 expect 'the run ends as interrupted or had just finished' sh -c "grep -qE '\"result\":\"(interrupted|cleaned)\"' ${state}/status.json"
 sed 's/^/    /' /tmp/interrupted.log | tail -4
 expect 'the store is consistent' nix-store --verify --check-contents

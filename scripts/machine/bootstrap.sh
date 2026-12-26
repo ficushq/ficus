@@ -2608,11 +2608,10 @@ main() {
   # replacement never touches baked nix/devbox. Per-boot work remains common.
   # Refuse old/interrupted machine layouts before changing anything.
   require_machine_layout_ready || return $?
-  # A cleanup that cannot be stopped would delete while packages are installed.
-  stop_nix_store_cleanup || {
-    echo 'bootstrap.sh: the Nix store cleanup could not be stopped' >&2
-    return 1
-  }
+  # Never fails bootstrap: a cleanup that does not stop still sees the package
+  # installations itself, and Nix refuses to delete what is in use.
+  stop_nix_store_cleanup ||
+    echo 'bootstrap.sh: WARNING the Nix store cleanup could not be stopped' >&2
   if [ -f "${PREBAKED_MARKER}" ]; then
     log_prebaked_decision
     make_dirs

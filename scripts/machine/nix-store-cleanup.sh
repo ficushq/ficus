@@ -508,8 +508,9 @@ delete_batch() {
   local alive rc
   for _ in 1 2 3; do
     [ -s "$1" ] || return 0
+    # exec: the signal in on_signal must reach Nix itself, not a shell around it.
     # shellcheck disable=SC2046  # store paths contain no spaces or patterns
-    nix_store --delete $(sed 's#^#/nix/store/#' "$1") >"${WORK}/output" 2>&1 8>&- &
+    (exec env -u NIX_REMOTE -u NIX_CONFIG "${NIX_STORE}" --delete $(sed 's#^#/nix/store/#' "$1")) >"${WORK}/output" 2>&1 8>&- &
     CHILD=$!
     wait "${CHILD}"
     rc=$?

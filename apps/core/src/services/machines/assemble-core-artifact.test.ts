@@ -596,7 +596,7 @@ describe('assembleCoreArtifact', () => {
     const fake = makeRun()
     const { result } = await assemble({ smoke: true }, fake)
 
-    expect(result.smoke).toEqual({ migrateExitCode: 1, verifiedFiles: 35 + FIXTURE_PRUNED_PACKAGES.length })
+    expect(result.smoke).toEqual({ migrateExitCode: 1, verifiedFiles: 36 + FIXTURE_PRUNED_PACKAGES.length })
     expect(fake.calls).toContainEqual([
       'bun',
       expect.stringMatching(/apps\/core\/dist\/smoke-configured-extensions\.js$/),
