@@ -28,9 +28,11 @@ export interface ActiveSession {
    * Apply a newly configured model chain to this live session now (the runner's failover
    * coordinator; see ModelFailoverCoordinator.applyConfiguredChain).
    */
+  applyModel?: (priorityList: string) => Promise<{ switched: boolean; selected: string; previous?: string }>
   /** Stop the running tool calls, or report that none is running. */
   abortTools?: () => ToolAbortOutcome
-  applyModel?: (priorityList: string) => Promise<{ switched: boolean; selected: string; previous?: string }>
+  /** Finish a stop this session did not answer to, with the notices its settlement would have given. */
+  stopStuckSession?: () => Promise<void>
 }
 
 // ---------------------------------------------------------------------------

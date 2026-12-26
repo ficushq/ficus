@@ -460,9 +460,9 @@ export function AgentChat({
       onSend={handleSend}
       onRetry={conv.retrySend}
       onStop={inputDisabled ? undefined : conv.stop}
-      // Tool-abort is unreliable end-to-end; stopping the whole execution is the real abort.
-      // Keep conv.abortTool fully implemented (resource + hook) but do NOT surface the button
-      // for now. Re-enable by passing onAbortTool={conv.abortTool}.
+      // The chat offers one way to interrupt: stopping the whole execution. conv.abortTool works, but
+      // its answer (which says when no tool was running) has no place here yet; show it before
+      // passing onAbortTool={conv.abortTool}.
       onAbortTool={undefined}
       onCancelQueue={inputDisabled ? undefined : conv.cancelAllPending}
       onSendQueuedNow={inputDisabled ? undefined : conv.sendQueuedNow}

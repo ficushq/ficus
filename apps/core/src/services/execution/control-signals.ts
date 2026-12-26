@@ -11,6 +11,7 @@ import {
   getSession,
   isSessionHeldFor,
   removeSession,
+  type ActiveSession,
 } from './session-state'
 import type { EventMap } from '@ficus/shared'
 import { disposePrecompactionController } from '../agent/precompaction/registry'
@@ -20,11 +21,12 @@ import { AgentSession } from '../../entities/AgentSession'
 import { Agent } from '../../entities/Agent'
 import { writeFileSync } from 'fs'
 import { createLogger } from '../../lib/infra/logger'
+import { scheduleTimeout, withDeadline, type Schedule } from '../../lib/infra/deadline'
 
 const log = createLogger('control')
 
 // Timeout for transitional state completion (ms)
-const TRANSITION_TIMEOUT_MS = 10000
+export const TRANSITION_TIMEOUT_MS = 10000
 
 /**
  * Handle control signals from the API (stop/abort-tool/clear-queue/compact/reset).
@@ -33,18 +35,22 @@ const TRANSITION_TIMEOUT_MS = 10000
  * For stop: sets transitional status and aborts the session.
  * The runner's onComplete (via agent_end) handles finalization.
  */
-export async function handleControlSignal(payload: {
-  action: string
-  agentId: string
-  message?: string
-  executionId?: string
-  messageId?: string
-  requestId?: string
-  expiresAt?: number
-  operation?: PendingMessageOperation
-  /** Stop from Send now: the queued interrupts open the next turn, after the interrupt notice. */
-  releaseQueuedInterrupts?: boolean
-}): Promise<void> {
+export async function handleControlSignal(
+  payload: {
+    action: string
+    agentId: string
+    message?: string
+    executionId?: string
+    messageId?: string
+    requestId?: string
+    expiresAt?: number
+    operation?: PendingMessageOperation
+    /** Stop from Send now: the queued interrupts open the next turn, after the interrupt notice. */
+    releaseQueuedInterrupts?: boolean
+  },
+  /** Schedules a stop's time limits; tests pass their own clock. */
+  schedule: Schedule = scheduleTimeout
+): Promise<void> {
   const active = getSession(payload.agentId)
 
   switch (payload.action) {
@@ -192,33 +198,16 @@ export async function handleControlSignal(payload: {
       if (active.session.pi.isBashRunning) {
         active.session.pi.abortBash()
       }
-      await active.session.pi.abort()
+      // It waits until the session is idle, which a session with a stuck step never is.
+      await withDeadline(
+        `Aborting the session of agent ${payload.agentId}`,
+        TRANSITION_TIMEOUT_MS,
+        () => active.session.pi.abort(),
+        schedule
+      ).catch((error) => log.warn('stop: The session did not become idle:', error))
 
       // Set up fallback timeout to ensure transition completes
-      setTimeout(async () => {
-        try {
-          const agent = await Agent.find(payload.agentId)
-          if (!agent) return
-
-          const execution = await agent.getActiveExecution()
-          if (!execution || execution.id !== active.executionId) return
-
-          if (execution.status === 'stopping') {
-            if (getSession(payload.agentId)?.executionId === active.executionId) {
-              log.warn(
-                `stop: Force-removing still-active session after transition timeout for agent ${payload.agentId}`
-              )
-              removeSession(payload.agentId)
-            } else {
-              log.warn(`stop: Fallback completing stuck transition for agent ${payload.agentId}`)
-            }
-
-            await execution.stop()
-          }
-        } catch (err) {
-          log.error(`stop: Fallback transition failed for agent ${payload.agentId}:`, err)
-        }
-      }, TRANSITION_TIMEOUT_MS)
+      schedule(() => void completeStuckStop(payload.agentId, active), TRANSITION_TIMEOUT_MS)
 
       return
     }
@@ -407,6 +396,32 @@ export async function handleControlSignal(payload: {
 
     default:
       if (active) await active.session.pi.abort()
+  }
+}
+
+/** Complete a stop that `active` did not settle in time. */
+export async function completeStuckStop(agentId: string, active: ActiveSession): Promise<void> {
+  try {
+    const agent = await Agent.find(agentId)
+    const execution = await agent?.getActiveExecution()
+    if (!execution || execution.id !== active.executionId || execution.status !== 'stopping') return
+
+    if (getSession(agentId)?.executionId === active.executionId) {
+      log.warn(`stop: Force-removing still-active session after transition timeout for agent ${agentId}`)
+      try {
+        await active.stopStuckSession?.()
+      } catch (error) {
+        log.error(`stop: Could not finish the stuck session of agent ${agentId}:`, error)
+      }
+      if (getSession(agentId)?.executionId === active.executionId) removeSession(agentId)
+      await execution.reload()
+      if (execution.status !== 'stopping') return
+    } else {
+      log.warn(`stop: Fallback completing stuck transition for agent ${agentId}`)
+    }
+    await execution.stop()
+  } catch (err) {
+    log.error(`stop: Fallback transition failed for agent ${agentId}:`, err)
   }
 }
 

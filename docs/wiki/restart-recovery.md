@@ -229,6 +229,11 @@ the kept results, a call without one is answered as "outcome unknown", and the w
 delivered. No tool is run again. The interruption counts toward the [crash-loop cap](#crash-loop-cap).
 A stop that arrives first wins.
 
+From the moment it is given up, nothing the old session reports can complete, fail or stop the run, even if
+the stuck step answers while the session is still being settled. A stop that a stuck session does not answer
+to is finished without it after about 20 seconds, with the usual notice in the chat and, for a subagent, the
+result for its parent.
+
 In step 5, a result that Claude Code does not ask for within three minutes while it says nothing ends the
 turn as a lost connection. pi's normal retry then starts a new Claude Code session from the transcript,
 results included. Once Claude Code has taken the results, its silence cannot be told from thinking, and

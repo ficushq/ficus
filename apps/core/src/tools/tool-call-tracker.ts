@@ -55,6 +55,7 @@ export class ToolCallTracker {
   /** Calls whose result is in the session file. */
   private readonly saved = new Set<string>()
   private compacting = false
+  /** The session was given up: its results were lost, or it did not answer to a stop. */
   private lost = false
   private lastActivityAt: number
   private cancelTimer = () => {}
@@ -176,9 +177,15 @@ export class ToolCallTracker {
     return { code: 'no_tool_running' }
   }
 
+  /** The session is given up for another reason. What its tools returned stays available. */
+  giveUp(): void {
+    this.lost = true
+    this.cancelTimer()
+  }
+
   /** The run ended or moved on by another way: watch nothing more. */
   stop(): void {
-    this.batch = undefined
+    if (!this.lost) this.batch = undefined
     this.cancelTimer()
   }
 

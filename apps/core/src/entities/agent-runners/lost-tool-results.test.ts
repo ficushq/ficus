@@ -1,6 +1,6 @@
 // A run whose finished tool results never reach the model (tools/tool-call-tracker.ts), driven through
 // real pickup, the production runner and a real pi session, with the model and the clock in the test's hands.
-import { afterAll, afterEach, beforeAll, beforeEach, expect, spyOn, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -10,7 +10,7 @@ import type { MessageMetadata, SessionUsage } from '@ficus/shared'
 import { asc, eq } from 'drizzle-orm'
 import { db } from '../../db'
 import { agents, agentTypes, executionAdmissionReservations, executions, messages, squads } from '../../db/schema'
-import { handleControlSignal } from '../../services/execution/control-signals'
+import { handleControlSignal, TRANSITION_TIMEOUT_MS } from '../../services/execution/control-signals'
 import { concurrencyLimiter } from '../../services/execution/concurrency-limiter-instance'
 import { executionLifecycleRegistry } from '../../services/execution/lifecycle-registry'
 import { attemptPickup } from '../../services/execution/pickup'
@@ -22,12 +22,13 @@ import { INTERRUPTED_TOOL_CALLS_TYPE } from '../../services/agent/interrupted-to
 import { controlledPiSession } from '../../test-utils/controlled-pi-session'
 import { acquireMaintenanceTestIsolation } from '../../test-utils/maintenance-test-isolation'
 import { manualSchedule } from '../../test-utils/manual-schedule'
-import { LOST_RESULTS_SILENCE_MS, trackModelRequests } from '../../tools/tool-call-tracker'
+import { LOST_RESULTS_SILENCE_MS, trackModelRequests, type ToolCallTracker } from '../../tools/tool-call-tracker'
 import { Agent } from '../Agent'
 import { AgentSession } from '../AgentSession'
 import { AgentType } from '../AgentType'
 import { Execution } from '../Execution'
 import { AgentRunner } from './base'
+import { SubagentRunner } from './subagent-runner'
 import * as runners from './index'
 
 type Fixture = Awaited<ReturnType<typeof controlledPiSession>>
@@ -40,50 +41,70 @@ let agent: Agent
 let root: string
 let fixtures: Fixture[]
 let ran: string[]
+let delivered: Array<[status: string, result: string]>
+let created: AgentRunner[]
 let completed = Promise.withResolvers<void>()
 let swallowed = Promise.withResolvers<void>()
 let release: () => void
-let createRunner: ReturnType<typeof spyOn>
+let createRunner: ReturnType<typeof spyOn> | undefined
 
-/** The production runner; only its session factory and its clock are the test's. */
+/** A session on the test's root, in which the first one never gets past the step after squad_bash. */
+async function controlledSession(toolCalls: ToolCallTracker) {
+  const tool = (name: string) =>
+    toolCalls.wrap({
+      name,
+      label: name,
+      description: name,
+      parameters: { type: 'object', properties: {} },
+      execute: async () => {
+        ran.push(name)
+        return { content: [{ type: 'text', text: `${name} result` }], details: {} }
+      },
+    } as unknown as ToolDefinition)
+  const fixture = await controlledPiSession(root, SessionManager.continueRecent(root, root), {
+    tools: [tool('squad_bash'), tool('read')],
+  })
+  trackModelRequests(fixture.session, toolCalls)
+  if (fixtures.length === 0) {
+    const { afterToolCall } = fixture.session.agent
+    fixture.session.agent.afterToolCall = (context, signal) => {
+      if (context.toolCall.name !== 'squad_bash') return afterToolCall!(context, signal)
+      swallowed.resolve()
+      // Until the test releases it.
+      return new Promise((resolve) => (release = () => resolve(undefined)))
+    }
+  }
+  fixtures.push(fixture)
+  return new AgentSession(fixture.session)
+}
+
+/** The production runners; only their session factory and their clock are the test's. */
 class ControlledRunner extends AgentRunner {
   protected override schedule = clock.schedule
 
   protected createSession(scope: AdmissionScope | null) {
-    return this.createPiSession(scope, () => this.controlledSession())
-  }
-
-  private async controlledSession() {
-    const tool = (name: string) =>
-      this.toolCalls.wrap({
-        name,
-        label: name,
-        description: name,
-        parameters: { type: 'object', properties: {} },
-        execute: async () => {
-          ran.push(name)
-          return { content: [{ type: 'text', text: `${name} result` }], details: {} }
-        },
-      } as unknown as ToolDefinition)
-    const fixture = await controlledPiSession(root, SessionManager.continueRecent(root, root), {
-      tools: [tool('squad_bash'), tool('read')],
-    })
-    trackModelRequests(fixture.session, this.toolCalls)
-    // In the first session, the step after squad_bash does not answer until the test releases it.
-    if (fixtures.length === 0) {
-      const { afterToolCall } = fixture.session.agent
-      fixture.session.agent.afterToolCall = (context, signal) => {
-        if (context.toolCall.name !== 'squad_bash') return afterToolCall!(context, signal)
-        swallowed.resolve()
-        return new Promise((resolve) => (release = () => resolve(undefined)))
-      }
-    }
-    fixtures.push(fixture)
-    return new AgentSession(fixture.session)
+    return this.createPiSession(scope, () => controlledSession(this.toolCalls))
   }
 
   protected async onComplete(response: string, metadata: MessageMetadata | undefined, usage: SessionUsage) {
     await this.completeNormally(response, metadata, usage).finally(() => completed.resolve())
+  }
+}
+
+class ControlledSubagentRunner extends SubagentRunner {
+  protected override schedule = clock.schedule
+
+  protected override createSession(scope: AdmissionScope | null) {
+    return this.createPiSession(scope, () => controlledSession(this.toolCalls))
+  }
+
+  /** What the parent would be told. */
+  protected override async deliverResultAndSelfTerminate(status: 'completed' | 'failed' | 'stopped', result: string) {
+    delivered.push([status, result])
+  }
+
+  failLate() {
+    this.onError('late failure')
   }
 }
 
@@ -103,16 +124,16 @@ beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'lost-tool-results-'))
   fixtures = []
   ran = []
+  delivered = []
+  created = []
   completed = Promise.withResolvers()
   swallowed = Promise.withResolvers()
   release = () => {}
   agent = await Agent.create({ agentTypeId: typeId, squadId })
-  createRunner = spyOn(runners, 'createRunner').mockImplementation(
-    async (owner, execution) => new ControlledRunner(execution, owner, await AgentType.mustFind(typeId))
-  )
+  useRunner(ControlledRunner)
 })
 afterEach(async () => {
-  createRunner.mockRestore()
+  createRunner?.mockRestore()
   release()
   for (const { session } of fixtures) void session.abort().catch(() => {})
   if (isSessionActive(agent.id)) removeSession(agent.id)
@@ -127,6 +148,15 @@ afterEach(async () => {
   await db.delete(agents).where(eq(agents.id, agent.id))
   rmSync(root, { recursive: true, force: true })
 })
+
+function useRunner(Runner: typeof ControlledRunner | typeof ControlledSubagentRunner) {
+  createRunner?.mockRestore()
+  createRunner = spyOn(runners, 'createRunner').mockImplementation(async (owner, execution) => {
+    const runner = new Runner(execution, owner, await AgentType.mustFind(typeId))
+    created.push(runner)
+    return runner
+  })
+}
 
 /** Pick up a turn whose model makes both calls, and wait until their results are stuck. */
 async function stuckRun() {
@@ -227,4 +257,81 @@ test('a person who stops the agent wins over continuing it', async () => {
   while ((await statusOf(execution)) === 'stopping') await clock.settle()
   expect(await statusOf(execution)).toBe('stopped')
   expect(getSession(agent.id)).toBeUndefined()
+})
+
+describe.each([
+  ['a normal runner', ControlledRunner],
+  ['a subagent runner', ControlledSubagentRunner],
+] as const)('%s', (_name, Runner) => {
+  test('a stuck step that answers while its session is being given up does not end the run', async () => {
+    useRunner(Runner)
+    const { execution, runner } = await stuckRun()
+    const settling = Promise.withResolvers<void>()
+    const proceed = Promise.withResolvers<void>()
+    const reconcile = Agent.prototype.reconcileSessionDeliveries
+    const held = spyOn(Agent.prototype, 'reconcileSessionDeliveries').mockImplementationOnce(async function (
+      this: Agent,
+      ...args: Parameters<typeof reconcile>
+    ) {
+      settling.resolve()
+      await proceed.promise
+      return reconcile.apply(this, args)
+    })
+    try {
+      const { session } = fixtures[0]!
+      const settled = new Promise<void>((resolve) =>
+        session.subscribe((event) => {
+          if (event.type === 'agent_settled') resolve()
+        })
+      )
+      await clock.advance(LOST_RESULTS_SILENCE_MS)
+      await settling.promise
+      // The session is still registered here. It comes back to life and settles.
+      release()
+      await settled
+      await runner
+      const late = created[0]!
+      if (late instanceof ControlledSubagentRunner) late.failLate()
+      await clock.settle()
+      expect(await statusOf(execution)).toBe('running')
+      proceed.resolve()
+      while ((await statusOf(execution)) === 'running') await clock.settle()
+    } finally {
+      proceed.resolve()
+      held.mockRestore()
+    }
+    expect(await statusOf(execution)).toBe('queued')
+    expect(delivered).toEqual([])
+  })
+
+  test('a stop that the stuck session does not answer to is finished, and everyone is told', async () => {
+    useRunner(Runner)
+    const { execution, runner } = await stuckRun()
+    await db.update(executions).set({ status: 'stopping' }).where(eq(executions.id, execution.id))
+    const signal = handleControlSignal({ action: 'stop', agentId: agent.id, executionId: execution.id }, clock.schedule)
+    // Waiting for the session to become idle, then for it to settle the stop: both have a limit.
+    await clock.advance(TRANSITION_TIMEOUT_MS)
+    await signal
+    await clock.advance(TRANSITION_TIMEOUT_MS)
+    await runner
+    const stopped = async () =>
+      (await statusOf(execution)) === 'stopped' && (Runner === ControlledRunner || delivered.length > 0)
+    while (!(await stopped())) await clock.settle()
+    const interrupted = (await rows()).filter((row) => row.content === '[System] Agent was interrupted.')
+    expect(interrupted).toHaveLength(1)
+    expect(delivered).toEqual(Runner === ControlledRunner ? [] : [['stopped', 'Subagent stopped.']])
+    expect(getSession(agent.id)).toBeUndefined()
+  })
+})
+
+test('a stop that arrives while the run is being continued also tells the parent of a subagent', async () => {
+  useRunner(ControlledSubagentRunner)
+  const { execution, runner } = await stuckRun()
+  await db.update(executions).set({ status: 'stopping' }).where(eq(executions.id, execution.id))
+  await clock.advance(LOST_RESULTS_SILENCE_MS)
+  await runner
+  while (delivered.length === 0) await clock.settle()
+  expect(await statusOf(execution)).toBe('stopped')
+  expect(delivered).toEqual([['stopped', 'Subagent stopped.']])
+  expect((await rows()).map((row) => row.content)).toContain('[System] Agent was interrupted.')
 })

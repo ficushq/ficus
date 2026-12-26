@@ -292,7 +292,7 @@ export class AgentSession {
     const sessionTools: ToolDefinition[] = customTools.map((tool) => labelToolForPlan(tool, toolSearchPlan))
     resourceLoader.relabelExtensionTools((tool) => labelToolForPlan(tool, toolSearchPlan))
     if (toolSearchPlan.mode === 'search') {
-      sessionTools.push(createToolSearchTool(() => piSession.current))
+      sessionTools.push(tracked(createToolSearchTool(() => piSession.current)))
       resourceLoader.setSystemPromptSuffix(buildHiddenToolsPromptSection(toolSearchPlan.hidden))
     }
 
