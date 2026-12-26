@@ -34,6 +34,12 @@ commit waits for a flush. On 26 December 2026 the disk probably stalled for abou
 ten seconds: the Nix cache suite, which then also ran in this job, and a database
 test that normally takes 5 ms both reached the 5-second limit, one after the other.
 
+`test / core` and `subprocess-tests` use the PostgreSQL major version new installs
+get, from `.postgres-version`. `local-setup` uses PostgreSQL 19, which installs
+first made in late December 2026 run: it sets up Ficus, migrates and starts Core on
+it, and `.github/postgres-version-e2e.ts` proves with both versions that existing
+data is always opened by the version that wrote it.
+
 ### What blocks a merge
 
 The ruleset for `main` requires three checks: `lint`, `test` and `CLA Check`.

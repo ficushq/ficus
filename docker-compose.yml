@@ -10,9 +10,37 @@ services:
       - ficus-dev
     restart: unless-stopped
 
+  # Runs before postgres on every `up` and fails it when the volume holds data of
+  # another PostgreSQL major version, which that image cannot open. `bun run
+  # docker:up`, `start` and `reload` pick the matching image themselves.
+  # docs/upgrade/postgres-major-version.md
+  postgres-version-check:
+    image: ${FICUS_POSTGRES_IMAGE:-paradedb/paradedb:latest-pg18}
+    network_mode: none
+    volumes:
+      - postgres-data:/volume:ro
+    entrypoint:
+      - sh
+      - -euc
+      - |
+        cd /volume
+        for file in PG_VERSION data/PG_VERSION */docker/PG_VERSION; do
+          [ -s "$$file" ] || continue
+          # Data of an older layout beside the current directory is a leftover.
+          case "$$file" in */docker/*) ;; *) [ ! -s "$$PG_MAJOR/docker/PG_VERSION" ] || continue ;; esac
+          [ "$$file" != "$$PG_MAJOR/docker/PG_VERSION" ] || continue
+          echo "This image runs PostgreSQL $$PG_MAJOR, but the volume holds PostgreSQL $$(cat "$$file") data in $$(dirname "$$file")." >&2
+          echo "PostgreSQL was not started and the data is unchanged. Do not delete the volume." >&2
+          echo "See docs/upgrade/postgres-major-version.md" >&2
+          exit 1
+        done
+
   postgres:
-    image: paradedb/paradedb:latest
+    image: ${FICUS_POSTGRES_IMAGE:-paradedb/paradedb:latest-pg18}
     container_name: postgres-ficus
+    depends_on:
+      postgres-version-check:
+        condition: service_completed_successfully
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres

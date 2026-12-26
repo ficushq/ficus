@@ -382,6 +382,10 @@ bun run test:db:up
 bun run test:db:down
 ```
 
+`docker:up` runs the PostgreSQL major version the volume already holds;
+`.postgres-version` decides it for a new one. See
+[PostgreSQL major versions](../upgrade/postgres-major-version.md).
+
 The development database may instead be the installer-managed container or
 an external server named by this checkout's `DATABASE_URL`; do not start a
 second default Compose database over that installation. `test:db:up` prints

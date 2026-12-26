@@ -70,6 +70,7 @@ function deps(responses: Record<string, { code?: number; stdout?: string; stderr
     // No container yet: the default fixture exercises the create path.
     [PORT_INSPECT]: { code: 1, stderr: 'Error: No such object' },
     [STATE_INSPECT]: { code: 1, stderr: 'Error: No such object' },
+    'docker volume inspect': { code: 1, stderr: 'Error response from daemon: no such volume' },
     'docker exec postgres-ficus psql -U postgres -tAc SELECT 1 FROM pg_database': { stdout: '1\n' },
     'docker exec postgres-ficus-smoke psql -U postgres -tAc SELECT 1 FROM pg_database': { stdout: '1\n' },
     'bunx pm2 jlist': { stdout: '[]' },
@@ -124,7 +125,8 @@ describe('runSetup', () => {
       'docker info',
       'docker inspect -f {{json .}} postgres-ficus',
       'docker inspect -f {{.State.Running}} postgres-ficus',
-      'docker run -d --name postgres-ficus --restart unless-stopped -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=ficus -p 127.0.0.1:5432:5432 -v ficus_postgres-data:/var/lib/postgresql paradedb/paradedb:latest',
+      'docker volume inspect ficus_postgres-data',
+      'docker run -d --name postgres-ficus --restart unless-stopped -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=ficus -p 127.0.0.1:5432:5432 -v ficus_postgres-data:/var/lib/postgresql paradedb/paradedb:latest-pg18',
       'docker exec postgres-ficus psql -h 127.0.0.1 -U postgres -tAc SELECT 1',
       'docker exec postgres-ficus psql -h 127.0.0.1 -U postgres -tAc SELECT 1',
       'docker exec postgres-ficus psql -h 127.0.0.1 -U postgres -tAc SELECT 1',
@@ -280,7 +282,7 @@ describe('runSetup', () => {
     const joined = calls.map((c) => c.command.join(' '))
     expect(joined).toContain('docker inspect -f {{.State.Running}} postgres-ficus-smoke')
     expect(joined).toContain(
-      'docker run -d --name postgres-ficus-smoke --restart unless-stopped -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=ficus -p 127.0.0.1:5433:5432 -v ficus-smoke_postgres-data:/var/lib/postgresql paradedb/paradedb:latest'
+      'docker run -d --name postgres-ficus-smoke --restart unless-stopped -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=ficus -p 127.0.0.1:5433:5432 -v ficus-smoke_postgres-data:/var/lib/postgresql paradedb/paradedb:latest-pg18'
     )
     expect(
       joined.filter((c) => c === 'docker exec postgres-ficus-smoke psql -h 127.0.0.1 -U postgres -tAc SELECT 1')
@@ -642,7 +644,7 @@ describe('runSetup', () => {
     // plan-only lines (the run loop logs titles, never the plan bodies)
     expect(lines).toContain('    bun run apps/core/dist/migrate.js (FICUS_MIGRATE_LIVE=1, DATABASE_URL explicit)')
     expect(lines).toContain(
-      '    docker run paradedb/paradedb:latest as postgres-ficus on 127.0.0.1:5432 (or start the existing container)'
+      '    docker run paradedb/paradedb:latest-pg18 as postgres-ficus on 127.0.0.1:5432 (or start the existing container; an existing volume keeps its PostgreSQL version)'
     )
     expect(calls.some((c) => c.command.join(' ') === 'bun run apps/core/dist/migrate.js')).toBe(true)
   })

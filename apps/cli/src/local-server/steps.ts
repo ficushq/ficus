@@ -254,7 +254,7 @@ export function buildSteps(opts: SetupOptions, deps: StepDeps): Step[] {
       id: 'postgres',
       title: `PostgreSQL (container ${names.container})`,
       plan: () => [
-        `docker run ${POSTGRES_IMAGE} as ${names.container} on 127.0.0.1:${dbPort} (or start the existing container)`,
+        `docker run ${POSTGRES_IMAGE} as ${names.container} on 127.0.0.1:${dbPort} (or start the existing container; an existing volume keeps its PostgreSQL version)`,
         'wait until stably ready (3 consecutive OK)',
         `create database ${opts.dbName} if missing`,
       ],

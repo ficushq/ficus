@@ -118,11 +118,15 @@ describe('ficus server', () => {
       join(root, '.env'),
       'FICUS_INSTANCE=smoke\nPORT=3100\nDATABASE_URL=postgres://postgres:postgres@localhost:5433/ficus\n'
     )
-    const { run, calls } = make({ 'docker inspect': { code: 1, stderr: 'Error: No such object' } })
+    const { run, calls } = make({
+      'docker inspect': { code: 1, stderr: 'Error: No such object' },
+      'docker volume inspect': { code: 1, stderr: 'Error response from daemon: no such volume' },
+    })
     await run(['server', 'start'])
     expect(joined(calls)).toEqual([
       'docker inspect -f {{.State.Running}} postgres-ficus',
-      'docker run -d --name postgres-ficus --restart unless-stopped -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=ficus -p 127.0.0.1:5433:5432 -v ficus_postgres-data:/var/lib/postgresql paradedb/paradedb:latest',
+      'docker volume inspect ficus_postgres-data',
+      'docker run -d --name postgres-ficus --restart unless-stopped -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=ficus -p 127.0.0.1:5433:5432 -v ficus_postgres-data:/var/lib/postgresql paradedb/paradedb:latest-pg18',
       'docker exec postgres-ficus psql -h 127.0.0.1 -U postgres -tAc SELECT 1',
       'docker exec postgres-ficus psql -h 127.0.0.1 -U postgres -tAc SELECT 1',
       'docker exec postgres-ficus psql -h 127.0.0.1 -U postgres -tAc SELECT 1',
@@ -136,7 +140,10 @@ describe('ficus server', () => {
   // DATABASE_URL names, not the installer's current default.
   it('start creates a missing container with the database DATABASE_URL names', async () => {
     writeFileSync(join(root, '.env'), 'PORT=3000\nDATABASE_URL=postgres://postgres:postgres@localhost:5432/appdb\n')
-    const { run, calls } = make({ 'docker inspect': { code: 1, stderr: 'Error: No such object' } })
+    const { run, calls } = make({
+      'docker inspect': { code: 1, stderr: 'Error: No such object' },
+      'docker volume inspect': { code: 1, stderr: 'Error response from daemon: no such volume' },
+    })
     await run(['server', 'start'])
     expect(outputError).not.toHaveBeenCalled()
     expect(calls.find((c) => c.command[1] === 'run')?.command).toContain('POSTGRES_DB=appdb')
