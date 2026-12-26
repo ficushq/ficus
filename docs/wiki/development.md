@@ -335,8 +335,9 @@ In a Ficus agent runtime, that lazy initializer and `test:db:up` verify an
 probe, stale-project sweep, Compose startup, or schema mutation. Full Core
 and subprocess-lane runners still check capacity up front; other heavy,
 mutation and native harness guidance is unchanged. For DB-backed work, claim
-with `ficus slot claim heavy-work` first and inspect its outcome:
-`queued` is not ownership. A disabled pool is explicitly not enforced; no
+with `ficus slot claim heavy-work` first; it exits 75 while you are only
+`queued`, which is not ownership. `ficus slot run heavy-work -- <command>`
+claims and releases around one command. A disabled pool is explicitly not enforced; no
 claim or queue entry is created by this check.
 
 The guard reads `ficus --json slot list heavy-work` for the current
