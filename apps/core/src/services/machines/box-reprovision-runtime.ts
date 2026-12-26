@@ -1,9 +1,9 @@
-import { boxHostLockScript } from './box-host-lock'
+import { withBoxHostLock } from './box-host-lock'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, open, readFile, rename, lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { getHomeDir } from '../../lib/utils/home'
-import { boxUnitControl, boxHomeForUser, boxUserShell } from './box-paths'
+import { boxUnitControl, boxHomeForUser, boxUserShell, boxUserSystemctl } from './box-paths'
 import type { Machine, MachineBox } from './queries'
 import type { SshRunner } from './ssh'
 import {
@@ -14,11 +14,16 @@ import {
   type ReprovisionJournal,
 } from './box-reprovision'
 
+const RUNTIME_COMMAND_TIMEOUT_MS = 120_000
+
 function q(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`
 }
 function remote(script: string): string {
   return `sudo -n bash -c ${q(`set -eu\n${script}`)}`
+}
+function locked(box: MachineBox, script: string): string {
+  return withBoxHostLock(box.unixUser, `set -u\n${script}`, RUNTIME_COMMAND_TIMEOUT_MS)
 }
 export function readReprovisionEnvCommand(box: MachineBox): string {
   const home = boxHomeForUser(box.unixUser)
@@ -51,7 +56,7 @@ stem=\${unit%.service}
 socket=$stem.socket
 proxy=$stem-proxy.service
 # The box manager without a logind session (see boxUserSystemctl in box-paths).
-userctl() { systemctl start "user@$uid.service" && timeout --kill-after=5s 60s runuser -u "$u" -- env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user "$@"; }
+userctl() { ${boxUserSystemctl(box.unixUser)} "$@"; }
 boxctl() { if [ "$mode" = system ]; then systemctl "$@"; else userctl "$@"; fi; }
 active() {
   local value controller=$1 target=$2
@@ -76,7 +81,9 @@ enabled() {
 }`
 }
 export function captureRuntimeCommand(box: MachineBox): string {
-  return remote(`${boxHostLockScript(box.unixUser, 120_000)}${runtimePreamble(box)}
+  return locked(
+    box,
+    `${runtimePreamble(box)}
 server=$(boxactive "$unit")
 sock=$(boxactive "$socket")
 prox=$(boxactive "$proxy")
@@ -85,11 +92,14 @@ linger=false; [ ! -e "/var/lib/systemd/linger/$u" ] || linger=true
 server_enabled=$(enabled "$unit")
 socket_enabled=$(enabled "$socket")
 docker_enabled=$(userenabled docker.service)
-printf '{"server":%s,"socket":%s,"proxy":%s,"docker":%s,"manager":%s,"linger":%s,"serverEnabled":%s,"socketEnabled":%s,"dockerEnabled":%s}\\n' "$server" "$sock" "$prox" "$docker" "$manager" "$linger" "$server_enabled" "$socket_enabled" "$docker_enabled"`)
+printf '{"server":%s,"socket":%s,"proxy":%s,"docker":%s,"manager":%s,"linger":%s,"serverEnabled":%s,"socketEnabled":%s,"dockerEnabled":%s}\\n' "$server" "$sock" "$prox" "$docker" "$manager" "$linger" "$server_enabled" "$socket_enabled" "$docker_enabled"`
+  )
 }
 export function restoreRuntimeCommand(box: MachineBox, state: RuntimeState): string {
   validateRuntime(state)
-  return remote(`${boxHostLockScript(box.unixUser, 120_000)}${runtimePreamble(box)}
+  return locked(
+    box,
+    `${runtimePreamble(box)}
 # Provision may have started sockets, the user manager and rootless Docker.
 # Stop only this registered box's chain before restoring its recorded intent.
 if [ "$mode" = system ] || [ "$manager" = true ]; then
@@ -112,7 +122,8 @@ if [ ${state.socket} = true ]; then boxctl reset-failed "$socket"; boxctl start 
 if [ ${state.server} = true ]; then boxctl reset-failed "$unit"; boxctl start "$unit"; fi
 if [ ${state.proxy} = true ]; then boxctl reset-failed "$proxy"; boxctl start "$proxy"; fi
 if [ ${state.linger} = true ]; then loginctl enable-linger "$u"; else loginctl disable-linger "$u"; fi
-if [ ${state.manager} = false ]; then systemctl stop "user@$uid.service"; fi`)
+if [ ${state.manager} = false ]; then systemctl stop "user@$uid.service"; fi`
+  )
 }
 export function verifyInstalledCommand(box: MachineBox): string {
   const ctl = boxUnitControl(box)
@@ -154,7 +165,7 @@ runuser -u ficus-browser -- test -r "$token"`)
 
 export function createRemoteReprovisionRuntime(runner: SshRunner) {
   async function run(machine: Machine, command: string, stdin?: string) {
-    const result = await runner.run(machine, command, { timeoutMs: 120_000, stdin })
+    const result = await runner.run(machine, command, { timeoutMs: RUNTIME_COMMAND_TIMEOUT_MS, stdin })
     if (result.exitCode !== 0) throw new ReprovisionError('remote-operation-failed')
     return result.stdout
   }

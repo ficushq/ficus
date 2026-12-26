@@ -4534,9 +4534,9 @@ describe('box unit commands by mode', () => {
     expect(restart).toContain('box_lock_wait=7\n')
     expect(restart).toContain(`ficus-box-${unixUser}.lock`)
     expect(restart).toContain(
-      `sudo systemctl reset-failed ${unit} 2>/dev/null || true; if ! { { [ "$(sudo systemctl is-enabled ficus-box-${unixUser}.socket 2>/dev/null)" = enabled ] || sudo systemctl enable ficus-box-${unixUser}.socket; } && sudo systemctl start ficus-box-${unixUser}.socket; }; then `
+      `sudo systemctl reset-failed ${unit} 2>/dev/null || true; { { { [ "$(sudo systemctl is-enabled ficus-box-${unixUser}.socket 2>/dev/null)" = enabled ] || sudo systemctl enable ficus-box-${unixUser}.socket; } && sudo systemctl start ficus-box-${unixUser}.socket; } || { [ $? != 124 ] || exit 124; `
     )
-    expect(restart).toContain(`; fi && sudo systemctl restart ${unit} && `)
+    expect(restart).toContain(`; }; } && sudo systemctl restart ${unit} && `)
     // Finalized runtime control never falls back to old names.
     expect(restart).not.toContain(`sudo systemctl restart ${legacy}.service`)
 
@@ -4568,9 +4568,9 @@ describe('box unit commands by mode', () => {
     const userCtl = inLockedScript(boxUserSystemctl(unixUser))
     const restart = calls.find((c) => c.command.includes('systemctl'))!.command
     expect(restart).toContain(
-      `${userCtl} reset-failed ficus-sandbox-server.service 2>/dev/null || true; if ! ${userCtl} enable --now ficus-sandbox-server.socket; then `
+      `${userCtl} reset-failed ficus-sandbox-server.service 2>/dev/null || true; { ${userCtl} enable --now ficus-sandbox-server.socket || { [ $? != 124 ] || exit 124; `
     )
-    expect(restart).toContain(`; fi && ${userCtl} restart ficus-sandbox-server.service && `)
+    expect(restart).toContain(`; }; } && ${userCtl} restart ficus-sandbox-server.service && `)
     expect(restart).not.toContain(`${userCtl} restart ${FOREIGN_USER_UNIT_PREFIX}.service`)
 
     const stop = await stopCommand(sandboxId)
@@ -5844,5 +5844,55 @@ describe('a start that fails names the box, the unit and the reason', () => {
     expect(error.message).toBe(
       `starting ficus-sandbox-server.service of box squad_names (${unixUser}) did not finish: ssh command timed out after 30000ms`
     )
+  })
+
+  it('when the machine ended it at its own limit, and is still retried as an SSH timeout', async () => {
+    for (const exitCode of [124, 137]) {
+      const error = await start({ exitCode, stdout: '', stderr: 'systemctl --user restart did not answer\n' })
+      expect(startupRetryCode(error)).toBe('sandbox_ssh_timeout')
+      expect(error.message).toBe(
+        `starting ficus-sandbox-server.service of box squad_names (${unixUser}) did not finish: systemctl --user restart did not answer`
+      )
+    }
+  })
+
+  it('when another step has the lock, and is retried', async () => {
+    const error = await start({ exitCode: 73, stdout: '', stderr: 'FICUS_BOX_LOCK_TIMEOUT holder_pid=7' })
+    expect(startupRetryCode(error)).toBe('box_lock_timeout')
+    expect(error.message).toContain('squad_names')
+    expect(error.message).toContain('holder_pid=7')
+  })
+
+  it('a socket start that runs out of time stays a timeout, and any other failure is reported', async () => {
+    const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const root = mkdtempSync(join(tmpdir(), 'box-start-timeout-'))
+    try {
+      mkdirSync(join(root, 'bin'))
+      writeFileSync(
+        join(root, 'bin/sudo'),
+        '#!/bin/sh\ncase "$*" in "-n bash "*) shift; exec "$@" ;; *" enable --now "*) exit "$ENABLE_EXIT" ;; esac\n',
+        { mode: 0o755 }
+      )
+      const seen: number[] = []
+      for (const enableExit of [124, 1]) {
+        const run = async (_machine: unknown, command: string) => {
+          const result = Bun.spawnSync(['bash', '-c', command], {
+            env: { PATH: `${root}/bin:${process.env.PATH}`, FICUS_HOST_ROOT: root, ENABLE_EXIT: String(enableExit) },
+          })
+          seen.push(result.exitCode)
+          return { exitCode: result.exitCode, stdout: '', stderr: result.stderr.toString() }
+        }
+        const error = await startBoxAndAwaitHealth(
+          { machine: makeMachine(), sandboxId: 'squad_names', unixUser, port: 50100 },
+          { runner: { run } as unknown as SshRunner }
+        ).catch((e: unknown) => e)
+        expect(startupRetryCode(error)).toBe(enableExit === 124 ? 'sandbox_ssh_timeout' : null)
+      }
+      expect(seen).toEqual([124, 1])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })

@@ -12,6 +12,7 @@ import {
   retireVmSetupRecoveryWithConvergence,
   type VmLifecycleTickDeps,
 } from './lifecycle'
+import { BoxTaskPool } from '../box-task-pool'
 import type { MachineBox } from '../../machines/queries'
 import type { VmLifecycleState } from './manager'
 import type { SquadForKeepWarm } from '../keep-warm'
@@ -106,6 +107,30 @@ function makeDeps(overrides: Partial<VmLifecycleTickDeps> = {}): {
   }
   return { deps, stopped, calls }
 }
+
+describe('one slow box in the lifecycle tick', () => {
+  test('neither its own stop nor its removal holds up the other boxes, the later steps or the next tick', async () => {
+    const ids = ['agent_slow', 'agent_b', 'agent_c', 'agent_d']
+    const never = new Promise<void>(() => {})
+    const attempts: string[] = []
+    const { deps, calls } = makeDeps({
+      boxTasks: new BoxTaskPool({ concurrency: 1, slowAfterMs: 5 }),
+      listAllMachineBoxes: async () => ids.map((sandboxId) => makeBox({ sandboxId })),
+      stopBox: async (sandboxId) => {
+        attempts.push(sandboxId)
+        if (sandboxId === 'agent_slow') await never
+      },
+    })
+    const tick = createVmLifecycleTick(deps)
+    await tick()
+    expect(attempts).toEqual(ids)
+    expect(calls).toMatchObject({ sweepMachineHealth: 1, recoverDueSetups: 1, warmupSquads: 1, warmupWorkStreams: 1 })
+    await tick()
+    // The slow stop is still running, so it is not started a second time.
+    expect(attempts).toEqual([...ids, ...ids.slice(1)])
+    expect(calls.warmupWorkStreams).toBe(2)
+  })
+})
 
 describe('runVmSandboxLifecycleTick — idle reap', () => {
   test('parks a stale, tracked, ready, not-always-on box (stopBox, never remove)', async () => {

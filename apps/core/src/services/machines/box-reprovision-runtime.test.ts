@@ -161,8 +161,8 @@ it('reaches the box user manager without opening a logind session', async () => 
   // manager first, then systemctl --user runs as the box user against its
   // runtime directory, without the caller's session bus.
   const userctl = captureRuntimeCommand(squad)
-    .split('\n')
-    .find((line) => line.startsWith('userctl() {'))
+    .replaceAll(`'\\''`, `'`)
+    .match(/^userctl\(\) \{.*?"\$@"; \}$/ms)?.[0]
   expect(userctl).toBeDefined()
   const dir = await mkdtemp(join(tmpdir(), 'reprovision-userctl-'))
   try {
@@ -170,6 +170,8 @@ it('reaches the box user manager without opening a logind session', async () => 
       await Bun.write(join(dir, name), `#!/bin/sh\n${body}\n`)
       await Bun.spawn(['chmod', '755', join(dir, name)]).exited
     }
+    await stub('sudo', 'exec "$@"')
+    await stub('id', 'echo 1001')
     await stub(
       'runuser',
       '[ "$1" = -u ] && [ "$3" = -- ] || exit 97\nSTUB_AS_USER=$2; export STUB_AS_USER; shift 3\nexec "$@"'

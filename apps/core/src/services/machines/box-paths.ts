@@ -160,30 +160,50 @@ export function boxUnitControl(input: { sandboxId: string; unixUser: string }): 
 
 /**
  * The script behind {@link boxUserSystemctl}, run by root as
- * `sh -c SCRIPT box-userctl <user> <systemctl args…>`. Starting
+ * `sh -c SCRIPT box-userctl <user> <seconds> <systemctl args…>`. Starting
  * user@<uid>.service through PID1 is a no-op while the manager runs, waits for
  * it while it is still starting, and brings it up when it is not (the
  * `--machine` transport started it too, through its login session).
  * `systemctl --user` with XDG_RUNTIME_DIR set connects straight to the
  * manager's own `$XDG_RUNTIME_DIR/systemd/private` socket, so no session bus
- * is involved. The client runs as the box, which can stop it, and callers hold
- * the box lock: `timeout`, as root, ends it. systemctl says nothing then, so the
- * script names the box and the call. box-provision.sh's `sysu` reaches the manager the same way.
+ * is involved. box-provision.sh's `sysu` reaches the manager the same way.
+ *
+ * Both calls share `<seconds>` (120 when empty). A call that was interrupted or
+ * did not answer in the first half is repeated once in what is left: every verb
+ * used here can be repeated, and systemd keeps working on a job whose client is
+ * gone. `timeout`, as root, ends the client; systemctl says nothing then, so the
+ * script names the box, the call and the reason, and exits 124 for both.
  */
-export const BOX_USER_SYSTEMCTL_SCRIPT =
-  'u=$1; shift; uid=$(id -u -- "$u") && systemctl start "user@$uid.service" && ' +
-  '{ rc=0; timeout -k 5s 120s runuser -u "$u" -- env -u DBUS_SESSION_BUS_ADDRESS ' +
-  '"XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user "$@" || rc=$?; ' +
-  'case $rc in 124|137) echo "box $u: systemctl --user $* did not answer within 120s" >&2 ;; esac; exit $rc; }'
+export const BOX_USER_SYSTEMCTL_SCRIPT = `u=$1; t=\${2:-120}; shift 2; uid=$(id -u -- "$u") || exit 1
+[ "$t" -ge 1 ] || { echo "box $u: systemctl --user $*: no time was left for this call" >&2; exit 124; }
+s=$(date +%s); m=$(((t + 1) / 2)); again=1
+left() { l=$((s + m - $(date +%s))); [ "$l" -ge 1 ] || l=1; }
+while :; do
+rc=0; left; timeout -k 1s "\${l}s" systemctl start "user@$uid.service" || rc=$?
+if [ "$rc" = 0 ]; then
+left; timeout -k 1s "\${l}s" runuser -u "$u" -- env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user "$@" || rc=$?
+fi
+[ "$rc" = 124 ] || [ "$rc" -gt 128 ] || exit "$rc"
+[ "$again" = 1 ] && [ $((s + t - $(date +%s))) -ge 2 ] || break
+again=0; m=$t
+done
+why="was interrupted (exit $rc)"
+case $rc in 124|137) [ "$(date +%s)" -lt $((s + m)) ] || why="did not answer within \${t}s" ;; esac
+echo "box $u: systemctl --user $* $why" >&2
+exit 124`
 
 /**
  * A complete `systemctl` command prefix for the box user's own `--user`
  * manager that opens no logind session. It is one simple command, so callers
  * can append a verb and units, capture it with `$(…)` or chain it with `&&`
- * and `||` exactly like `sudo systemctl`. It needs no remote `$uid`.
+ * and `||` exactly like `sudo systemctl`. It needs no remote `$uid`. Inside
+ * withBoxHostLock it gets what is left of that command's time limit.
  */
 export function boxUserSystemctl(unixUser: string): string {
-  return `sudo sh -c ${shellQuoteBoxPath(BOX_USER_SYSTEMCTL_SCRIPT)} box-userctl ${shellQuoteBoxPath(unixUser)}`
+  return (
+    `sudo sh -c ${shellQuoteBoxPath(BOX_USER_SYSTEMCTL_SCRIPT)} box-userctl ${shellQuoteBoxPath(unixUser)} ` +
+    '"${box_call_deadline:+$((box_call_deadline - SECONDS))}"'
+  )
 }
 
 /**

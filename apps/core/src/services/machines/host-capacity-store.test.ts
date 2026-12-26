@@ -287,6 +287,27 @@ describe('durable host capacity claims', () => {
       claimHostCapacity(tx, { kind: 'provision', provisionAttemptId: attempt.id }, resources(attempt.sandboxId))
     )
 
+  test('a slow startup gives its slot back; a box that failed repeatedly does not take the last one', async () => {
+    const [healthy, failing] = await pendingGenerations()
+    await db.update(vmBoxProvisionAttempts).set({ failureCount: 2 }).where(eq(vmBoxProvisionAttempts.id, failing.id))
+    await withStartupSlots(2, () =>
+      withVmSetupLease(healthy.sandboxId, () =>
+        withVmSetupLease(failing.sandboxId, async () => {
+          const starting = provisionIds.slice(-2)
+          expect(await claimStartup(healthy)).toMatchObject({ allowed: false, reason: 'starting' })
+          await db
+            .update(vmBoxProvisionAttempts)
+            .set({ createdAt: new Date(Date.now() - 10 * 60_000) })
+            .where(eq(vmBoxProvisionAttempts.id, starting[0]!))
+          // One slot is free now, and the failing box leaves it to the other.
+          expect(await db.transaction((tx) => readHostCapacity(tx, machineId))).toMatchObject({ startingBoxes: 1 })
+          expect(await claimStartup(failing)).toMatchObject({ allowed: false, reason: 'starting' })
+          expect(await claimStartup(healthy)).toMatchObject({ allowed: true })
+        })
+      )
+    )
+  })
+
   test('unadmitted generations cannot mutually occupy the last startup slot', async () => {
     const attempts = await pendingGenerations()
     // A small host has the floor of two slots; one is already starting.

@@ -109,7 +109,15 @@ immediately at worker boot (before the first scheduled tick). Each tick runs
 four independently-wrapped sub-steps — one step failing (e.g. a
 machine-health probe error) logs and does **not** skip the others — guarded
 against overlap by a re-entrancy flag (a tick already in flight skips a
-concurrent invocation rather than running two passes at once):
+concurrent invocation rather than running two passes at once).
+
+Per-box work (parks, removals, setup recovery, spec reconciles, warmups) runs in
+lanes of three boxes at a time (`services/sandbox/box-task-pool.ts`). A box that
+takes longer than 20 seconds goes on in the background and gives its place to the
+next one, so it delays neither the other boxes nor the rest of the tick; later
+ticks leave it out until it is done. At most 16 boxes per lane run at once. Setup
+recovery leaves out boxes in their provisioning cooldown and takes those that
+failed less often first. The steps:
 
 1. **Idle reap.** Enumerate every box **from the database**
    (`listAllMachineBoxes` — a single query across all machines, not process

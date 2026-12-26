@@ -82,6 +82,9 @@ export function provisionBackoffMs(failureCount: number): number {
   return Math.min(30_000 * 2 ** Math.min(Math.max(0, failureCount - 1), 5), 15 * 60_000)
 }
 
+/** What a {@link VmPostProvisionSetupError} without a more specific cause is stored as. */
+const SETUP_FAILURE_CLASS = 'retry:sandbox_readiness_pending'
+
 /** Physical provisioning succeeded, but setup must be retried under its own
  * durable invocation fence. Never turn this into a terminal physical failure. */
 export class VmPostProvisionSetupError extends Error {
@@ -269,11 +272,16 @@ export async function coalesceVmProvision<T>(
         const setup = error instanceof VmPostProvisionSetupError
         const retryCode = startupRetryCode(error)
         const capacityWait = retryCode === 'machine_capacity'
+        // A first setup failure is retried at once. One that repeats waits longer
+        // each time, like a physical failure, without inheriting its count.
+        const repeatedSetup =
+          latest?.failureClass === SETUP_FAILURE_CLASS ||
+          (latest?.failureClass?.startsWith('capacity:') === true && latest.failureCount > 0)
         // Stop proof has not started physical provisioning; do not inherit an
         // old physical failure streak that would outlive its execution budget.
         const failureCount = capacityWait
           ? current.failureCount
-          : placement || setup
+          : placement || (setup && !repeatedSetup)
             ? 0
             : retryCode === 'box_stop_unverified'
               ? 1
@@ -294,7 +302,7 @@ export async function coalesceVmProvision<T>(
             capacityFailure: capacityWait ? capacityRefusalDetails(error) : null,
             retryAt: placement
               ? null
-              : new Date(Date.now() + (setup || capacityWait ? 0 : provisionBackoffMs(failureCount))),
+              : new Date(Date.now() + (failureCount === 0 || capacityWait ? 0 : provisionBackoffMs(failureCount))),
             completedAt: new Date(),
           })
           .where(and(eq(attempts.id, current!.id), eq(attempts.status, 'running')))

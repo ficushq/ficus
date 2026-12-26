@@ -32,6 +32,7 @@ import { isVmRuntime } from '../factory'
 import { DEFAULT_IDLE_TIMEOUT_MS } from '../k8s/constants'
 import { getSquadIdFromSandbox } from '../types'
 import { shouldKeepSquadWarm, type ShouldKeepSquadWarmDeps, type SquadForKeepWarm } from '../keep-warm'
+import { BoxTaskPool } from '../box-task-pool'
 import { shouldParkBox, vmBoxAlwaysOnDefault, type IdleCandidate } from './idle'
 import type { VmLifecycleState } from './manager'
 import type { BoxLivenessHintResolver } from '../types'
@@ -119,6 +120,9 @@ export interface VmLifecycleTickDeps {
   warmupSquads: (squads: Squad[] | undefined, resolveBoxLiveness?: BoxLivenessHintResolver) => Promise<void>
   /** Keep work-stream agents' personal boxes warm while their streams are active. */
   warmupWorkStreams: (resolveBoxLiveness?: BoxLivenessHintResolver) => Promise<void>
+  /** Runs the per-box steps. It outlives a tick: a slow box stays in it while
+   * later ticks go on without that box. Defaults to one per tick. */
+  boxTasks?: BoxTaskPool
   /** Injected clock (epoch ms) — pinned in tests. */
   now: () => number
   log: Logger
@@ -132,6 +136,7 @@ export interface VmLifecycleTickDeps {
  */
 export async function runVmSandboxLifecycleTick(deps: VmLifecycleTickDeps): Promise<void> {
   const now = deps.now()
+  const boxTasks = deps.boxTasks ?? new BoxTaskPool()
 
   // ENTITY LOADS — done ONCE per tick and shared by every step below. Each of
   // (a) idle reap, (c) orphan reconcile and (e)'s two squad steps used to
@@ -148,7 +153,7 @@ export async function runVmSandboxLifecycleTick(deps: VmLifecycleTickDeps): Prom
 
   // (a) IDLE REAP — DB-driven, per-box isolated.
   try {
-    for (const box of boxes ?? []) {
+    const parkIfIdle = async (box: MachineBox): Promise<void> => {
       try {
         // T1 landmine: boxStatus is the authoritative DB row status. Sourcing it
         // from getLifecycleState() (hardcoded 'ready') would make the readiness
@@ -190,6 +195,7 @@ export async function runVmSandboxLifecycleTick(deps: VmLifecycleTickDeps): Prom
         deps.log.warn(`vm-sandbox-lifecycle: park decision failed for box ${box.sandboxId}:`, err)
       }
     }
+    await boxTasks.run('stop', boxes ?? [], (box) => box.sandboxId, parkIfIdle)
   } catch (err) {
     deps.log.warn('vm-sandbox-lifecycle: idle reap step failed:', err)
   }
@@ -207,16 +213,21 @@ export async function runVmSandboxLifecycleTick(deps: VmLifecycleTickDeps): Prom
   let machines: Map<string, Machine> | null = null
   try {
     if (boxes) {
-      machines = new Map((await deps.listMachines()).map((machine) => [machine.id, machine]))
-      for (const box of boxes) {
-        if (box.status !== 'stop_unverified') continue
-        try {
-          if (machines.get(box.machineId)?.status === 'ready') await deps.stopBox(box.sandboxId)
-          else await deps.externalizeUnverifiedStop(box.sandboxId)
-        } catch (error) {
-          deps.log.warn(`vm-sandbox-lifecycle: deferred stop verification failed for box ${box.sandboxId}:`, error)
+      const registry = new Map((await deps.listMachines()).map((machine) => [machine.id, machine]))
+      machines = registry
+      await boxTasks.run(
+        'stop',
+        boxes.filter((box) => box.status === 'stop_unverified'),
+        (box) => box.sandboxId,
+        async (box) => {
+          try {
+            if (registry.get(box.machineId)?.status === 'ready') await deps.stopBox(box.sandboxId)
+            else await deps.externalizeUnverifiedStop(box.sandboxId)
+          } catch (error) {
+            deps.log.warn(`vm-sandbox-lifecycle: deferred stop verification failed for box ${box.sandboxId}:`, error)
+          }
         }
-      }
+      )
       await deps.reconcileOrphanedBoxes({ boxes, machines })
     } else {
       deps.log.warn('vm-sandbox-lifecycle: skipping orphaned-box reconcile — box listing failed')
@@ -482,6 +493,9 @@ export async function recoverVmSetupOwner<TAgent>(
   throw new Error('unsupported durable sandbox id')
 }
 
+/** Shared by the first pass at boot and the periodic loop. */
+let productionBoxTasks = new BoxTaskPool()
+
 /**
  * Build the production tick deps. The sandbox manager is resolved lazily (per
  * call) so `startVmSandboxLifecycle` — which registers a `runImmediately:false`
@@ -506,6 +520,7 @@ export async function buildProductionTickDeps(): Promise<VmLifecycleTickDeps> {
   const { getHomeDir } = await import('../../../lib/utils/home')
   const { listDueVmSetups, listReadyBoxesMissingVmSetup, reconcileVmSetupIncidents } = await import('./setup-state')
 
+  const boxTasks = productionBoxTasks
   // Resolve the vm manager per-call (kept a getter so start never constructs it).
   const resolveManager = () => getSandboxManager() as unknown as import('./manager').VmSandboxManager
   const recoverSetup = (sandboxId: string) =>
@@ -570,32 +585,48 @@ export async function buildProductionTickDeps(): Promise<VmLifecycleTickDeps> {
     // Reuse the tick's single box listing + machine registry: the reconciler
     // would otherwise re-scan `machine_boxes` and issue a `getMachine` per box.
     reconcileOrphanedBoxes: ({ boxes, machines }) =>
-      reconcileOrphanedBoxes({ listAllMachineBoxes: async () => boxes, machines }),
+      reconcileOrphanedBoxes({
+        listAllMachineBoxes: async () => boxes,
+        machines,
+        forEachBox: (all, reconcile) => boxTasks.run('remove', all, (box) => box.sandboxId, reconcile),
+      }),
     reapEmptyMachines: () => reapEmptyMachines(),
-    reconcileSquadSpecs: (squads) => reconcileSquadSandboxSpecs(log, { manager: resolveManager(), squads }),
+    reconcileSquadSpecs: (squads) => reconcileSquadSandboxSpecs(log, { manager: resolveManager(), squads, boxTasks }),
     reconcileSetupIncidents: () => reconcileVmSetupIncidents(),
     recoverMissingSetups: async () => {
-      for (const sandboxId of await listReadyBoxesMissingVmSetup(8)) {
-        try {
-          await recoverSetup(sandboxId)
-        } catch (err) {
-          log.warn(`vm-sandbox-lifecycle: missing setup recovery failed for ${sandboxId}:`, err)
+      await boxTasks.run(
+        'setup',
+        await listReadyBoxesMissingVmSetup(8),
+        (sandboxId) => sandboxId,
+        async (sandboxId) => {
+          try {
+            await recoverSetup(sandboxId)
+          } catch (err) {
+            log.warn(`vm-sandbox-lifecycle: missing setup recovery failed for ${sandboxId}:`, err)
+          }
         }
-      }
+      )
     },
     recoverDueSetups: async () => {
-      for (const setup of await listDueVmSetups(new Date(), 8)) {
-        try {
-          await recoverSetup(setup.sandboxId)
-        } catch (err) {
-          log.warn(`vm-sandbox-lifecycle: setup recovery failed for ${setup.sandboxId}:`, err)
+      await boxTasks.run(
+        'setup',
+        await listDueVmSetups(new Date(), 8),
+        (setup) => setup.sandboxId,
+        async ({ sandboxId }) => {
+          try {
+            await recoverSetup(sandboxId)
+          } catch (err) {
+            log.warn(`vm-sandbox-lifecycle: setup recovery failed for ${sandboxId}:`, err)
+          }
         }
-      }
+      )
     },
     listListeningPorts: (machine) => listListeningLoopbackPorts(machine),
     stampBoxesListening: (sandboxIds, at) => stampBoxesListening(sandboxIds, at),
-    warmupSquads: (squads, resolveBoxLiveness) => warmupActiveSquadSandboxes(log, { squads, resolveBoxLiveness }),
-    warmupWorkStreams: (resolveBoxLiveness) => warmupWorkStreamAgentSandboxes(log, { resolveBoxLiveness }),
+    warmupSquads: (squads, resolveBoxLiveness) =>
+      warmupActiveSquadSandboxes(log, { squads, resolveBoxLiveness, boxTasks }),
+    warmupWorkStreams: (resolveBoxLiveness) => warmupWorkStreamAgentSandboxes(log, { resolveBoxLiveness, boxTasks }),
+    boxTasks,
     now: () => Date.now(),
     log,
   }
@@ -643,6 +674,8 @@ export function startVmSandboxLifecycle(): void {
 /** Stop the subsystem. No-op when not started. */
 export async function stopVmSandboxLifecycle(): Promise<void> {
   if (!runner) return
-  await runner.stop()
+  const tasks = productionBoxTasks
+  productionBoxTasks = new BoxTaskPool()
+  await Promise.all([runner.stop(), tasks.stop()])
   runner = null
 }

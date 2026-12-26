@@ -1,11 +1,7 @@
 import { and, eq, sql } from 'drizzle-orm'
 import type { SandboxToolchainConfig, SandboxToolchainStatus } from '@ficus/shared'
 import { db } from '../../../db'
-import {
-  createPostgresConnection,
-  getDirectConnectionString,
-  withDedicatedConnectionSlot,
-} from '../../../db/connection'
+import { tryWithAdvisoryLease } from '../../../db/advisory-session'
 import { sandboxToolchainActivations, sandboxToolchainProvisions, squads } from '../../../db/schema'
 import { eventEmitter } from '../../../lib/infra/event-emitter'
 import { loadEffectiveToolchain } from '../../integrations/projection/load-effective-toolchain'
@@ -67,54 +63,23 @@ function emit(sandboxId: string): void {
   eventEmitter.emit('sandbox.status', { sandboxId })
 }
 
-interface ProvisionLeaseSession {
-  query(strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown>
-  release(): void
-}
-
-interface ProvisionLeasePool {
-  reserve(): Promise<ProvisionLeaseSession>
-  end(): Promise<void>
-}
-
-export async function withPinnedProvisionLease<T>(
-  sandboxId: string,
-  reconcile: () => Promise<T>,
-  pool: ProvisionLeasePool
-): Promise<T> {
-  const key = `toolchain:${sandboxId}`
-  try {
-    const session = await pool.reserve()
-    try {
-      await session.query`select pg_advisory_lock(hashtextextended(${key}, 0))`
-      try {
-        return await reconcile()
-      } finally {
-        await session.query`select pg_advisory_unlock(hashtextextended(${key}, 0))`
-      }
-    } finally {
-      session.release()
-    }
-  } finally {
-    await pool.end()
-  }
-}
-
-/** Serialize physical toolchain reconciliation across Core processes. */
+/**
+ * Serialize physical toolchain reconciliation across Core processes. The lock is
+ * on the process's shared advisory session, so a slow installation keeps no
+ * connection of its own.
+ */
 export async function withProvisionLease<T>(sandboxId: string, reconcile: () => Promise<T>): Promise<T> {
-  return withDedicatedConnectionSlot(async () => {
-    const connection = createPostgresConnection(getDirectConnectionString(), { max: 1, idle_timeout: 0 })
-    return withPinnedProvisionLease(sandboxId, reconcile, {
-      reserve: async () => {
-        const session = await connection.reserve()
-        return {
-          query: (strings, ...values) => session(strings, ...(values as never[])),
-          release: () => session.release(),
-        }
-      },
-      end: () => connection.end({ timeout: 5 }),
+  let delayMs = 100
+  for (;;) {
+    const attempt = await tryWithAdvisoryLease(`toolchain:${sandboxId}`, async (lease) => {
+      const value = await reconcile()
+      lease.assertOwned()
+      return value
     })
-  })
+    if (attempt.acquired) return attempt.value
+    await Bun.sleep(delayMs)
+    delayMs = Math.min(delayMs * 2, 1_000)
+  }
 }
 
 /**

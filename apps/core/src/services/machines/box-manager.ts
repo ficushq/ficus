@@ -1,5 +1,5 @@
 import { withIdleBunRuntimeClaim } from './bun-runtime-adoption'
-import { boxProvisionLockArgs, DEFAULT_BOX_SSH_TIMEOUT_MS, withBoxHostLock } from './box-host-lock'
+import { boxCallTimedOut, boxProvisionLockArgs, DEFAULT_BOX_SSH_TIMEOUT_MS, withBoxHostLock } from './box-host-lock'
 import { createHash } from 'crypto'
 import { mkdir, readFile, readdir, writeFile } from 'fs/promises'
 import { dirname, join } from 'path'
@@ -1409,6 +1409,13 @@ export function socketStartFailureReport(
   )
 }
 
+/** Same class, so that the call is still retried; the runner's own message
+ * names neither the box nor what it was waiting for. */
+function throwNamedTimeout(error: unknown, what: string): never {
+  if (!(error instanceof SshTimeoutError)) throw error
+  throw new SshTimeoutError(`${what} did not finish: ${error.message}`, error.timeoutMs)
+}
+
 /**
  * (Re)start an installed box's unit, forward its port over the machine tunnel,
  * and poll /healthz until it answers — the activation half of the provision
@@ -1463,7 +1470,8 @@ export async function startBoxAndAwaitHealth(
     (u) =>
       `( ${ctl.systemctl} reset-failed ${u.unit} 2>/dev/null || true; ` +
       (opts.activationSocketHeld ? `${ctl.systemctl} restart ${u.unit} && ` : '') +
-      `if ! ${enableAndStart(u)}; then ${socketStartFailureReport(ctl, u.socket, unixUser, port)}; fi && ` +
+      // A call that ran out of time is no port problem, and Core retries it.
+      `{ ${enableAndStart(u)} || { [ $? != 124 ] || exit 124; ${socketStartFailureReport(ctl, u.socket, unixUser, port)}; }; } && ` +
       (opts.activationSocketHeld ? '' : `${ctl.systemctl} restart ${u.unit} && `) +
       `enabled=$(${ctl.systemctl} show -p UnitFileState --value ${u.socket}) && ` +
       `active=$(${ctl.systemctl} show -p ActiveState --value ${u.socket}) && ` +
@@ -1471,17 +1479,17 @@ export async function startBoxAndAwaitHealth(
       `{ echo "${u.socket} is '$enabled' and '$active', expected enabled and active" >&2; false; }; } )`
   )
   const timeoutMs = opts.timeoutMs ?? DEFAULT_BOX_SSH_TIMEOUT_MS
+  const starting = `starting ${ctl.unit} of box ${sandboxId} (${unixUser})`
   const restartRes = await runner
     .run(machine, withBoxHostLock(unixUser, restartCmd, timeoutMs), { timeoutMs })
-    .catch((error: unknown) => {
-      if (!(error instanceof SshTimeoutError)) throw error
-      // Same class, so that the start is still retried; the runner's own
-      // message names neither the box nor what it was waiting for.
-      throw new SshTimeoutError(
-        `starting ${ctl.unit} of box ${sandboxId} (${unixUser}) did not finish: ${error.message}`,
-        error.timeoutMs
-      )
-    })
+    .catch((error: unknown) => throwNamedTimeout(error, starting))
+  // The machine ended the start at its own limit, just before this caller's.
+  if (boxCallTimedOut(restartRes.exitCode)) {
+    throw new SshTimeoutError(`${starting} did not finish: ${restartRes.stderr.trim() || 'no message'}`, timeoutMs)
+  }
+  if (restartRes.exitCode === BOX_LOCK_TIMEOUT_EXIT_CODE) {
+    throw new BoxLockTimeoutError(sandboxId, machine.name, restartRes.stderr)
+  }
   if (restartRes.exitCode === BOX_PORT_BUSY_EXIT_CODE) {
     throw new BoxPortBusyError(sandboxId, machine.name, port, restartRes.stderr, 'resume')
   }
@@ -3434,7 +3442,7 @@ export async function stopBox(sandboxId: string, deps: BoxManagerDeps = {}): Pro
   } catch (error) {
     // SSH/tunnel exceptions must not leave an old stopped row claiming proof.
     if (box.status !== 'stop_unverified') await persist('stop_unverified')
-    throw error
+    throwNamedTimeout(error, `stopping ${ctl.allUnits} of box ${box.sandboxId} (${box.unixUser})`)
   }
   if (!verified) {
     if (box.status !== 'stop_unverified') await persist('stop_unverified')

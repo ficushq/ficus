@@ -4,7 +4,15 @@ import { WORK_STREAM_ADMITTED_STATUSES } from '@ficus/shared'
 import { and, eq, inArray, ne, notInArray, or, sql, type SQL } from 'drizzle-orm'
 import { executions, machineCapacityClaims, machines, vmBoxProvisionAttempts, workStreams } from '../../db/schema'
 import type { DbTransaction } from './queries'
-import { evaluateHostBoxCounts, withHostStartupCapacity, type HostCapacityDecision } from './host-capacity-policy'
+import {
+  REPEATED_FAILURES,
+  SLOW_STARTUP_MS,
+  evaluateHostBoxCounts,
+  startupsInSlots,
+  withHostStartupCapacity,
+  type HostCapacityDecision,
+  type RunningStartup,
+} from './host-capacity-policy'
 
 export type HostCapacityOwner =
   | { kind: 'stream'; workStreamId: string }
@@ -15,7 +23,16 @@ export interface HostResource {
   machineId: string
   sandboxId: string
 }
-type Claim = typeof machineCapacityClaims.$inferInsert & { startupActive?: boolean }
+/** `startup` is set while the claim's physical generation runs. Never stored. */
+type Claim = typeof machineCapacityClaims.$inferInsert & { startup?: RunningStartup }
+
+/** The oldest generations first: they are the first to give their slot back. */
+function runningStartups(claims: Claim[], machineId: string): RunningStartup[] {
+  return claims
+    .filter((claim) => claim.startup && claim.machineId === machineId)
+    .sort((a, b) => (a.provisionAttemptId ?? 0) - (b.provisionAttemptId ?? 0))
+    .map((claim) => claim.startup!)
+}
 
 export function pendingStreamBox(streamId: string): string {
   return `pending-agent:${streamId}`
@@ -49,7 +66,12 @@ function queuedOwnerCanResume(agentId: SQL, wakeEligible: SQL, context: SQL): SQ
 /** Ignore settled owners immediately, even before opportunistic row cleanup. */
 async function validClaims(tx: DbTransaction, incomingProvisionId = 0): Promise<Claim[]> {
   const rows = await tx
-    .select({ claim: machineCapacityClaims, provisionStatus: vmBoxProvisionAttempts.status })
+    .select({
+      claim: machineCapacityClaims,
+      provisionStatus: vmBoxProvisionAttempts.status,
+      failureCount: vmBoxProvisionAttempts.failureCount,
+      slow: sql<boolean>`COALESCE(${vmBoxProvisionAttempts.createdAt} < now() - ${SLOW_STARTUP_MS} * interval '1 millisecond', false)`,
+    })
     .from(machineCapacityClaims)
     .leftJoin(workStreams, eq(machineCapacityClaims.streamId, workStreams.id))
     .leftJoin(executions, eq(machineCapacityClaims.executionId, executions.id))
@@ -151,7 +173,18 @@ async function validClaims(tx: DbTransaction, incomingProvisionId = 0): Promise<
     )
   `)) as unknown as (HostResource & { kind: 'execution' | 'provision' })[]
   return [
-    ...rows.map((row) => ({ ...row.claim, startupActive: row.provisionStatus === 'running' })),
+    ...rows.map((row) => ({
+      ...row.claim,
+      ...(row.provisionStatus === 'running'
+        ? {
+            startup: {
+              sandboxId: row.claim.sandboxId,
+              slow: row.slow,
+              failing: (row.failureCount ?? 0) >= REPEATED_FAILURES,
+            },
+          }
+        : {}),
+    })),
     ...observed.map((resource) => ({
       ...resource,
       ownerKey: `observed:${resource.sandboxId}`,
@@ -269,9 +302,7 @@ export async function readHostCapacity(
   const capacity = evaluateHostBoxCounts(machine?.capabilities.cpus, current, projected)
   return {
     ...capacity,
-    startingBoxes: new Set(
-      claims.filter((claim) => claim.startupActive && claim.machineId === machineId).map((claim) => claim.sandboxId)
-    ).size,
+    startingBoxes: startupsInSlots(runningStartups(claims, machineId), capacity.startupLimit!).size,
   }
 }
 
@@ -323,6 +354,7 @@ export async function claimHostCapacity(
   const plan = reconcileReservations(key, before, requested, await streamBoxIdentities(tx))
   const current = resourcesByMachine(before),
     projected = resourcesByMachine(plan.projected)
+  const failing = owner.kind === 'provision' && (await failedRepeatedly(tx, owner.provisionAttemptId))
   for (const machineId of new Set(plan.incoming.map((resource) => resource.machineId))) {
     const [machine] = await tx
       .select({ capabilities: machines.capabilities, status: machines.status })
@@ -336,9 +368,9 @@ export async function claimHostCapacity(
     if (owner.kind === 'provision') {
       const startup = withHostStartupCapacity(
         capacity,
-        before.filter((claim) => claim.startupActive && claim.machineId === machineId).map((claim) => claim.sandboxId),
+        runningStartups(before, machineId),
         resources.filter((resource) => resource.machineId === machineId).map((resource) => resource.sandboxId),
-        { background: owner.background === true }
+        { background: owner.background === true, failing }
       )
       if (!startup.allowed) return { allowed: false, reason: 'starting', machineId, capacity: startup }
     }
@@ -353,12 +385,21 @@ export async function claimHostCapacity(
           eq(machineCapacityClaims.sandboxId, previous.sandboxId)
         )
       )
-    const { startupActive: _startupActive, ...row } = next
+    const { startup: _startup, ...row } = next
     await tx.insert(machineCapacityClaims).values(row).onConflictDoNothing()
   }
   await tx.delete(machineCapacityClaims).where(eq(machineCapacityClaims.ownerKey, key))
   if (plan.incoming.length) await tx.insert(machineCapacityClaims).values(plan.incoming)
   return { allowed: true }
+}
+
+/** A generation starts with the failure count of the one before it. */
+async function failedRepeatedly(tx: DbTransaction, provisionAttemptId: number): Promise<boolean> {
+  const [attempt] = await tx
+    .select({ failureCount: vmBoxProvisionAttempts.failureCount })
+    .from(vmBoxProvisionAttempts)
+    .where(eq(vmBoxProvisionAttempts.id, provisionAttemptId))
+  return (attempt?.failureCount ?? 0) >= REPEATED_FAILURES
 }
 
 async function lockHostCapacity(tx: DbTransaction): Promise<boolean> {
@@ -408,8 +449,8 @@ export async function moveHostResourceClaims(tx: DbTransaction, sandboxId: strin
   )
   const startup = withHostStartupCapacity(
     capacity,
-    before.filter((claim) => claim.startupActive && claim.machineId === machineId).map((claim) => claim.sandboxId),
-    moving.filter((claim) => claim.startupActive).map((claim) => claim.sandboxId)
+    runningStartups(before, machineId),
+    moving.filter((claim) => claim.startup).map((claim) => claim.sandboxId)
   )
   if (!startup.allowed)
     throw new HostCapacityUnavailableError({ allowed: false, reason: 'starting', machineId, capacity: startup })
@@ -423,7 +464,7 @@ export async function moveHostResourceClaims(tx: DbTransaction, sandboxId: strin
           eq(machineCapacityClaims.sandboxId, sandboxId)
         )
       )
-    const { startupActive: _startupActive, ...row } = claim
+    const { startup: _startup, ...row } = claim
     await tx
       .insert(machineCapacityClaims)
       .values({ ...row, machineId })

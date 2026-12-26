@@ -161,7 +161,11 @@ runs its **own rootless dockerd** instead (spec §5):
   **background** start, one with no execution of an agent using the box queued,
   waiting for a sandbox or running (warmups, spec reconciles, the devbox
   prewarm), never takes the **last** free slot, so a waiting turn is not
-  outraced by background retries. Running boxes do not consume startup slots. Only admitted physical generations with live
+  outraced by background retries. A startup that has run for more than three minutes
+  gives its slot back while it goes on, up to as many as the host has slots, so
+  twice the limit is the most that runs at once. A box whose last two or more
+  attempts failed never takes the last free slot, and such boxes together run in at
+  most half the slots. Running boxes do not consume startup slots. Only admitted physical generations with live
   setup leases own slots, and same-box followers share the owner's generation.
   Different hosts progress independently. Normal box reconnects bypass setup
   admission. A spec recreation reserves its startup slot **before** stopping the

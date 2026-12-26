@@ -46,7 +46,49 @@ printf '%s\\n' "$$" >&200
 `
 }
 
-export function withBoxHostLock(unixUser: string, command: string, timeoutMs = DEFAULT_BOX_SSH_TIMEOUT_MS): string {
-  const script = `set -e\n${boxHostLockScript(unixUser, timeoutMs)}${command}`
-  return `sudo -n bash -c '${script.replace(/'/g, `'\\''`)}'`
+/**
+ * The one time limit of a locked command, in seconds: lock wait, every call in
+ * it and their repeats. It ends on the machine before the caller's own limit
+ * does, so the lock is free again when Core gives up.
+ */
+export function boxCallLimitSeconds(timeoutMs: number): number {
+  boxLockWaitSeconds(timeoutMs) // the same validation
+  const seconds = Math.floor(timeoutMs / 1_000)
+  return Math.max(1, seconds - Math.min(5, Math.ceil(seconds / 2)))
 }
+
+/** Exit codes of a command that was ended at its time limit (`timeout`: TERM, then KILL). */
+export function boxCallTimedOut(exitCode: number): boolean {
+  return exitCode === 124 || exitCode === 137
+}
+
+/**
+ * Run `command` as root on the machine, under the box's lock and one time limit.
+ *
+ * - `box_call_deadline` is the limit on this shell's SECONDS clock;
+ *   boxUserSystemctl gives each call what is left of it. It is a little shorter
+ *   than the whole limit, so that such a call can still say what did not answer.
+ * - `timeout`, as root, ends whatever is still running, whoever is waiting for
+ *   it. The command itself does not inherit the lock's file descriptor, so a
+ *   process that outlives it cannot keep the lock.
+ *
+ * `limitMs` is for a caller whose own limit is longer than its lock budget.
+ */
+export function withBoxHostLock(
+  unixUser: string,
+  command: string,
+  timeoutMs = DEFAULT_BOX_SSH_TIMEOUT_MS,
+  limitMs = timeoutMs
+): string {
+  const limit = boxCallLimitSeconds(limitMs)
+  const script =
+    `set -e\nbox_call_deadline=${Math.max(1, limit - 3)}\n${boxHostLockScript(unixUser, timeoutMs)}` +
+    `{\n${command}\n} 200>&-`
+  const guard =
+    `rc=0; timeout -k 2s ${limit}s bash -c "$1" box-lock || rc=$?; ` +
+    `case $rc in 124|137) [ "$SECONDS" -lt ${limit} ] || ` +
+    `echo "box ${unixUser}: its commands on the machine did not finish within ${limit}s" >&2 ;; esac; exit $rc`
+  return `sudo -n bash -c ${quote(guard)} box-lock ${quote(script)}`
+}
+
+const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`

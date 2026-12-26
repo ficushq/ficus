@@ -689,7 +689,13 @@ export async function migrateBox(
     const stopResult = await runner.run(oldMachine, withBoxHostLock(unixUser, quiesceCmd), {
       timeoutMs: DEFAULT_BOX_SSH_TIMEOUT_MS,
     })
-    if (stopResult.exitCode !== 0) return terminal({ moved: false, reason: 'quiesce-failed' })
+    if (stopResult.exitCode !== 0) {
+      log.warn(
+        `migrate ${sandboxId}: could not stop ${unitCtl.allUnits} of ${unixUser} (exit ${stopResult.exitCode}): ` +
+          (stopResult.stderr.trim() || 'no message from the machine')
+      )
+      return terminal({ moved: false, reason: 'quiesce-failed' })
+    }
     sourceUnitStopped = true
 
     // 5.5. Quiesce squad-box local deployments BEFORE the archive: actually
@@ -1158,7 +1164,11 @@ export async function migrateBox(
           ),
           { timeoutMs: DEFAULT_BOX_SSH_TIMEOUT_MS }
         )
-        if (result.exitCode !== 0) restartSourceError = new Error(`source box restart failed: ${result.stderr.trim()}`)
+        if (result.exitCode !== 0)
+          restartSourceError = new Error(
+            `source box restart failed for ${sandboxId}: ${ctl.unit} of ${unixUser} (exit ${result.exitCode}): ` +
+              (result.stderr.trim() || 'no message from the machine')
+          )
       } catch (error) {
         restartSourceError = error
       }

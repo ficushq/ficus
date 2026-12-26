@@ -151,7 +151,7 @@ describe('box unit commands on the host (executed)', () => {
     const dir = stubs()
     writeFileSync(
       join(dir, 'sudo'),
-      '#!/bin/sh\n[ "$1" = -n ] || exit 91\nshift\n[ "$1" = bash ] || exit 92\nshift\nexec bash -n "$@"\n'
+      '#!/bin/sh\n[ "$1" = -n ] || exit 91\nshift\n[ "$1" = bash ] || exit 92\nshift\n[ "$3" != box-lock ] || bash -n -c "$4" || exit 93\nexec bash -n "$@"\n'
     )
     const state = {
       server: false,
@@ -231,6 +231,56 @@ describe('box unit commands on the host (executed)', () => {
       `${unixUser}|/run/user/1001||--user stop ${ctl.unit}`
     )
   })
+
+  /** The user manager's systemctl misbehaves as `behave` says; `n` counts its calls. */
+  async function runMisbehaving(behave: string, prefix = '') {
+    const ctl = boxUnitControl({ sandboxId: 'squad_s1', unixUser: 'box_x' })
+    const dir = stubs()
+    writeFileSync(
+      join(dir, 'systemctl'),
+      `#!/bin/sh\n[ "$1" = --user ] || exit 0\necho x >>"${dir}/n"\nn=$(wc -l <"${dir}/n")\n${behave}\n`
+    )
+    const proc = Bun.spawn(['bash', '-c', `${prefix}${ctl.systemctl} restart ${ctl.unit}`], {
+      env: { PATH: `${dir}:/usr/bin:/bin` },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()])
+    const calls = (await Bun.file(join(dir, 'n')).text()).trim().split('\n').length
+    return { exitCode: await proc.exited, stdout, stderr, calls }
+  }
+
+  it('user mode repeats an interrupted call once, and only an interrupted one', async () => {
+    expect(await runMisbehaving('[ "$n" -gt 1 ] || kill -KILL $$; echo done')).toEqual({
+      exitCode: 0,
+      stdout: 'done\n',
+      stderr: expect.any(String),
+      calls: 2,
+    })
+    const interrupted = await runMisbehaving('kill -TERM $$')
+    expect([interrupted.exitCode, interrupted.calls]).toEqual([124, 2])
+    expect(interrupted.stderr).toContain(
+      'box box_x: systemctl --user restart ficus-sandbox-server.service was interrupted (exit 143)'
+    )
+    const refused = await runMisbehaving('echo "Unit is masked." >&2; exit 1')
+    expect(refused).toEqual({ exitCode: 1, stdout: '', stderr: 'Unit is masked.\n', calls: 1 })
+  })
+
+  it('user mode shares the time limit of the locked command between a call and its repeat', async () => {
+    const started = Date.now()
+    const slow = await runMisbehaving('exec sleep 60 >/dev/null 2>&1', 'box_call_deadline=4; ')
+    expect([slow.exitCode, slow.calls]).toEqual([124, 2])
+    expect(slow.stderr).toContain(
+      'box box_x: systemctl --user restart ficus-sandbox-server.service did not answer within 4s'
+    )
+    expect(Date.now() - started).toBeLessThan(10_000)
+    const late = await runMisbehaving(
+      'exit 0',
+      `echo x >"$(dirname "$(command -v systemctl)")/n"; box_call_deadline=0; `
+    )
+    expect([late.exitCode, late.calls]).toEqual([124, 1])
+    expect(late.stderr).toContain('restart ficus-sandbox-server.service: no time was left for this call')
+  }, 15_000)
 
   it('no box unit command opens a logind session for the box user', () => {
     for (const sandboxId of ['agent_x', 'squad_x', 'system_manager_x', 'sb-legacy']) {

@@ -3,6 +3,7 @@ import { Squad } from '../../entities/Squad'
 import { ensureSquadSandbox } from './ensure'
 import { shouldKeepSquadWarm, type ShouldKeepSquadWarmDeps } from './keep-warm'
 import { maintenanceStore } from '../maintenance/store'
+import { BoxTaskPool } from './box-task-pool'
 import type { BoxLivenessHintResolver } from './types'
 
 const WARMUP_CONCURRENCY = 3
@@ -31,6 +32,8 @@ interface WarmupOptions {
    * activation WAKES an idle server once a minute.
    */
   resolveBoxLiveness?: BoxLivenessHintResolver
+  /** The lifecycle loop's pool, so that a slow box holds up no other warmup. */
+  boxTasks?: BoxTaskPool
 }
 
 export async function warmupActiveSquadSandboxes(log: Logger, options: WarmupOptions = {}): Promise<void> {
@@ -55,10 +58,12 @@ export async function warmupActiveSquadSandboxes(log: Logger, options: WarmupOpt
 
   log.info(`Warming ${candidates.length} squad sandbox(es)`)
 
-  let nextIndex = 0
-  async function warmNext(): Promise<void> {
-    while (nextIndex < candidates.length) {
-      const squad = candidates[nextIndex++]
+  const boxTasks = options.boxTasks ?? new BoxTaskPool({ concurrency: WARMUP_CONCURRENCY, slowAfterMs: Infinity })
+  await boxTasks.run(
+    'warm-squads',
+    candidates,
+    (squad) => Squad.getSandboxId(squad.id),
+    async (squad) => {
       try {
         await ensure(squad, {
           restartManagedLocalDeployments: false,
@@ -69,7 +74,5 @@ export async function warmupActiveSquadSandboxes(log: Logger, options: WarmupOpt
         log.warn(`Squad sandbox warmup failed for ${squad.id}:`, err)
       }
     }
-  }
-
-  await Promise.all(Array.from({ length: Math.min(WARMUP_CONCURRENCY, candidates.length) }, () => warmNext()))
+  )
 }

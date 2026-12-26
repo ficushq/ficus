@@ -1,8 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { withBoxHostLock } from './box-host-lock'
 import { boxHomeForUser, boxUnitControl } from './box-paths'
-import { defaultSshRunner, type SshRunner } from './ssh'
+import { defaultSshRunner, type SshResult, type SshRunner } from './ssh'
 import type { Machine, MachineBox } from './queries'
+import { createLogger } from '../../lib/infra/logger'
+
+const log = createLogger('bun-runtime-adoption')
 
 /** The bootstrap bytes are also the release's immutable host-runtime contract. */
 export function bunVersionFromBootstrap(script: string): string {
@@ -62,7 +65,9 @@ return 0
 }
 
 export function buildBunAdoptionProbe(box: Pick<MachineBox, 'sandboxId' | 'unixUser'>, desired: string): string {
+  // Ends on the machine before the 10 seconds that probeBoxBunAdoption waits.
   const program = `set -eu
+box_call_deadline=8
 ${idleBunProof(box, desired)}
 if ficus_bun_idle_proof active; then echo FICUS_BUN_ADOPTION=idle; else echo FICUS_BUN_ADOPTION=blocked; fi`
   return `sudo bash -c ${quote(program)}`
@@ -90,6 +95,19 @@ function rowIdentity(machine: Machine, box: RuntimeBox, spec = box.reconcilableS
     .update(JSON.stringify([machine.id, box.sandboxId, spec ?? null]))
     .digest('hex')
 }
+
+/** The box, the service and the reason, for a call that did not do its work. */
+function describeFailure(box: RuntimeBox, what: string, outcome: SshResult | Error): string {
+  const reason =
+    outcome instanceof Error
+      ? outcome.message
+      : outcome.exitCode === 74
+        ? 'its adoption record is unreadable or belongs to another owner'
+        : `exit ${outcome.exitCode}: ${outcome.stderr.trim() || 'no message from the machine'}`
+  return `box ${box.sandboxId} (${box.unixUser}): ${what} ${boxUnitControl(box).socket} failed: ${reason}`
+}
+
+const asError = (error: unknown) => (error instanceof Error ? error : new Error(String(error)))
 
 /** Only run under the existing host flock; the journal is root-owned, not box-writable. */
 function claimJournal(box: RuntimeBox): string {
@@ -142,9 +160,12 @@ printf 'FICUS_BUN_RECOVERY=%s\\n' "\${claim_record[2]}"`
       ),
       { timeoutMs: 30_000 }
     )
-    .catch(() => undefined)
+    .catch(asError)
   assertOwned?.()
-  if (!inspect || inspect.exitCode !== 0) return false
+  if (inspect instanceof Error || inspect.exitCode !== 0) {
+    log.warn(describeFailure(box, 'reading the runtime adoption record of', inspect))
+    return false
+  }
   if (inspect.stdout.trim() === 'FICUS_BUN_RECOVERY=none') return true
   const token = inspect.stdout.trim().match(/^FICUS_BUN_RECOVERY=([a-f0-9-]{36})$/)?.[1]
   if (!token) return false
@@ -161,9 +182,11 @@ rm -- "$claim_path"`
       ),
       { timeoutMs: 30_000 }
     )
-    .catch(() => undefined)
+    .catch(asError)
   assertOwned?.()
-  return restored?.exitCode === 0
+  if (!(restored instanceof Error) && restored.exitCode === 0) return true
+  log.warn(describeFailure(box, 'starting', restored))
+  return false
 }
 
 export class RuntimeClaimCleanupError extends Error {
@@ -202,7 +225,10 @@ ${ctl.systemctl} start ${ctl.socket}
 rm -- "$claim_path"`
   const restore = async () => {
     const result = await runner.run(machine, withBoxHostLock(box.unixUser, restoreProgram), { timeoutMs: 30_000 })
-    if (result.exitCode !== 0) throw new Error('Could not restore owned box runtime activation listener')
+    if (result.exitCode !== 0)
+      throw new Error(
+        `Could not restore owned box runtime activation listener: ${describeFailure(box, 'starting', result)}`
+      )
   }
   const program = `${journal}
 ${idleBunProof(box, desired)}
@@ -230,14 +256,17 @@ echo FICUS_BUN_ADOPTION=claimed`
     // An SSH loss can follow socket closure. Restoration waits for the same
     // host lock; it never stops an executor or replays an uncertain Bash call.
     await restore().catch((restoreError) => {
-      throw new Error('Runtime claim and activation restoration are unproven', { cause: restoreError })
+      throw new Error(
+        `Runtime claim and activation restoration are unproven: ${describeFailure(box, 'starting', asError(restoreError))}`,
+        { cause: restoreError }
+      )
     })
     throw error
   }
   if (claimed.exitCode === 74 || claimed.exitCode === 73) return { adopted: false }
   if (claimed.exitCode !== 0 || claimed.stdout.trim() !== 'FICUS_BUN_ADOPTION=claimed') {
     await restore()
-    throw new Error('Box runtime idle claim was not confirmed')
+    throw new Error(`Box runtime idle claim was not confirmed: ${describeFailure(box, 'stopping', claimed)}`)
   }
   let value: T
   try {

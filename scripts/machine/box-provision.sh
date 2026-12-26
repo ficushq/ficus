@@ -1023,18 +1023,22 @@ record_box_layout() {
   [ "$("${SUDO[@]}" cat "$(box_tmp_record layout)" 2>/dev/null)" = ficus ] || echo ficus | write_box_tmp_record layout
 }
 
-# A removed box's private directories. $1 = box user; its processes are gone.
-# Kept while a manager drop-in still names them: a Core older than this feature
-# removes a box without its drop-in, and a new box with the same uid then starts
-# through it until its next provision rewrites it.
+# A removed box's private directories and root's records of it, among them its
+# server environment. $1 = box user; its processes are gone. The records always
+# go. Only tmp and var-tmp are kept while a manager drop-in still names them: a
+# Core older than this feature removes a box without its drop-in, and a new box
+# with the same uid then starts through it until its next provision rewrites it.
 remove_box_tmp() {
   [[ "$1" =~ ^box_[0-9a-f]{12}$ ]] || return 1
-  "${SUDO[@]}" rm -f "${FICUS_HOST_ROOT}${BOX_TMP_ROOT}/$1/layout"
+  local dir="${FICUS_HOST_ROOT}${BOX_TMP_ROOT}/$1"
+  if "${SUDO[@]}" test -d "${dir}"; then
+    "${SUDO[@]}" find "${dir}" -mindepth 1 -maxdepth 1 ! -name tmp ! -name var-tmp -exec rm -rf --one-file-system -- {} + || return 1
+  fi
   if grep -qsF -- "${BOX_TMP_ROOT}/$1/" "${SYSTEMD_SYSTEM_DIR}"/user@*.service.d/"${BOX_TMP_DROPIN}"; then
     return 0
   fi
   "${SUDO[@]}" rm -f "$(box_tmpfiles_path "$1")"
-  "${SUDO[@]}" rm -rf --one-file-system "${FICUS_HOST_ROOT}${BOX_TMP_ROOT}/$1"
+  "${SUDO[@]}" rm -rf --one-file-system "${dir}"
 }
 
 file_id() { # PATH
@@ -2270,8 +2274,8 @@ case "$action" in
       shift 2
     done ;;
   write)
-    path="$home/$1" parent=""
-    rest="${1%/*}/"
+    path="$home/$1" parent="" rest=""
+    case "$1" in */*) rest="${1%/*}/" ;; esac
     while [ -n "$rest" ]; do
       parent="$parent${parent:+/}${rest%%/*}"
       rest="${rest#*/}"

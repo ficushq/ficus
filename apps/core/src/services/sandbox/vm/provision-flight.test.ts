@@ -11,7 +11,7 @@ import {
 import { withVmSetupLease } from './setup-state'
 import { db } from '../../../db'
 import { vmBoxProvisionAttempts as attempts } from '../../../db/schema'
-import { and, eq, sql } from 'drizzle-orm'
+import { desc, and, eq, sql } from 'drizzle-orm'
 import { MachineNotReadyError } from '../../machines/queries'
 import { startupRetryCode } from '../../execution/startup-retry'
 
@@ -577,6 +577,41 @@ test('setup failure preserves retry semantics without inherited physical cooldow
       async () => 'stale'
     )
   ).toBe('recovered')
+})
+
+test('a setup that keeps failing waits longer each time, also after a capacity wait', async () => {
+  const id = randomUUID()
+  const setupFailure = new VmPostProvisionSetupError(new Error('synthetic asset failure'))
+  const noCapacity = Object.assign(new Error('no slot'), { name: 'HostCapacityUnavailableError', result: {} })
+  const outcomes: { count: number; delay: number }[] = []
+  for (const failure of [setupFailure, setupFailure, setupFailure, noCapacity, setupFailure]) {
+    await expect(
+      coalesceVmProvision(
+        id,
+        async () => {
+          throw failure
+        },
+        async () => ''
+      )
+    ).rejects.toBe(failure)
+    const [row] = await db.select().from(attempts).where(eq(attempts.sandboxId, id)).orderBy(desc(attempts.id)).limit(1)
+    outcomes.push({
+      count: row!.failureCount,
+      delay: Math.round((row!.retryAt!.getTime() - row!.completedAt!.getTime()) / 1_000),
+    })
+    // Let the cooldown pass.
+    await db
+      .update(attempts)
+      .set({ retryAt: new Date(0) })
+      .where(eq(attempts.id, row!.id))
+  }
+  expect(outcomes).toEqual([
+    { count: 0, delay: 0 },
+    { count: 1, delay: 30 },
+    { count: 2, delay: 60 },
+    { count: 2, delay: 0 },
+    { count: 3, delay: 120 },
+  ])
 })
 
 test('interrupted replay before expiry is retryable rather than a cause-less terminal error', async () => {
