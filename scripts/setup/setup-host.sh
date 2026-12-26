@@ -1254,7 +1254,7 @@ phase_database() {
       "${DB_IMAGE}" >/dev/null
   fi
   retry_until 120 2 'postgres stably ready' pg_stably_ready ||
-    die "postgres did not become ready — see 'docker logs ${DB_CONTAINER}'. If it reports data of another PostgreSQL version, remove only the container (docker rm -f ${DB_CONTAINER}), keep the volume ${DB_VOLUME}, and run this again; see docs/upgrade/postgres-major-version.md"
+    die "postgres did not become ready — see 'docker logs ${DB_CONTAINER}'. If it reports data of another PostgreSQL version, remove only the container (docker rm -f ${DB_CONTAINER}), keep the volume ${DB_VOLUME}, and run this again; see https://github.com/ficushq/ficus/blob/main/docs/upgrade/postgres-major-version.md"
   if ! as_root docker exec "${DB_CONTAINER}" psql -U postgres -tAc "SELECT 1 FROM pg_database WHERE datname='${DB_NAME}'" | grep -q 1; then
     log_info "creating database '${DB_NAME}'"
     as_root docker exec "${DB_CONTAINER}" createdb -U postgres "${DB_NAME}"

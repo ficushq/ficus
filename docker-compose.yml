@@ -24,12 +24,17 @@ services:
       - -euc
       - |
         cd /volume
+        major=$${PG_MAJOR:-}
         for file in PG_VERSION data/PG_VERSION */docker/PG_VERSION; do
           [ -s "$$file" ] || continue
+          if [ -z "$$major" ]; then
+            echo "The volume holds PostgreSQL $$(cat "$$file") data, but this image does not report its version (PG_MAJOR), so PostgreSQL was not started." >&2
+            exit 1
+          fi
           # Data of an older layout beside the current directory is a leftover.
-          case "$$file" in */docker/*) ;; *) [ ! -s "$$PG_MAJOR/docker/PG_VERSION" ] || continue ;; esac
-          [ "$$file" != "$$PG_MAJOR/docker/PG_VERSION" ] || continue
-          echo "This image runs PostgreSQL $$PG_MAJOR, but the volume holds PostgreSQL $$(cat "$$file") data in $$(dirname "$$file")." >&2
+          case "$$file" in */docker/*) ;; *) [ ! -s "$$major/docker/PG_VERSION" ] || continue ;; esac
+          [ "$$file" != "$$major/docker/PG_VERSION" ] || continue
+          echo "This image runs PostgreSQL $$major, but the volume holds PostgreSQL $$(cat "$$file") data in $$(dirname "$$file")." >&2
           echo "PostgreSQL was not started and the data is unchanged. Do not delete the volume." >&2
           echo "See docs/upgrade/postgres-major-version.md" >&2
           exit 1

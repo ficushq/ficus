@@ -586,7 +586,7 @@ done') || die "cannot check which PostgreSQL version the volume ${volume} holds,
     fi
   done <<<"${databases}"
   [[ ${current} -eq 1 && ${other} -eq 0 ]] ||
-    die "the docker volume ${volume} holds ${found}, and Ficus cannot tell which one to start. Nothing was started or changed. Do not delete the volume; see docs/upgrade/postgres-major-version.md"
+    die "the docker volume ${volume} holds ${found}, and Ficus cannot tell which one to start. Nothing was started or changed. Do not delete the volume; see https://github.com/ficushq/ficus/blob/main/docs/upgrade/postgres-major-version.md"
 }
 
 # ------------------------------------------------ host layout (phase 5)

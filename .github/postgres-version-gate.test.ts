@@ -19,6 +19,8 @@ const IMAGE_COPIES: Record<string, number> = {
   'docs/wiki/setup.md': 3,
 }
 
+const EXPLAIN_MOVING_TAG = ['.github/postgres-version-gate.test.ts', 'docs/upgrade/postgres-major-version.md']
+
 export function imageTags(source: string): string[] {
   return [...source.matchAll(/paradedb\/paradedb(?::([\w.-]+)|@\S+)?/g)].map((match) => match[1] ?? '')
 }
@@ -57,8 +59,8 @@ describe('PostgreSQL version pin', () => {
       .toString()
       .trim()
       .split('\n')
-      // History records what was run then, and this test names the bad tag.
-      .filter((file) => !file.startsWith('docs/history/') && file !== '.github/postgres-version-gate.test.ts')
+      // History records what was run then; the other two explain the moving tag.
+      .filter((file) => !file.startsWith('docs/history/') && !EXPLAIN_MOVING_TAG.includes(file))
       .filter((file) => imageTags(read(file)).some((tag) => tag === 'latest'))
     expect(floating).toEqual([])
     expect(imageTags('image: paradedb/paradedb:latest\n')).toEqual(['latest'])

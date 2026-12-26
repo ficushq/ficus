@@ -142,7 +142,7 @@ export async function containerVolumeName(runner: Runner, container: string, fal
   }
 }
 
-const VERSIONS_DOC = 'docs/upgrade/postgres-major-version.md'
+const VERSIONS_DOC = 'https://github.com/ficushq/ficus/blob/main/docs/upgrade/postgres-major-version.md'
 
 /**
  * Lists the databases in a volume, one `<directory> <major>` per line. Since
