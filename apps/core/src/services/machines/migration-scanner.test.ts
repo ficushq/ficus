@@ -51,8 +51,8 @@ describe('migration scanner', () => {
   it('builds a fixed-root NUL-safe privileged scan with no filename interpolation', () => {
     const command = buildMigrationScanCommand('/home/box_0123456789ab', 'box_0123456789ab')
     expect(command).toContain('for root in workspace .private')
-    expect(command).toContain('-print0')
-    expect(command).toContain('sha256sum -- "$path"')
+    expect(command).toContain('-execdir')
+    expect(command).toContain('iflag=nofollow')
     expect(command).toContain('base64 -w0')
     expect(command).not.toContain('/home/box_0123456789ab/workspace/*')
   })

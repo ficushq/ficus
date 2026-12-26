@@ -44,7 +44,8 @@ function fixture(namespace: 'squad' | 'agent' = 'squad') {
   }
   const localize = (command: string, dir: string) =>
     command
-      .replace(/^sudo /, '')
+      // This test runs as one ordinary user, so there is no user to switch to.
+      .replace(/^sudo (?:timeout \S+ \S+ runuser -u \S+ -- )?/, '')
       .replaceAll(home, dir)
       .replaceAll(user, userInfo().username)
   const runner: SshRunner = {
@@ -66,7 +67,9 @@ function fixture(namespace: 'squad' | 'agent' = 'squad') {
     const archive = join(root, 'state.tar.gz')
     expect(run(`tar czf '${archive}' -C '${source}' workspace .private`).exitCode).toBe(0)
     expect(
-      run(`SUDO=(); staging='${staging}'; tar_codec_flag() { printf '%s' '-z'; }; ${line} < '${archive}'`).exitCode
+      run(
+        `run_as_box() { "$@"; }; staging='${staging}'; tar_codec_flag() { printf '%s' '-z'; }; ${line} < '${archive}'`
+      ).exitCode
     ).toBe(0)
   }
   return { root, source, staging, final, sandboxId, runner, scan, restore, run, machine: {} as Machine }

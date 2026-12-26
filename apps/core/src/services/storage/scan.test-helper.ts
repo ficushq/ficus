@@ -22,7 +22,8 @@ export function localRunner(root: string): SshRunner & { commands: string[] } {
       const local = command
         .replace('sudo -n ', '')
         .replace('ionice -c 3 ', '')
-        .replace('df -B1 --output=used,size /home', `df -B1 --output=used,size ${root}`)
+        // `/home` is where the measured directories live: df reads it, and each one is located below it.
+        .replaceAll('/home', `${root}/home`)
       const stdin = String(opts?.stdin ?? '')
         .split('\0')
         .map((path) => (path ? `${root}${path}` : path))
@@ -78,7 +79,7 @@ export function fakeRemote(dirs: Map<string, number>, options: FakeRemoteOptions
       const paths = String(opts?.stdin ?? '')
         .split('\0')
         .slice(0, -1)
-      const kind = command.includes('find "$1"') ? 'list' : command.includes('du -x -s ') ? 'total' : 'measure'
+      const kind = command.includes('find . ') ? 'list' : command.includes('du -x -s ') ? 'total' : 'measure'
       calls.push({ kind, paths, command })
       if (failure) return failure()
       let out = `Used 1B-blocks\n${options.used ?? 1000} ${options.size ?? 2000}\n\0`
@@ -88,12 +89,12 @@ export function fakeRemote(dirs: Map<string, number>, options: FakeRemoteOptions
           : options.budget
       let timedOut = false
       const maxDepth = Number(/--max-depth=(\d+)/.exec(command)?.[1] ?? 0)
-      const visit = (path: string, depth: number): boolean => {
-        for (const child of children(path)) if (!visit(child, depth + 1)) return false
+      const visit = (path: string, depth: number, base: string): boolean => {
+        for (const child of children(path)) if (!visit(child, depth + 1, base)) return false
         budget -= options.cost?.get(path) ?? 1
         if (budget < 0) return false
         const size = kind === 'total' ? (options.totals?.get(path) ?? total(path)) : total(path)
-        if (depth <= maxDepth) out += `${size}\t${path}\0`
+        if (depth <= maxDepth) out += `${size}\t.${path.slice(base.length)}\0`
         return true
       }
       for (const path of paths) {
@@ -102,7 +103,7 @@ export function fakeRemote(dirs: Map<string, number>, options: FakeRemoteOptions
           continue
         }
         if (kind !== 'list') {
-          if (!visit(path, 0)) {
+          if (!visit(path, 0, path)) {
             timedOut = true
             break
           }

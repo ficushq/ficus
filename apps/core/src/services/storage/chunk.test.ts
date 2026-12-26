@@ -31,9 +31,10 @@ const HOSTILE = [
 describe('chunk protocol', () => {
   test('commands are fixed templates: paths only ever travel on stdin', () => {
     expect(measureCommand(3)).toContain(
-      'sudo -n timeout -k 5s 20s nice -n 19 ionice -c 3 xargs -0 -r -n 1 sh -c \'du -x -B1 --null --max-depth=3 -- "$1"'
+      'sudo -n timeout -k 5s 20s nice -n 19 ionice -c 3 xargs -0 -r -n 1 sh -c \'cd -P -- "$1"'
     )
-    expect(LIST_COMMAND).toContain('find "$1" -maxdepth 1 -printf')
+    expect(measureCommand(3)).toContain('&& du -x -B1 --null --max-depth=3 . 2>/dev/null;')
+    expect(LIST_COMMAND).toContain('&& find . -maxdepth 1 -printf')
     expect(() => measureCommand(-1)).toThrow()
     expect(() => measureCommand(1.5)).toThrow()
     expect(chunkInput([HOME, `${HOME}/${HOSTILE[0]}`])).toBe(`${HOME}\0${HOME}/${HOSTILE[0]}\0`)
@@ -48,12 +49,14 @@ describe('chunk protocol', () => {
     expect(TOTAL_COMMAND).toBe(
       "export LC_ALL=C; df -B1 --output=used,size /home; printf '\\0'; " +
         'sudo -n timeout -k 5s 180s nice -n 19 ionice -c 3 xargs -0 -r -n 1 sh -c ' +
-        '\'du -x -s -B1 --null -- "$1" 2>/dev/null; printf "#%s\\0" "$?"\' sh'
+        '\'cd -P -- "$1" 2>/dev/null && here="$(/bin/pwd -P; echo x)" && ' +
+        '[ "${here%?x}" = "$(cd -P /home && /bin/pwd -P)${1#/home}" ] && ' +
+        'du -x -s -B1 --null . 2>/dev/null; printf "#%s\\0" "$?"\' sh'
     )
   })
 
   test('total-only output parses to one exact total per path, and a timeout leaves the path incomplete', () => {
-    const output = parseChunkOutput(`Used 1B-blocks\n10 20\n\0${20 * 1024 ** 3}\t${HOME}\0#0\0`, 1)
+    const output = parseChunkOutput(`Used 1B-blocks\n10 20\n\0${20 * 1024 ** 3}\t.\0#0\0`, 1)
     expect(output.paths[0]).toMatchObject({ complete: true, exitCode: 0 })
     expect([...parseDuRecords(output.paths[0]!.records, HOME)]).toEqual([[HOME, 20 * 1024 ** 3]])
     expect(parseChunkOutput('Used 1B-blocks\n10 20\n\0', 1).paths[0]).toMatchObject({ complete: false })
@@ -80,14 +83,15 @@ describe('chunk protocol', () => {
   test('du records outside the measured path, malformed, or escaping are ignored', () => {
     const entries = parseDuRecords(
       [
-        `12\t${HOME}/project with\ttab\nand newline`,
-        `0\t${HOME}/empty`,
-        `-1\t${HOME}/negative`,
-        `99999999999999999999999\t${HOME}/overflow`,
+        '12\t./project with\ttab\nand newline',
+        '0\t./empty',
+        '-1\t./negative',
+        '99999999999999999999999\t./overflow',
         '10\t/etc/secret',
-        `1\t${HOME}/../outside`,
-        `5\t${HOME}x/neighbour`,
-        `20\t${HOME}`,
+        `10\t${HOME}/absolute`,
+        '1\t./../outside',
+        '5\t.hidden',
+        '20\t.',
       ],
       HOME
     )
@@ -136,7 +140,9 @@ describe('real command templates on a local tree', () => {
     const measured = await runner.run(machine, measureCommand(2), { stdin: chunkInput([HOME, `${HOME}/missing`]) })
     const output = parseChunkOutput(measured.stdout, 2)
     expect(output.paths[0]!.complete).toBe(true)
-    expect(output.paths[1]).toMatchObject({ complete: true, exitCode: 1 })
+    // A path that is gone fails with the status of the shell's cd: 1 in bash, 2 in dash.
+    expect(output.paths[1]).toMatchObject({ complete: true, records: [] })
+    expect(output.paths[1]!.exitCode).toBeGreaterThan(0)
     const entries = parseDuRecords(output.paths[0]!.records, HOME)
     for (const name of HOSTILE) expect(entries.has(`${HOME}/${name}/inner`)).toBe(true)
     // The hardlink is counted once; the symlink to / is not followed.
@@ -157,6 +163,27 @@ describe('real command templates on a local tree', () => {
     for (const command of runner.commands) for (const name of HOSTILE) expect(command).not.toContain(name)
     for (const file of ['pwned', 'pwned2', 'pwned3'])
       expect(existsSync(join(root, file)) || existsSync(join(process.cwd(), file))).toBe(false)
+  })
+
+  test('a path that now leads somewhere else is reported unreadable, never measured or listed', async () => {
+    const tree = mkdtempSync(join(tmpdir(), 'storage-moved-'))
+    try {
+      const other = '/home/box_cccccccccccc'
+      mkdirSync(join(tree, other, 'x/private-name'), { recursive: true })
+      mkdirSync(join(tree, HOME), { recursive: true })
+      // The scanner queued ~/a/x while `a` was a directory.
+      symlinkSync(join(tree, other), join(tree, HOME, 'a'))
+      const runner = localRunner(tree)
+      for (const command of [measureCommand(2), TOTAL_COMMAND, LIST_COMMAND]) {
+        const result = await runner.run({} as Machine, command, { stdin: chunkInput([`${HOME}/a/x`, HOME]) })
+        const output = parseChunkOutput(result.stdout, 2)
+        expect(output.paths[0]).toEqual({ complete: true, exitCode: 1, records: [] })
+        expect(output.paths[1]).toMatchObject({ complete: true, exitCode: 0 })
+        expect(result.stdout).not.toContain('private-name')
+      }
+    } finally {
+      rmSync(tree, { recursive: true, force: true })
+    }
   })
 
   test('one total-only du counts a file hard-linked into several folders once', async () => {
@@ -180,7 +207,9 @@ describe('real command templates on a local tree', () => {
       const result = await runner.run({} as Machine, TOTAL_COMMAND, { stdin: chunkInput([home, `${home}/gone`]) })
       const output = parseChunkOutput(result.stdout, 2)
       expect(output.paths[0]).toMatchObject({ complete: true, exitCode: 0 })
-      expect(output.paths[1]).toMatchObject({ complete: true, exitCode: 1 })
+      // A path that is gone fails with the status of the shell's cd: 1 in bash, 2 in dash.
+      expect(output.paths[1]).toMatchObject({ complete: true, records: [] })
+      expect(output.paths[1]!.exitCode).toBeGreaterThan(0)
       const entries = parseDuRecords(output.paths[0]!.records, home)
       // Only the home's total: no breakdown.
       expect([...entries.keys()]).toEqual([home])

@@ -105,6 +105,45 @@ describe('machine layout automatic-bootstrap preflight', () => {
       expect((await f.run()).stdout).toBe(required)
     }
   })
+  it('takes root record of the current layout over anything a box keeps in its home', async () => {
+    const proof = 'var/lib/ficus/box-tmp/box_fixture/layout'
+    for (const home of [
+      'home/box_fixture/.tau/server.env',
+      'home/box_fixture/.config/systemd/user/tau-sandbox-server.service',
+      'home/box_fixture/no-dot-ficus-and-no-unit',
+    ]) {
+      const f = fixture()
+      f.put('opt/ficus/prebaked')
+      f.put(home)
+      expect((await f.run()).stdout).toBe(required)
+      f.put(proof, 'ficus\n')
+      expect(await f.run()).toEqual({ exitCode: 0, stdout: ready, stderr: '' })
+    }
+  })
+  it('still refuses a machine that was not migrated, whatever some boxes have a record of', async () => {
+    for (const oldPath of [
+      'opt/tau/server/server.js',
+      'etc/systemd/system/tau-browser.service',
+      'etc/systemd/system/tau-box-box_fixture.service',
+      'var/backups/ficus-host-migrate/machine-pending/STEPS',
+      // Another box, without a record.
+      'home/box_other/.tau/server.env',
+    ]) {
+      const f = fixture()
+      f.put('opt/ficus/prebaked')
+      f.put('home/box_fixture/.ficus/server.env')
+      f.put('var/lib/ficus/box-tmp/box_fixture/layout', 'ficus\n')
+      f.put(oldPath)
+      expect((await f.run()).stdout).toBe(required)
+    }
+  })
+  it('does not take a link for the record', async () => {
+    const f = fixture()
+    f.put('home/box_fixture/.tau/server.env')
+    f.put('var/lib/ficus/box-tmp/box_fixture/other', 'ficus\n')
+    symlinkSync('other', join(f.root, 'var/lib/ficus/box-tmp/box_fixture/layout'))
+    expect((await f.run()).stdout).toBe(required)
+  })
   it('allows old-name compatibility symlinks while canonical files remain real', async () => {
     const f = fixture()
     f.put('opt/ficus/prebaked')

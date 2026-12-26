@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, open, readFile, rename, lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { getHomeDir } from '../../lib/utils/home'
-import { boxUnitControl, boxHomeForUser } from './box-paths'
+import { boxUnitControl, boxHomeForUser, boxUserShell } from './box-paths'
 import type { Machine, MachineBox } from './queries'
 import type { SshRunner } from './ssh'
 import {
@@ -22,13 +22,17 @@ function remote(script: string): string {
 }
 export function readReprovisionEnvCommand(box: MachineBox): string {
   const home = boxHomeForUser(box.unixUser)
-  return remote(`home=${q(home)}
+  // As the box user: the checks refuse an unexpected layout, and a path that
+  // changes after them still only reaches what the box itself can read.
+  const program = `set -eu
+home=$1
 [ ! -L "$home" ] && [ "$(realpath -e "$home")" = "$home" ]
 [ ! -L "$home/.ficus" ]
-file=${q(`${home}/.ficus/server.env`)}
+file="$home/.ficus/server.env"
 [ -f "$file" ] && [ ! -L "$file" ]
 [ "$(realpath -e "$file")" = "$home/.ficus/server.env" ]
-cat -- "$file"`)
+cat -- "$file"`
+  return remote(boxUserShell(box.unixUser, program, [home]))
 }
 
 function runtimePreamble(box: MachineBox): string {
@@ -47,7 +51,7 @@ stem=\${unit%.service}
 socket=$stem.socket
 proxy=$stem-proxy.service
 # The box manager without a logind session (see boxUserSystemctl in box-paths).
-userctl() { systemctl start "user@$uid.service" && runuser -u "$u" -- env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user "$@"; }
+userctl() { systemctl start "user@$uid.service" && timeout --kill-after=5s 60s runuser -u "$u" -- env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user "$@"; }
 boxctl() { if [ "$mode" = system ]; then systemctl "$@"; else userctl "$@"; fi; }
 active() {
   local value controller=$1 target=$2
@@ -119,16 +123,26 @@ home=${q(home)}
 base=${q(base)}
 uid=$(id -u "$u")
 owner=${ctl.mode === 'system' ? '0' : '$uid'}
-[ ! -L "$home/.ficus" ] && [ -d "$home/.ficus" ]
-[ ! -L "$home/.ficus/server.env" ] && [ -f "$home/.ficus/server.env" ]
-[ "$(stat -c '%u:%a' "$home/.ficus/server.env")" = "$uid:600" ]
+# Everything in the home is read as the box user (see boxUserShell).
+asbox() { timeout --kill-after=5s 30s runuser -u "$u" -- "$@" </dev/null; }
+asbox bash -c 'set -eu
+[ ! -L "$1/.ficus" ] && [ -d "$1/.ficus" ]
+[ ! -L "$1/.ficus/server.env" ] && [ -f "$1/.ficus/server.env" ]
+[ "$(stat -c "%u:%a" "$1/.ficus/server.env")" = "$2:600" ]' verify "$home" "$uid"
 for name in ${[ctl.unit, ctl.socket, ctl.proxy].map(q).join(' ')}; do
-  [ -f "$base/$name" ] && [ ! -L "$base/$name" ]
-  [ "$(stat -c '%u:%a' "$base/$name")" = "$owner:644" ]
-  if grep -q '^Alias=' "$base/$name"; then exit 3; fi
+  asbox bash -c 'set -eu
+[ -f "$1" ] && [ ! -L "$1" ]
+[ "$(stat -c "%u:%a" "$1")" = "$2:644" ]
+if grep -q "^Alias=" "$1"; then exit 3; fi' verify "$base/$name" "$owner"
 done
-grep -Fq 'ExecStart=/opt/ficus/bin/bun /opt/ficus/server/server.js' "$base/${ctl.unit}"
-grep -Fq '/.ficus/server.env' "$base/${ctl.unit}"
+asbox grep -Fq 'ExecStart=/opt/ficus/bin/bun /opt/ficus/server/server.js' "$base/${ctl.unit}"
+${
+  ctl.mode === 'system'
+    ? `copy=${q(`/var/lib/ficus/box-tmp/${box.unixUser}/server.env`)}
+asbox grep -Fxq "EnvironmentFile=-$copy" "$base/${ctl.unit}"
+[ -f "$copy" ] && [ "$(stat -c '%u:%a' "$copy")" = 0:600 ]`
+    : `asbox grep -Fq '/.ficus/server.env' "$base/${ctl.unit}"`
+}
 token=${q(`/opt/ficus/browser-tokens/${box.unixUser}.token`)}
 gid=$(getent group ficus-browser | cut -d: -f3)
 [ -n "$gid" ] && [ -f "$token" ] && [ ! -L "$token" ]

@@ -73,7 +73,7 @@ function host(failRemove: { on: boolean }) {
           if (failRemove.on) throw new Error('ssh: connect to host timed out')
           return { exitCode: 0, stdout: '', stderr: '' }
         }
-        if (command.includes('box-provision.sh')) {
+        if (command.includes('box-provision.sh') && !command.includes('--write-server-env')) {
           effects.push(`provision@${machine.id}`)
           return { exitCode: 0, stdout: 'FICUS_BOX_UID=4321\n', stderr: '' }
         }
@@ -283,7 +283,7 @@ function sessionsHost(sessionsRemain: { on: boolean }) {
           effects.push(`pullArchive@${machine.id}`)
           return { exitCode: 0, stdout: Buffer.from('archive').toString('base64'), stderr: '' }
         }
-        if (command.includes('box-provision.sh')) {
+        if (command.includes('box-provision.sh') && !command.includes('--write-server-env')) {
           effects.push(`provision@${machine.id}`)
           return { exitCode: 0, stdout: 'FICUS_BOX_UID=4321\n', stderr: '' }
         }

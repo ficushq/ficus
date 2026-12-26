@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { boxHomeForUser, boxUnixUser } from './box-paths'
+import { boxHomeForUser, boxUnixUser, boxUserShell } from './box-paths'
 import type { Machine } from './queries'
 import type { SshRunner } from './ssh'
 
@@ -32,8 +32,10 @@ export async function prepareMigrationSource(
   // home/user come exclusively from the canonical, hashed box identity helpers.
   // Validate both settings roots before changing either. Do not follow links or
   // recursively remove a conflicting user directory named like a managed file.
-  const command = `sudo bash -c 'set -euo pipefail
-home="$1"; user="$2"; refresh="$3"
+  // Everything runs as the box user, so a path that changes after its check can
+  // only ever lead to a file the box could have changed itself.
+  const program = `set -euo pipefail
+home="$1"; refresh="$2"
 for root in "$home/workspace" "$home/.private"; do
   [ ! -L "$root" ] || exit 40
   if [ -e "$root" ]; then
@@ -46,19 +48,19 @@ done
 if [ "$refresh" = 1 ]; then
   [ -d "$home/workspace" ] || exit 41
   dot="$home/workspace/.ficus"
-  if [ ! -e "$dot" ]; then install -d -m 0755 -o "$user" -g "$user" -- "$dot"; fi
+  if [ ! -e "$dot" ]; then install -d -m 0755 -- "$dot"; fi
+  if [ -d "$dot/.env" ] && [ ! -L "$dot/.env" ]; then exit 43; fi
   temporary="$(mktemp "$dot/.env.migrate-XXXXXX")"
   cleanup() { rm -f -- "$temporary"; }
   trap cleanup EXIT
   cat > "$temporary"
   chmod 0600 "$temporary"
-  chown "$user:$user" "$temporary"
   mv -T -- "$temporary" "$dot/.env"
 fi
 if [ -d "$home/.private/.ficus" ]; then
   rm -f -- "$home/.private/.ficus/agent-secrets.env"
-fi
-' -- '${home}' '${user}' '${squadId ? '1' : '0'}'`
+fi`
+  const command = boxUserShell(user, program, [home, squadId ? '1' : '0'], 25)
   const result = await runner.run(machine, command, { stdin: content, timeoutMs: 30_000 })
   // Never include remote output or generated content in an error/status payload.
   if (result.exitCode !== 0) {

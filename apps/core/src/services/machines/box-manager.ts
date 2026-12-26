@@ -39,7 +39,7 @@ import { BOX_LOCK_TIMEOUT_EXIT_CODE, BoxLockTimeoutError } from './box-lock-time
 import { BOX_SESSIONS_REMAIN_EXIT_CODE, BoxSessionsRemainError } from './box-sessions-remain'
 import { BOX_HOST_MEMORY_PRESSURE_EXIT_CODE, BoxHostMemoryPressureError } from './box-host-memory-pressure'
 import { buildScratchFileCommand } from './provision-scratch'
-import { buildPushFileCommand, defaultSshRunner, defaultSshStreamer } from './ssh'
+import { buildPushFileCommand, defaultSshRunner, defaultSshStreamer, SshTimeoutError } from './ssh'
 import type { SshRunner, SshStreamer } from './ssh'
 import { machineTunnels } from './tunnel-manager'
 import {
@@ -94,14 +94,15 @@ const log = createLogger('box-manager')
  *      restart/health) falls through to step 6.
  *   6. ensureMachineArtifacts (box-provision.sh + server bundle + Ficus cli,
  *      all required) → bindMachineBox → stamp `ensuring` → box-provision.sh
- *      → push server.env (0600 + chown to the box user) → restart the unit →
+ *      → send server.env (box-provision.sh --write-server-env) → restart the unit →
  *      tunnel forward → poll /healthz → mark the box row `ready` (stamping
  *      `provisionedSpecHash` with the fresh provisioning marker)
  *
  * ## secrets contract
  * `server.env` is a systemd EnvironmentFile of `KEY=value` lines that carries
- * the box's credentials. It is pushed with an explicit `0600` mode and chowned
- * to the box user (install runs as root; the box user must be able to read it).
+ * the box's credentials. It travels on stdin, never in argv, and
+ * `box-provision.sh --write-server-env` stores it 0600 as the box user: root
+ * never writes by path into a directory the box user controls.
  * Every value is validated to contain no newline and every key to match a strict
  * charset, so a hostile value can never inject additional unit/env directives —
  * the same injection class the slice-1 `--port` guard closes in box-provision.sh.
@@ -498,6 +499,8 @@ const BROWSER_TOKENS_DIR = `${MACHINE_ROOT}/browser-tokens`
  *  Bounds ONLY that one SSH run (see {@link installBoxOnMachine}); it does NOT
  *  wrap the later /healthz poll, whose own budget is {@link resolveBoxHealthBudgetMs}. */
 const BOX_PROVISION_RUN_TIMEOUT_MS = 5 * 60_000
+/** The `--write-server-env` run: a few small files, plus a bounded wait for the box lock. */
+const BOX_ENV_WRITE_TIMEOUT_MS = 2 * 60_000
 
 /**
  * How long a FRESH box (just provisioned/started) may take to first answer
@@ -1229,7 +1232,7 @@ export interface InstallBoxOpts {
 /**
  * Provision a box user on an EXPLICIT machine and push its server.env — the
  * box-provision.sh run (user + linger + unit [+ rootless docker]) followed by
- * the 0600 env push. Deliberately does NOT start the unit: box-provision.sh
+ * its `--write-server-env` run. Deliberately does NOT start the unit: box-provision.sh
  * defers the first activation to {@link startBoxAndAwaitHealth}'s restart so a
  * unit never boots before its fail-closed env lands — and so a migrate can
  * restore `~/.private` BETWEEN install and first start (a running box user
@@ -1328,18 +1331,20 @@ export async function installBoxOnMachine(opts: InstallBoxOpts, deps: BoxManager
     throw new Error(`box-provision did not report FICUS_BOX_UID for ${sandboxId}; cannot derive rootless DOCKER_HOST`)
   }
 
-  // Push server.env: 0600 (secret-bearing) + chown to the box user. `install`
-  // runs as root, so it lands root-owned 0600; the chown hands read to the box
-  // user without widening the mode.
+  // Send server.env on stdin. The script writes it 0600 as the box user (and, for
+  // a system unit, a root-only copy for PID1): the box controls ~/.ficus, so root
+  // must not create or chown a file there by path.
   const envContent = buildServerEnvContent({
     ...opts.env,
     ...derivedBoxEnv(port, role, home, authToken, uid ?? undefined),
   })
-  const envPath = `${boxDotDir(home)}/server.env`
-  // Reuse ssh.ts's push-file builder (0600, single-quoted path) and append the
-  // chown that hands read to the box user. `install` runs as root under sudo.
-  const envCmd = `sudo ${buildPushFileCommand(envPath, '0600')} && sudo chown ${unixUser}:${unixUser} ${shellQuote(envPath)}`
-  const envRes = await runner.run(machine, envCmd, { stdin: envContent })
+  const envCmd =
+    `sudo bash ${BOX_PROVISION_PATH} --unix-user ${shellQuote(unixUser)} --unit-mode ${unitMode} ` +
+    `--write-server-env ${boxProvisionLockArgs(BOX_ENV_WRITE_TIMEOUT_MS)}`
+  const envRes = await runner.run(machine, envCmd, { stdin: envContent, timeoutMs: BOX_ENV_WRITE_TIMEOUT_MS })
+  if (envRes.exitCode === BOX_LOCK_TIMEOUT_EXIT_CODE) {
+    throw new BoxLockTimeoutError(sandboxId, machine.name, envRes.stderr)
+  }
   if (envRes.exitCode !== 0) {
     throw new Error(`server.env push failed for ${sandboxId} (exit ${envRes.exitCode}): ${envRes.stderr.trim()}`)
   }
@@ -1460,17 +1465,30 @@ export async function startBoxAndAwaitHealth(
       (opts.activationSocketHeld ? `${ctl.systemctl} restart ${u.unit} && ` : '') +
       `if ! ${enableAndStart(u)}; then ${socketStartFailureReport(ctl, u.socket, unixUser, port)}; fi && ` +
       (opts.activationSocketHeld ? '' : `${ctl.systemctl} restart ${u.unit} && `) +
-      `enabled=$(${ctl.systemctl} show -p UnitFileState --value ${u.socket}) && [ "$enabled" = enabled ] && ` +
-      `active=$(${ctl.systemctl} show -p ActiveState --value ${u.socket}) && [ "$active" = active ] )`
+      `enabled=$(${ctl.systemctl} show -p UnitFileState --value ${u.socket}) && ` +
+      `active=$(${ctl.systemctl} show -p ActiveState --value ${u.socket}) && ` +
+      `{ [ "$enabled/$active" = enabled/active ] || ` +
+      `{ echo "${u.socket} is '$enabled' and '$active', expected enabled and active" >&2; false; }; } )`
   )
   const timeoutMs = opts.timeoutMs ?? DEFAULT_BOX_SSH_TIMEOUT_MS
-  const restartRes = await runner.run(machine, withBoxHostLock(unixUser, restartCmd, timeoutMs), { timeoutMs })
+  const restartRes = await runner
+    .run(machine, withBoxHostLock(unixUser, restartCmd, timeoutMs), { timeoutMs })
+    .catch((error: unknown) => {
+      if (!(error instanceof SshTimeoutError)) throw error
+      // Same class, so that the start is still retried; the runner's own
+      // message names neither the box nor what it was waiting for.
+      throw new SshTimeoutError(
+        `starting ${ctl.unit} of box ${sandboxId} (${unixUser}) did not finish: ${error.message}`,
+        error.timeoutMs
+      )
+    })
   if (restartRes.exitCode === BOX_PORT_BUSY_EXIT_CODE) {
     throw new BoxPortBusyError(sandboxId, machine.name, port, restartRes.stderr, 'resume')
   }
   if (restartRes.exitCode !== 0) {
     throw new Error(
-      `sandbox-server restart failed for ${sandboxId} (exit ${restartRes.exitCode}): ${restartRes.stderr.trim()}`
+      `sandbox-server restart failed for ${sandboxId} (exit ${restartRes.exitCode}): ` +
+        `${ctl.unit} of ${unixUser}: ${restartRes.stderr.trim() || 'no message from systemd'}`
     )
   }
 
@@ -2350,9 +2368,9 @@ export async function pullPrivateArchive(
  * primitive builds on. Reads the core-side tar at `archivePath` (a
  * `.../private.tar.gz` the pull wrote), streams its bytes into a private
  * root-owned directory on the machine and, in the same command, runs
- * `box-provision.sh --restore`, which
- * extracts it into the box HOME (the tar's top member is `.private`) and
- * re-owns/locks the tree (box user, 0700). Idempotent: re-restoring simply
+ * `box-provision.sh --restore`, which extracts it into the box HOME as the box
+ * user (the tar's top member is `.private`) and locks the tree (0700).
+ * Idempotent: re-restoring simply
  * overwrites.
  *
  * An ABSENT or empty archive file is a successful NO-OP (no push, no error) —
@@ -2555,9 +2573,9 @@ export function buildArchiveStreamCommand(home: string, dirs: string[], codec: A
 
 /**
  * DESTINATION-side command: extract the streamed tar from stdin into the box
- * HOME and re-own/lock the restored trees, via box-provision.sh's
+ * HOME as the box user and lock the restored trees, via box-provision.sh's
  * `--restore-stream` mode — the streaming sibling of `--restore`, sharing that
- * script's ownership logic (box user, ~/workspace 0755, private trees 0700) so
+ * script's mode logic (~/workspace 0755, private trees 0700) so
  * a streamed restore ends in exactly the state a file restore does.
  *
  * This restore-only caller intentionally omits `--port`: restore-stream neither
@@ -2889,7 +2907,7 @@ export interface StreamBoxStateArchiveOpts {
   source: { machine: Machine; home: string }
   dest: { machine: Machine; unixUser: string; stagingId?: string }
   /** Role-derived (see {@link durableStateDirsForRole}) — the SAME set is tar'd on
-   *  the source and re-owned on the destination. */
+   *  the source and locked on the destination. */
   stateDirs: string[]
   codec: ArchiveCodec
   timeoutMs?: number
@@ -3406,6 +3424,12 @@ export async function stopBox(sandboxId: string, deps: BoxManagerDeps = {}): Pro
       timeoutMs: DEFAULT_BOX_SSH_TIMEOUT_MS,
     })
     verified = result.exitCode === 0
+    if (!verified) {
+      log.warn(
+        `box ${box.sandboxId} (${box.unixUser}): could not confirm that ${ctl.allUnits} stopped ` +
+          `(exit ${result.exitCode}): ${result.stderr.trim() || 'no message from systemd'}`
+      )
+    }
     await tunnels.removeForward(machine, box.port)
   } catch (error) {
     // SSH/tunnel exceptions must not leave an old stopped row claiming proof.

@@ -218,7 +218,7 @@ A migrating squad box behaves like an agent box with two additions:
 - **Streamed transfer (no materialization anywhere).** The state is NOT pulled
   back to core. The source's `sudo tar c` is piped straight over SSH into the
   destination's `box-provision.sh --restore-stream`, which extracts from stdin
-  and re-owns/locks the members with the same helper `--restore` uses
+  as the box user and locks the members with the same helper `--restore` uses
   (`~/workspace` 0755, private trees 0700). Core's memory stays flat regardless
   of workspace size, and nothing is staged on core's disk or on either machine's
   (staging would need transient headroom equal to the workspace on both, and
