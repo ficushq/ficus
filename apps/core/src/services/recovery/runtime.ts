@@ -6,6 +6,7 @@ import {
   type ClassifiedToolDefinition,
   type ToolReplay,
 } from '../../tools/metadata'
+import { settleQueuedSlotClaim } from '../../tools/queued-slot-claim'
 import { recoveryInvocationKey, recoveryOperationKey } from './operation'
 import { ToolFeedbackError } from '../../tools/tool-feedback'
 import { ToolDeadlineError, toolStarted } from '../../tools/tool-deadline'
@@ -18,6 +19,7 @@ import {
   CREDENTIAL_INPUT_REFUSAL,
   HumanRequestRefusalError,
   RECOVERY_ATTEMPT_BUDGET,
+  SLOT_QUEUED_EXIT_CODE,
 } from '@ficus/shared'
 import {
   RECOVERY_ACCOUNTING_DEADLINE_MS,
@@ -272,7 +274,9 @@ export function wrapToolWithRecovery<T extends ToolDefinition>(
         return toolRecoveryContext.run(context, async () => {
           let result: Awaited<ReturnType<ToolDefinition['execute']>>
           try {
-            result = (await execute(...args)) as Awaited<ReturnType<ToolDefinition['execute']>>
+            result = settleQueuedSlotClaim(params, await execute(...args)) as Awaited<
+              ReturnType<ToolDefinition['execute']>
+            >
             if (
               (result as { isError?: boolean }).isError &&
               !Number.isInteger((result as { structuredContent?: { exit_code?: number } }).structuredContent?.exit_code)
@@ -342,7 +346,9 @@ export function wrapToolWithRecovery<T extends ToolDefinition>(
           // into an apparently failed operation that an agent might repeat.
           const outcome = result as { isError?: boolean; structuredContent?: { exit_code?: number } }
           const exitCode = outcome.structuredContent?.exit_code
-          if (!outcome.isError && (!Number.isInteger(exitCode) || exitCode === 0))
+          // A queued slot claim is an answer too (settleQueuedSlotClaim cleared its error).
+          const answered = !Number.isInteger(exitCode) || exitCode === 0 || exitCode === SLOT_QUEUED_EXIT_CODE
+          if (!outcome.isError && answered)
             await bounded('settling the recovery outcome', () =>
               accounting.settle(source, operation, `${source.executionId}:${toolCallId}:success`)
             ).catch((error) => log.error('Unable to settle confirmed recovery outcome', error))

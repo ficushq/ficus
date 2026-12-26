@@ -494,6 +494,8 @@ conflicts are typed feedback, not unexplained executor failures. Host deadlines
 keep the SDK's partial output and process-tree cleanup while carrying trusted
 timeout provenance. The executor's error-plus-127 frame remains a chargeable
 startup/process failure; a command that merely exits 127 is ordinary feedback.
+A queued `ficus slot claim` (exit code 75) is not an error at all: it settles the
+operation like a success (`tools/queued-slot-claim.ts`).
 No classification reads an error message to infer its cause.
 
 ### Scope continuity and accounting failures

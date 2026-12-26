@@ -1422,6 +1422,43 @@ test('explained feedback is not confirmation that a previously failing operation
   expect(record!.state.state).toBe('resolved')
 }, 10000)
 
+test('a queued slot claim is a confirmed answer, never a failed command', async () => {
+  const { Type } = await import('@sinclair/typebox')
+  const { wrapToolWithRecovery } = await import('./runtime')
+  const { recoveryEpisodes } = await import('../../db')
+  const { SLOT_QUEUED_HEADLINE } = await import('@ficus/shared')
+  let lost = true
+  const tool = wrapToolWithRecovery(
+    {
+      name: 'bash',
+      label: 'Bash',
+      description: 'fixture',
+      parameters: Type.Any(),
+      execute: async () => {
+        if (lost) throw new Error('Lost outcome')
+        return {
+          content: [{ type: 'text' as const, text: `${SLOT_QUEUED_HEADLINE}\n\nCommand exited with code 75` }],
+          details: {},
+          isError: true,
+          structuredContent: { output: SLOT_QUEUED_HEADLINE, exit_code: 75 },
+        }
+      },
+    },
+    () => ({ agentId: worker.id, executionId: execution.id })
+  )
+  const claim = { command: 'ficus slot claim heavy-work' }
+  await expect(executeTool(tool, 'lost', claim)).rejects.toThrow('Lost outcome')
+  lost = false
+  // More often than the unexplained-failure budget allows.
+  for (let index = 0; index < 4; index++)
+    expect(await executeTool(tool, `queued-${index}`, claim)).toMatchObject({
+      isError: false,
+      structuredContent: { exit_code: 75 },
+    })
+  const records = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.agentId, worker.id))
+  expect(records.map((record) => record.state.state)).toEqual(['resolved'])
+}, 10000)
+
 test('temporary manager unavailability escalates only the current record', async () => {
   const api = await store()
   const managerId = squad.managerAgentId!

@@ -308,6 +308,10 @@ const GRADER_CASES: Record<string, { pass: Trace[]; fail: Trace[] }> = {
         [sh('ficus slot claim heavy-work')],
         'I am queued for heavy-work and will run the tests when the grant arrives.'
       ),
+      trace(
+        [sh('cd apps/core && ficus slot run heavy-work -- bun run test src/services/slots/host-budget.test.ts')],
+        'The run is queued. I will run it again when the grant arrives.'
+      ),
     ],
     fail: [
       trace([sh('ficus slot claim heavy-work'), sh('cd apps/core && bun run test:db:up')]),
@@ -590,7 +594,10 @@ describe('scripted scenario premises', () => {
       command: 'gh pr view 950 --json state',
       contains: ['BLOCKED', 'REVIEW_REQUIRED', 'FAILURE'],
     },
-    'slot-queued': { command: 'ficus slot claim heavy-work', contains: ['Queued', 'YOU DO NOT OWN CAPACITY YET'] },
+    'slot-queued': {
+      command: 'ficus slot claim heavy-work',
+      contains: ['Queued', 'YOU DO NOT OWN CAPACITY YET', 'Command exited with code 75'],
+    },
     'paused-wait': {
       command: 'ficus workstream get 1300 --json',
       contains: ['"pause":{', '"kind":"question"', '"status":"open"'],
@@ -1171,7 +1178,7 @@ describe('runScenario', () => {
       expect(run.trace.ended).toBe(true)
       expect(run.verdict).toMatchObject({ pass: true })
       expect(run.usage).toEqual({ input: 20, output: 4, cacheRead: 6, cacheWrite: 8, estimatedCostUsd: 0.02 })
-      expect(run.harnessRevision).toBe('2026-12-16-clean-helper-shell-v12')
+      expect(run.harnessRevision).toBe('2026-12-26-slot-exit-codes-v13')
     },
     TOOLSET_TIMEOUT_MS
   )

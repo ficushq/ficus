@@ -151,6 +151,7 @@ ficus slot disable <key> [--squad <id>]
 ficus slot enable <key> [--squad <id>]
 ficus slot unregister <key> [--squad <id>]
 ficus slot claim <key> [--no-subscribe] [--squad <id>]
+ficus slot run <key> [--squad <id>] -- <command> [args...]
 ficus slot subscribe <key> [--squad <id>]
 ficus slot renew <claim-id>
 ficus slot release <claim-id>
@@ -210,6 +211,54 @@ never stopped. The holder is told what was stopped. See
 (`unavailable`, queueing nobody). `queued` is not ownership: wait for the grant
 before starting protected work.
 
+`claim` and `subscribe` exit 0 only when the protected work may start, so
+`ficus slot claim heavy-work && bun run build` stops at a queued claim:
+
+| Exit code | Outcome               | Meaning                                                                                                                      |
+| --------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| 0         | `granted`, `disabled` | The work may start: you hold the slot, or the pool is not enforced.                                                          |
+| 75        | `queued`              | Not an error. Nothing may start yet; a message wakes you at the grant. Do not claim again: you keep your place in the queue. |
+| 76        | `unavailable`         | `--no-subscribe` found no free capacity. You hold nothing and are not queued.                                                |
+| 1         | none                  | An error, including an outcome this CLI does not know.                                                                       |
+
+The codes are in `packages/shared/src/slot-exit-codes.ts`. They come from the
+CLI, by the `outcome` the server has always sent, so a new CLI behaves this way
+with an older server. A CLI from before December 2026 exits 0 for every outcome.
+The shell looks only at the last command of a pipe, so `ficus slot claim
+heavy-work | tail -1 && build` still runs the build.
+
+Core does not treat a queued claim as a failed tool call: the result keeps exit
+code 75 but is no error, so it does not count toward the recovery budget, failed
+tool call statistics or the "stuck" mood (`apps/core/src/tools/queued-slot-claim.ts`).
+
+`ficus slot run <key> -- <command>` claims, runs the command and releases in one
+step. It passes on the command's exit code.
+
+- **Queued:** the command is not started and the exit code is 75. Run the same
+  command again after the grant wake; it uses the claim you were granted. A
+  claim you already hold is used, and released at the end like any other.
+- **Disabled pool:** the command runs without a claim.
+- **While it runs** the claim is renewed at least once a minute. A server that
+  does not answer is not a loss: the command goes on and renewal is retried.
+- **Claim lost** (it expired, or something released it): the message `CLAIM LOST`
+  goes to stderr, the command and every process below it get SIGTERM, then
+  SIGKILL after 10 seconds, and the exit code is 76.
+- **Release:** when the command ends, when it could not start (exit code 126 or
+  127), and on SIGINT, SIGTERM or SIGHUP, which are passed to the command first.
+- **SIGKILL cannot be caught.** An agent's tool timeout kills everything this
+  way, so the claim then stays held until it is released by hand or expires. The
+  opening message gives the release command. Set the tool timeout longer than the
+  command needs, or stop it in time with
+  `timeout 50m ficus slot run heavy-work -- bun run build`.
+- **One command:** put several in `-- bash -c '...'`; what follows an unquoted
+  `&&` runs without the slot. You hold one claim per pool, so the first of two
+  parallel runs to finish releases it for both.
+- **Foreground only:** a process the command leaves in the background is not
+  covered once the claim is released.
+
+Its own messages go to stderr, starting with `[ficus slot run]`; stdout belongs
+to the command.
+
 Queued subscriptions are granted by the highest current priority among the
 agent's active work streams in the pool's squad (critical, high, normal, low),
 then FIFO within equal priorities. Both assigned agents and crew members count;
@@ -236,7 +285,7 @@ waits appear together; this is additional context, not the only possible reason
 for inactivity. Status refreshes on lifecycle events and reconnect without
 polling, and does not imply queue position or an estimated grant time.
 
-Pool capacity is bounded from 1 through 1000 units. Claims expire automatically but expiry does not stop external work. Shortly before a claim expires (10 minutes before, or a quarter of the pool's claim timeout when that is shorter, but never less than 45 seconds so the 30-second sweep cannot miss it), Ficus sends its owning agent one wake-eligible inbox warning per expiry window naming the pool, the claim ID and the exact `ficus slot renew <claim-id>` and `ficus slot release <claim-id>` commands; renewing starts a new window that is warned again, and released or expired claims are never warned. When a claim times out without being released or renewed, Ficus sends its owning agent one steering inbox reminder to stop the heavy processes, containers and test databases it started under the claim and to claim again before resuming heavy work. Release claims immediately when protected work finishes. Slot commands use exit code 0 for every successfully retrieved authoritative outcome, including `unavailable`, `queued`, `disabled`, `expired`, and `already_released`; automation must branch on the JSON `outcome` rather than treating admission state as a transport error. Invalid input, authorization failures, and API failures exit nonzero.
+Pool capacity is bounded from 1 through 1000 units. Claims expire automatically but expiry does not stop external work. Shortly before a claim expires (10 minutes before, or a quarter of the pool's claim timeout when that is shorter, but never less than 45 seconds so the 30-second sweep cannot miss it), Ficus sends its owning agent one wake-eligible inbox warning per expiry window naming the pool, the claim ID and the exact `ficus slot renew <claim-id>` and `ficus slot release <claim-id>` commands; renewing starts a new window that is warned again, and released or expired claims are never warned. When a claim times out without being released or renewed, Ficus sends its owning agent one steering inbox reminder to stop the heavy processes, containers and test databases it started under the claim and to claim again before resuming heavy work. Release claims immediately when protected work finishes. `claim`, `subscribe` and `run` use the exit codes above. The other slot commands exit 0 for every authoritative outcome, including `expired` and `already_released`, so automation that renews or releases must read the JSON `outcome`. Invalid input, authorization failures, and API failures exit 1.
 
 `ficus slot list` prints each pool's live counts, usage guidance and disabled state with the caller's own recovery state — a held claim with its expiry and release/renew commands, or a queued waiter with its queue time and unsubscribe command — so the identifiers needed for release, renew, and unsubscribe are directly copyable. Foreign holders stay redacted to short IDs; pass `--json` for the untouched server projection. Slot pools of an archived squad answer `410 Squad is archived`.
 

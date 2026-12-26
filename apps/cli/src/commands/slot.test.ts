@@ -13,10 +13,11 @@ import {
   renderSlotRenew,
   renderSlotUnsubscribe,
   resolveSlotSquadId,
+  slotAcquireExitCode,
   type SlotCommandDependencies,
 } from './slot'
 
-test('registers the singular slot command and all twelve subcommands', () => {
+test('registers the singular slot command and all thirteen subcommands', () => {
   const program = new Command()
   registerSlotCommands(program)
   const slot = program.commands.find((command) => command.name() === 'slot')
@@ -30,6 +31,7 @@ test('registers the singular slot command and all twelve subcommands', () => {
     'register',
     'release',
     'renew',
+    'run',
     'subscribe',
     'unregister',
     'unsubscribe',
@@ -37,7 +39,18 @@ test('registers the singular slot command and all twelve subcommands', () => {
   ])
   // Pool-scoped commands still need a squad; UUID-addressed ones resolve it
   // server-side from the claim/waiter id, so they must NOT ask for it.
-  const squadScoped = ['list', 'history', 'register', 'update', 'unregister', 'disable', 'enable', 'claim', 'subscribe']
+  const squadScoped = [
+    'list',
+    'history',
+    'register',
+    'update',
+    'unregister',
+    'disable',
+    'enable',
+    'claim',
+    'run',
+    'subscribe',
+  ]
   const uuidAddressed = ['renew', 'release', 'unsubscribe']
   for (const name of squadScoped) {
     const command = slot?.commands.find((entry) => entry.name() === name)
@@ -101,6 +114,7 @@ test('command actions call the exact encoded squad API paths and bodies', async 
       return responseFor(path)
     }),
     output: mock(() => {}),
+    setExitCode: () => {},
   } as unknown as SlotCommandDependencies
   const claimId = '11111111-1111-4111-8111-111111111111'
   const waiterId = '22222222-2222-4222-8222-222222222222'
@@ -283,25 +297,45 @@ test('command actions use FICUS_SQUAD_ID when explicit squad is absent', async (
   }
 })
 
-test('unavailable is a successful authoritative command outcome', async () => {
-  const unavailable = { outcome: 'unavailable' as const, message: 'full', pool: { key: 'tests' } }
+test.each([
+  ['claim', 'granted', 0],
+  ['claim', 'disabled', 0],
+  ['claim', 'queued', 75],
+  ['claim', 'unavailable', 76],
+  ['subscribe', 'granted', 0],
+  ['subscribe', 'disabled', 0],
+  ['subscribe', 'queued', 75],
+])('%s exits by outcome: %s is %i', async (command, outcome, expected) => {
+  const response = {
+    outcome,
+    message: outcome,
+    pool: { key: 'tests' },
+    ...(outcome === 'granted' ? { claim: { id: 'claim-id', expiresAt: '2026-12-26T00:00:00Z' } } : {}),
+    ...(outcome === 'queued' ? { waiter: { id: 'waiter-id' } } : {}),
+  }
   let rendered: unknown
+  const exitCodes: number[] = []
   const dependencies = {
     apiGet: async () => ({}),
-    apiPost: async () => unavailable,
+    apiPost: async () => response,
     apiPatch: async () => ({}),
     apiDelete: async () => ({}),
     output: (value: unknown) => {
       rendered = value
     },
+    setExitCode: (code: number) => exitCodes.push(code),
   } as unknown as SlotCommandDependencies
   const program = new Command()
   registerSlotCommands(program, dependencies)
 
-  await expect(
-    program.parseAsync(['node', 'ficus', 'slot', 'claim', 'tests', '--squad', 'squad-id'])
-  ).resolves.toBeDefined()
-  expect(rendered).toBe(unavailable)
+  await program.parseAsync(['node', 'ficus', 'slot', command, 'tests', '--squad', 'squad-id'])
+  // The JSON output is the untouched server answer.
+  expect(rendered).toBe(response)
+  expect(exitCodes).toEqual([expected])
+})
+
+test('an outcome this CLI does not know is an error, never permission to start', () => {
+  expect(() => slotAcquireExitCode({ outcome: 'reserved' as never })).toThrow('unknown claim outcome: reserved')
 })
 
 test('history passes the complete server page to output unchanged', async () => {
@@ -475,6 +509,10 @@ test('renders actionable acquire outcomes with mandatory release guidance', () =
   // outcome, so it has to say so as loudly as the granted case says the opposite.
   expect(queued).toContain('YOU DO NOT OWN CAPACITY YET.')
   expect(queued).not.toContain('--squad')
+  expect(queued).toContain('This is not an error.')
+  expect(queued).toContain('Do not claim again or poll')
+  expect(queued).toContain('a message wakes you when the slot is granted')
+  expect(queued).toContain('Exit code 75 means queued')
 })
 
 test('renders a disabled acquire outcome as neither ownership nor a queue position', () => {
