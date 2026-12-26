@@ -213,13 +213,19 @@ fi
 PROVISION_SCRATCH_ROOT="${FICUS_HOST_ROOT}/var/lib/ficus/provision"
 PROVISION_SCRATCH_PROGRAM='set -eu
 umask 077
-root=$1 uid=$2 gid=$3
-for path in "${root%/*}" "$root"; do
+root=$1 uid=$2 gid=$3 parent=${1%/*}
+[ "$gid" = 0 ] || root=$root.$gid
+for path in "$parent" "$root"; do
   [ ! -L "$path" ] || { echo "refusing linked provisioning directory: $path" >&2; exit 3; }
 done
-[ -d "${root%/*}" ] || install -d -m 0755 -o root -g root "${root%/*}"
+[ -d "$parent" ] || install -d -m 0755 -o root -g root "$parent"
+if [ "$uid" != 0 ]; then
+  [ -n "$(find "$parent" -prune -perm -001)" ] ||
+    find "$parent" -mindepth 1 -maxdepth 1 ! -type l -exec chmod o-rwx {} +
+  chmod a+x "$parent"
+fi
 install -d -m 0710 -o root -g "$gid" "$root"
-find "$root" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf -- {} + 2>/dev/null || true
+find "$1" "$1".* -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf -- {} + 2>/dev/null || true
 [ "${4:-}" != prepare ] || exit 0
 dir=$(mktemp -d "$root/run.XXXXXXXX")
 chown "$uid:$gid" "$dir"

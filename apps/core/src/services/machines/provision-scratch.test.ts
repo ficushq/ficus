@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -43,12 +44,16 @@ describe('provisioning scratch directory', () => {
 // The real command under a real shell. Only ownership is stubbed: an
 // unprivileged test cannot give files to root.
 describe.skipIf(!Bun.which('sha256sum'))('buildScratchFileCommand (real shell)', () => {
+  const gid = process.getgid!()
   let base: string
   let root: string
+  /** Where this caller's directories go: root's in the root directory, any other user's next to it. */
+  let own: string
   let bin: string
   beforeEach(() => {
     base = mkdtempSync(join(tmpdir(), 'ficus-scratch-test-'))
     root = join(base, 'var/lib/ficus/provision')
+    own = gid === 0 ? root : `${root}.${gid}`
     bin = join(base, 'bin')
     mkdirSync(bin)
     mkdirSync(join(base, 'var/lib'), { recursive: true })
@@ -84,17 +89,15 @@ describe.skipIf(!Bun.which('sha256sum'))('buildScratchFileCommand (real shell)',
     const result = await run(content, 'bash "$file" now </dev/null')
     expect(result).toMatchObject({ exitCode: 0, stderr: '' })
     expect(result.stdout).toStartWith('ran now\n700\n')
-    expect(statSync(root).mode & 0o777).toBe(0o710)
-    expect(readFileSync(join(base, 'install.log'), 'utf8')).toContain(`-m 0710 -o root -g ${process.getgid!()} ${root}`)
-    expect(readFileSync(join(base, 'chown.log'), 'utf8')).toStartWith(
-      `${process.getuid!()}:${process.getgid!()} ${root}/run.`
-    )
-    expect(readdirSync(root)).toEqual([])
+    expect(statSync(own).mode & 0o777).toBe(0o710)
+    expect(readFileSync(join(base, 'install.log'), 'utf8')).toContain(`-m 0710 -o root -g ${gid} ${own}\n`)
+    expect(readFileSync(join(base, 'chown.log'), 'utf8')).toStartWith(`${process.getuid!()}:${gid} ${own}/run.`)
+    expect(readdirSync(own)).toEqual([])
   })
 
   it('keeps the exit status and still removes the directory when the command fails', async () => {
     expect(await run('exit 7\n', 'bash "$file"')).toMatchObject({ exitCode: 7 })
-    expect(readdirSync(root)).toEqual([])
+    expect(readdirSync(own)).toEqual([])
   })
 
   it('does not use a transfer that ended early', async () => {
@@ -102,7 +105,7 @@ describe.skipIf(!Bun.which('sha256sum'))('buildScratchFileCommand (real shell)',
     expect(result.exitCode).toBe(74)
     expect(result.stderr).toContain('incomplete')
     expect(existsSync(join(base, 'used'))).toBe(false)
-    expect(readdirSync(root)).toEqual([])
+    expect(readdirSync(own)).toEqual([])
   })
 
   it('gives concurrent runs separate directories', async () => {
@@ -112,17 +115,36 @@ describe.skipIf(!Bun.which('sha256sum'))('buildScratchFileCommand (real shell)',
   })
 
   it('removes what a killed run left behind after a day, and nothing newer', async () => {
-    for (const name of ['run.old', 'run.new']) mkdirSync(join(root, name), { recursive: true })
+    // Its own, root's and those of an admin user who may never return.
+    const dirs = [...new Set([own, root, `${root}.4242`])]
     const old = new Date(Date.now() - 25 * 60 * 60 * 1000)
-    utimesSync(join(root, 'run.old'), old, old)
+    for (const dir of dirs) {
+      for (const name of ['run.old', 'run.new']) mkdirSync(join(dir, name), { recursive: true })
+      utimesSync(join(dir, 'run.old'), old, old)
+    }
     expect((await run('true\n', 'true')).exitCode).toBe(0)
-    expect(readdirSync(root)).toEqual(['run.new'])
+    for (const dir of dirs) expect(readdirSync(dir)).toEqual(['run.new'])
+  })
+
+  // lib.test.sh checks the resulting access with real users, as root in CI.
+  it.skipIf(process.getuid!() === 0)('opens a strict parent for passing only, and closes what was in it', async () => {
+    const parent = join(base, 'var/lib/ficus')
+    mkdirSync(parent, { mode: 0o700 })
+    writeFileSync(join(parent, 'file'), 'private')
+    chmodSync(join(parent, 'file'), 0o644)
+    writeFileSync(join(base, 'outside'), '')
+    chmodSync(join(base, 'outside'), 0o644)
+    symlinkSync(join(base, 'outside'), join(parent, 'link'))
+    expect(await run('true\n', 'true')).toMatchObject({ exitCode: 0, stderr: '' })
+    expect(statSync(parent).mode & 0o777).toBe(0o711)
+    expect(statSync(join(parent, 'file')).mode & 0o777).toBe(0o640)
+    expect(statSync(join(base, 'outside')).mode & 0o777).toBe(0o644)
   })
 
   it('refuses a linked directory instead of following it', async () => {
     mkdirSync(join(base, 'elsewhere'))
     mkdirSync(join(base, 'var/lib/ficus'))
-    symlinkSync(join(base, 'elsewhere'), root)
+    symlinkSync(join(base, 'elsewhere'), own)
     const result = await run('true\n', `touch '${base}/used'`)
     expect(result.exitCode).not.toBe(0)
     expect(result.stderr).toContain('refusing linked provisioning directory')

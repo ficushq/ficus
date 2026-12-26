@@ -717,9 +717,19 @@ and root, so there is no weaker fallback.
 
 Root and the SSH admin user keep their temporary files in
 `/var/lib/ficus/provision`, never in `/tmp`, `/var/tmp` or another directory
-every user on the machine can write to. It is owned by root with mode 0710 and
-the admin user's group, so box users cannot enter it. Each run gets its own
-randomly named 0700 directory in it, owned by the user that runs it.
+every user on the machine can write to. A user other than root gets a directory
+next to it, named after the user's primary group
+(`/var/lib/ficus/provision.1000`): the admin user, and Core's service user for
+the setup toolkit's check that it can run Node. Each is owned by root with mode
+0710 and the group of its callers, so box users cannot enter it, and runs of
+different users cannot close it to each other. Each run gets its own randomly
+named 0700 directory in it, owned by the user that runs it.
+
+`/var/lib/ficus` is created with mode 0755. If it already exists with a mode the
+admin user cannot pass, a run of that user adds only the search permission
+(`a+x`), and first removes the permissions for other users from the entries in
+it, because they were unreachable until then. What an entry grants to its own
+group stays.
 
 - **Files Core sends** (`bootstrap.sh`, a private archive to restore) go through
   `buildScratchFileCommand` in `services/machines/provision-scratch.ts`. One SSH
