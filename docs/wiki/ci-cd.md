@@ -28,11 +28,24 @@ It is also the only lane for `scripts/machine/nix-cache.test.sh`, which runs the
 shared Nix cache functions against real Git repositories. The step fails unless
 all 11 checks pass and nothing else is printed.
 
-`test / core` keeps its PostgreSQL data in memory (`--tmpfs`), as
-`docker-compose.test.yml` does locally. With the data on the runner's disk, every
-commit waits for a flush. On 26 December 2026 the disk probably stalled for about
-ten seconds: the Nix cache suite, which then also ran in this job, and a database
-test that normally takes 5 ms both reached the 5-second limit, one after the other.
+Every database a workflow starts keeps its PostgreSQL data in memory
+(`--tmpfs /var/lib/postgresql:size=4g`), as `docker-compose.test.yml` does
+locally: `test / core`, the subprocess shards and `local-setup`. With the data on
+the runner's disk, every commit waits for a flush. On 26 December 2026 the disk
+probably stalled for about ten seconds: the Nix cache suite, which then also ran
+in `test / core`, and a database test that normally takes 5 ms both reached the
+5-second limit, one after the other.
+
+The limit is far above what the tests use. Sampled every few seconds in one run,
+the data peaked at 556 MB in `test / core`, 109 MB in the subprocess shards and
+122 MB in `local-setup`, and at least 11.4 GiB of the runner's 15.6 GiB stayed
+available. `.github/subprocess-lane-gate.test.ts` fails when a workflow starts a
+database without a size-limited `--tmpfs`.
+
+Two checks run their own server on disk. The persistent restart test
+(`apps/core/src/db/fixtures/message-enqueue-restart.compose.yml`) proves that
+rows survive a container restart, and a restart empties a tmpfs. The rootless box
+containment job runs PostgreSQL as a box user would, in the box's home.
 
 ### What blocks a merge
 

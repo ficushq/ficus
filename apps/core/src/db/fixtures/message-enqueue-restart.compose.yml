@@ -6,6 +6,8 @@ services:
       POSTGRES_DB: fifo_restart
     ports:
       - '${FIFO_RESTART_PORT}:5432'
+    # On disk on purpose, unlike the other test databases: the test restarts this
+    # container and expects its rows to survive, and a restart empties a tmpfs.
     volumes:
       - 'fifo_restart_data:/var/lib/postgresql/data'
 volumes:
