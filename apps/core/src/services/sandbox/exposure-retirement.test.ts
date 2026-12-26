@@ -66,11 +66,12 @@ test('restoring an old VM archive excludes retired managed files but preserves e
     expect(Bun.spawnSync(['tar', 'czf', archive, '-C', src, '.private', 'workspace']).exitCode).toBe(0)
     const extraction = read('scripts/machine/box-provision.sh')
       .split('\n')
-      .find((l) => l.includes('tar xzf "${RESTORE_TAR}"'))!
+      .find((l) => l.includes('run_as_box tar xzf -'))!
     const result = Bun.spawnSync([
       'bash',
       '-c',
-      `SUDO=(); RESTORE_TAR=$1; home=$2; ${extraction}`,
+      // The line reads the archive from stdin. This test has no box to pause and no user to switch to.
+      `undisturbed() { shift; "$@"; }; run_as_box() { "$@"; }; home=$2; ${extraction} < "$1"`,
       'restore',
       archive,
       home,

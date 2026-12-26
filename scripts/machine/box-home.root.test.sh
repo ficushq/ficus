@@ -351,7 +351,7 @@ expect_eq 'a process that pauses commands: a deferred start clears its link' \
   "$RC $(ls -A "$H/$units/sockets.target.wants")" '0 '
 # The setup tool takes a second, like the real one. Everything around it that
 # needs a real systemd or Docker is left out.
-printf '#!/bin/bash\nsleep 1\nmkdir -p ~/.config/systemd/user\nprintf "[Service]\\nExecStart=/usr/bin/dockerd-rootless.sh\\n" >~/.config/systemd/user/docker.service\n' \
+printf '#!/bin/bash\numask 022\nsleep 1\nmkdir -p ~/.config/systemd/user\nprintf "[Service]\\nExecStart=/usr/bin/dockerd-rootless.sh\\n" >~/.config/systemd/user/docker.service\n' \
   >/usr/local/bin/dockerd-rootless-setuptool.sh
 chmod 755 /usr/local/bin/dockerd-rootless-setuptool.sh
 cat >"$W/docker.sh" <<'DOCKER'

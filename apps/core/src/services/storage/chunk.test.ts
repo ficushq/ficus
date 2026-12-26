@@ -140,7 +140,9 @@ describe('real command templates on a local tree', () => {
     const measured = await runner.run(machine, measureCommand(2), { stdin: chunkInput([HOME, `${HOME}/missing`]) })
     const output = parseChunkOutput(measured.stdout, 2)
     expect(output.paths[0]!.complete).toBe(true)
-    expect(output.paths[1]).toMatchObject({ complete: true, exitCode: 1 })
+    // A path that is gone fails with the status of the shell's cd: 1 in bash, 2 in dash.
+    expect(output.paths[1]).toMatchObject({ complete: true, records: [] })
+    expect(output.paths[1]!.exitCode).toBeGreaterThan(0)
     const entries = parseDuRecords(output.paths[0]!.records, HOME)
     for (const name of HOSTILE) expect(entries.has(`${HOME}/${name}/inner`)).toBe(true)
     // The hardlink is counted once; the symlink to / is not followed.
@@ -205,7 +207,9 @@ describe('real command templates on a local tree', () => {
       const result = await runner.run({} as Machine, TOTAL_COMMAND, { stdin: chunkInput([home, `${home}/gone`]) })
       const output = parseChunkOutput(result.stdout, 2)
       expect(output.paths[0]).toMatchObject({ complete: true, exitCode: 0 })
-      expect(output.paths[1]).toMatchObject({ complete: true, exitCode: 1 })
+      // A path that is gone fails with the status of the shell's cd: 1 in bash, 2 in dash.
+      expect(output.paths[1]).toMatchObject({ complete: true, records: [] })
+      expect(output.paths[1]!.exitCode).toBeGreaterThan(0)
       const entries = parseDuRecords(output.paths[0]!.records, home)
       // Only the home's total: no breakdown.
       expect([...entries.keys()]).toEqual([home])
