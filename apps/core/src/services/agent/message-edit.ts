@@ -16,7 +16,7 @@ import { jsonbObjectRecovered } from '../../db/jsonb'
 import { AgentTargetUnavailableError, AgentTerminatedError, type Agent } from '../../entities/Agent'
 import { Image } from '../../entities/Image'
 import { mapMessage } from '../../entities/message-mapper'
-import { notReplacedMessageSql } from '../../entities/message-time'
+import { fewNotReplacedMessagesSql, notReplacedMessageSql } from '../../entities/message-time'
 import { messageEventData } from '../../entities/message-event'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
@@ -198,7 +198,7 @@ async function checkEditable(executor: DbExecutor, agentId: string, row: Message
         eq(messages.agentId, agentId),
         eq(messages.role, 'human'),
         ne(messages.id, row.id),
-        notReplaced,
+        fewNotReplacedMessagesSql(),
         sql`(${messages.metadata}->>'sessionEntryId') = ${sessionEntryId}`
       )
     )
@@ -220,7 +220,7 @@ async function checkEditable(executor: DbExecutor, agentId: string, row: Message
         eq(messages.agentId, agentId),
         eq(messages.role, 'human'),
         ne(messages.id, row.id),
-        notReplaced,
+        fewNotReplacedMessagesSql(),
         or(
           and(eq(messages.pending, false), gt(messages.createdAt, new Date(row.createdAt))),
           and(
@@ -316,7 +316,7 @@ async function checkStoppedBeforeDelivery(executor: DbExecutor, agentId: string,
         eq(messages.agentId, agentId),
         eq(messages.role, 'human'),
         ne(messages.id, row.id),
-        notReplaced,
+        fewNotReplacedMessagesSql(),
         or(
           and(eq(messages.pending, false), gt(messages.createdAt, sentAt)),
           and(
@@ -715,14 +715,9 @@ export async function editLatestMessage(
           and(
             eq(messages.agentId, agent.id),
             notReplaced,
-            or(
-              eq(messages.id, row.id),
-              and(
-                eq(messages.role, 'assistant'),
-                gte(messages.createdAt, new Date(row.createdAt)),
-                inReplyGroup(prefix)
-              )
-            )
+            // Bounds the scan to the message and what came after it, whatever index is used.
+            gte(messages.createdAt, new Date(row.createdAt)),
+            or(eq(messages.id, row.id), and(eq(messages.role, 'assistant'), inReplyGroup(prefix)))
           )
         )
         .returning()
