@@ -38,6 +38,11 @@ export interface SafeIntegrationConnection {
   usage: IntegrationConnectionUsage
 }
 
+export interface IntegrationRemoval {
+  /** Set when the access was not revoked at the provider, because this other connection still uses it. */
+  accessKeptFor?: string
+}
+
 export class IntegrationManualCredentialNotAllowedError extends Error {
   constructor() {
     super('OAuth authorization required')
@@ -99,6 +104,14 @@ export interface ConnectionServiceDependencies {
   audit?: IntegrationAuditRecorder
   /** Whether deleting this connection must revoke its material at the provider (only `oauth2` connections). */
   requiresRemoteRevocation?: (connection: IntegrationConnectionRecord) => boolean
+  /**
+   * Another connection that keeps this one's access alive at the provider, so that removing this one
+   * does not revoke it. Asked only for connections that need remote revocation.
+   */
+  sharedAccess?: (
+    connection: IntegrationConnectionRecord,
+    credential: string | undefined
+  ) => Promise<{ displayName: string } | undefined>
   deproject?: (input: { squadIds: readonly string[]; providerKey: string }) => Promise<void>
   /**
    * Capture provider-side cleanup while the connection and its credential still
@@ -143,6 +156,7 @@ export class IntegrationConnectionService {
   readonly #uuid: () => string
   readonly #auditRecorder?: IntegrationAuditRecorder
   readonly #requiresRemoteRevocation: NonNullable<ConnectionServiceDependencies['requiresRemoteRevocation']>
+  readonly #sharedAccess?: ConnectionServiceDependencies['sharedAccess']
   readonly #deproject?: ConnectionServiceDependencies['deproject']
   readonly #prepareRemoval?: ConnectionServiceDependencies['prepareRemoval']
   readonly #allowsManualCredential: (providerKey: string) => boolean
@@ -163,6 +177,7 @@ export class IntegrationConnectionService {
     this.#uuid = dependencies.uuid ?? randomUUID
     this.#auditRecorder = dependencies.audit
     this.#requiresRemoteRevocation = dependencies.requiresRemoteRevocation ?? (() => false)
+    this.#sharedAccess = dependencies.sharedAccess
     this.#deproject = dependencies.deproject
     this.#prepareRemoval = dependencies.prepareRemoval
     this.#allowsManualCredential = dependencies.allowsManualCredential ?? (() => true)
@@ -403,7 +418,7 @@ export class IntegrationConnectionService {
     }
   }
 
-  async remove(id: string, actor?: string, confirmAssigned = false): Promise<void> {
+  async remove(id: string, actor?: string, confirmAssigned = false): Promise<IntegrationRemoval> {
     const removeWhileLeased = async () => {
       const connection = await this.#mustGet(id)
       const usage = await this.#assignments.usage(id)
@@ -411,6 +426,7 @@ export class IntegrationConnectionService {
       if (requiresRevocation && !this.#repository.deleteWithRevocation) {
         throw new Error('Remote revocation is unavailable')
       }
+      const accessKeptFor = requiresRevocation ? await this.#accessKeptFor(connection) : undefined
       const cleanup = await this.#prepareRemoval?.(connection, this.#credentials.get(connection.credentialRef))
       let mutation: Awaited<ReturnType<IntegrationConnectionRepository['delete']>>
       try {
@@ -435,6 +451,7 @@ export class IntegrationConnectionService {
         requiresRevocation,
         retiredCredentialRef: mutation.value.retiredCredentialRef,
         cleanup,
+        accessKeptFor,
       }
     }
     const removed = this.#authorizationLease
@@ -447,6 +464,17 @@ export class IntegrationConnectionService {
     })
     await this.#auditRemoval(actor)
     if (!removed.requiresRevocation) await this.#cleanupCredential(removed.retiredCredentialRef)
+    return removed.accessKeptFor === undefined ? {} : { accessKeptFor: removed.accessKeptFor }
+  }
+
+  /** For the person's information only: the revocation worker checks for itself, so a failure here is no obstacle. */
+  async #accessKeptFor(connection: IntegrationConnectionRecord): Promise<string | undefined> {
+    try {
+      return (await this.#sharedAccess?.(connection, this.#credentials.get(connection.credentialRef)))?.displayName
+    } catch (error) {
+      log.warn('Shared integration access check failed', error instanceof Error ? error.name : 'unknown')
+      return undefined
+    }
   }
 
   async safeView(connection: IntegrationConnectionRecord): Promise<SafeIntegrationConnection> {

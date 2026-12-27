@@ -14,6 +14,14 @@ export function revocationArtifactLeaseResource(credentialRef: string): string {
   return `credential:${credentialRef}`
 }
 
+/**
+ * Held while a provider's token is checked and revoked, and by every install that could receive that
+ * same token, from the code exchange until the connection is stored.
+ */
+export function providerRevocationLeaseResource(providerKey: string): string {
+  return `revocation:${providerKey}`
+}
+
 export class ConnectionLeaseUnavailableError extends Error {
   constructor() {
     super('Integration connection lease is unavailable')

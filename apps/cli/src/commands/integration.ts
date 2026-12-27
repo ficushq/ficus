@@ -271,10 +271,10 @@ export function registerIntegrationCommands(
     .option('--confirm-assigned', 'Confirm unassigning every squad using this connection')
     .action(
       run(async (connection, options) => {
-        await apiDelete(
+        const removal = await apiDelete<{ accessKeptFor?: string } | undefined>(
           `/api/integrations/connections/${connection}${options.confirmAssigned ? '?confirmAssigned=true' : ''}`
         )
-        output({ removed: true })
+        output({ removed: true, ...removal })
       })
     )
   integration

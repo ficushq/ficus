@@ -178,6 +178,10 @@ export function createLinearPlugin(dependencies: LinearPluginDependencies = {}):
     identity: (configuration) => ({
       organizationId: isLinearAppConfiguration(configuration) ? configuration.organizationId : '',
     }),
+    installation: (configuration) =>
+      isLinearAppConfiguration(configuration)
+        ? { organizationId: configuration.organizationId, appUserId: configuration.appUserId }
+        : null,
     // Linear rotates the pair on every refresh; persist before validating.
     refreshInvalidatesPreviousTokens: true,
     // The adapter's grant configuration carries only the granted scopes; the identity is read here.

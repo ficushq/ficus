@@ -16,6 +16,7 @@ import { authzSentinel } from '../middleware/authz-sentinel'
 import { csrfProtection } from '../middleware/csrf'
 import { BigbrainSetupError } from '../services/integrations/bigbrain/local-setup'
 import { managedVaultStore } from '../services/integrations/bigbrain/managed/store'
+import type { IntegrationRemoval } from '../services/integrations/connection-service'
 import { IntegrationConnectionNameTakenError } from '../services/integrations/connection-names'
 import type { Identity } from '../services/rbac'
 import { createTestGitHubConnection } from '../test-utils/github-connection'
@@ -75,7 +76,7 @@ function createApp(identity?: Identity, loadedProvider = 'bigbrain', options: { 
   const enable = mock(async () => get())
   const disable = mock(async () => {})
   const replaceCredential = mock(async (_id: string, _credential: string, _actor: string, _confirm?: boolean) => get())
-  const remove = mock(async () => {})
+  const remove = mock(async (): Promise<IntegrationRemoval> => ({}))
   const providerFor = mock(async () => loadedProvider)
   const githubRepositoryAccess = mock(async () => ({
     status: 'missing' as const,
@@ -1767,6 +1768,19 @@ describe('one-click local BigBrain setup', () => {
     }))
     expect((await app.request(`/api/integrations/connections/${summary.id}`, { method: 'DELETE' })).status).toBe(204)
     expect(calls.localSetupRelease).toHaveBeenCalledWith('vault-0123456789ab')
+  })
+
+  test('a removal names the account that keeps the access alive at the provider', async () => {
+    const { app, calls } = createApp({
+      type: 'system',
+      systemTokenId: 't',
+      name: 't',
+      scopes: ['integrations:write:bigbrain'],
+    })
+    calls.remove.mockImplementation(async () => ({ accessKeptFor: 'Acme (2)' }))
+    const response = await app.request(`/api/integrations/connections/${summary.id}`, { method: 'DELETE' })
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ accessKeptFor: 'Acme (2)' })
   })
 })
 

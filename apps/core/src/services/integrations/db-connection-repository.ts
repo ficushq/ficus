@@ -23,6 +23,7 @@ import type {
 import { insertIntegrationAuditEvent } from './db-audit'
 import { IntegrationConnectionNameTakenError, isConnectionNameTaken } from './connection-names'
 import { isDeadlockError } from '../../db/errors'
+import { WAITING_REVOCATION_CODES } from './authorization/credential-use'
 
 // The worker polls once a minute; waiting until expiry creates a predictable
 // authorization outage on every cycle. Leave two polling intervals for refresh,
@@ -1262,6 +1263,18 @@ export class DbIntegrationConnectionRepository
           authorizationFlowId: receipt?.localFlowId ?? null,
         })
         .onConflictDoNothing({ target: integrationRevocationJobs.credentialRef })
+      // Retired grants that waited for a connection like this one can be looked at again now.
+      await tx
+        .update(integrationRevocationJobs)
+        .set({ nextAttemptAt: sql`transaction_timestamp()`, updatedAt: sql`transaction_timestamp()` })
+        .where(
+          and(
+            eq(integrationRevocationJobs.providerKey, connection.providerKey),
+            inArray(integrationRevocationJobs.lastErrorCode, [...WAITING_REVOCATION_CODES]),
+            isNull(integrationRevocationJobs.leaseToken),
+            isNull(integrationRevocationJobs.terminalAt)
+          )
+        )
       await tx.delete(integrationConnections).where(eq(integrationConnections.id, id))
       return { status: 'updated', value: { retiredCredentialRef: connection.credentialRef } }
     })

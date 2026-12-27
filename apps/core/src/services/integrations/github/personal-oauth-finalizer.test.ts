@@ -264,6 +264,8 @@ test('legacy personal revocation obligations are locally disposed even if anothe
     })
     let revokes = 0
     const worker = new IntegrationRevocationWorker({
+      connections: { list: async () => [] },
+      lease: { runExclusive: (_resource, operation) => operation() },
       repository: new DbIntegrationRevocationRepository([h.credentialRef]),
       credentials: store,
       resolvePlugin: () => ({
@@ -367,6 +369,8 @@ test.each(['local', 'platform_broker'] as const)(
       let externalConsumerActive = true,
         revokes = 0
       const worker = new IntegrationRevocationWorker({
+        connections: { list: async () => [] },
+        lease: { runExclusive: (_resource, operation) => operation() },
         repository: new DbIntegrationRevocationRepository([h.credentialRef]),
         credentials: store,
         resolvePlugin: () => ({
@@ -418,6 +422,8 @@ test('expiry sweeping of a staged personal grant cannot indirectly call provider
     await sweepExpiredAuthorizationFlows()
     let resolves = 0
     const worker = new IntegrationRevocationWorker({
+      connections: { list: async () => [] },
+      lease: { runExclusive: (_resource, operation) => operation() },
       repository: new DbIntegrationRevocationRepository([h.credentialRef]),
       credentials: getSecretStore(),
       resolvePlugin: () => undefined,
@@ -468,6 +474,8 @@ test('a pending personal disposal obligation retains its purpose receipt until l
     expect(deletionCode).toBe('23001') // PostgreSQL restrict_violation: retained disposal provenance.
     let revokes = 0
     const worker = new IntegrationRevocationWorker({
+      connections: { list: async () => [] },
+      lease: { runExclusive: (_resource, operation) => operation() },
       repository: new DbIntegrationRevocationRepository([h.credentialRef]),
       credentials: getSecretStore(),
       resolvePlugin: () => ({
@@ -528,6 +536,8 @@ test('ordinary GitHub integration revocation still invokes its persisted-authori
     await receipts.requireRevocation({ localFlowId: h.flowId, adapterVersion: 1, code: 'grant_abandoned' })
     let revokes = 0
     const worker = new IntegrationRevocationWorker({
+      connections: { list: async () => [] },
+      lease: { runExclusive: (_resource, operation) => operation() },
       repository: new DbIntegrationRevocationRepository([h.credentialRef]),
       credentials: store,
       resolvePlugin: () => ({

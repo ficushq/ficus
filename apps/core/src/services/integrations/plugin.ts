@@ -28,6 +28,14 @@ export interface OAuth2Authorization<C, Credential> {
   readonly adapter: string
   /** Stable fields identifying the account/workspace, independent of display-name changes. */
   identity?(configuration: C): Readonly<Record<string, string | number>>
+  /**
+   * Set when revoking one token can end the provider's whole installation or authorization, or when
+   * the provider does not say that it cannot. Returns the IDs that name that installation, or `null`
+   * for a configuration without them. A retired grant of an installation that a connection still uses
+   * is then not revoked. Leave it out only when the provider documents that tokens are revoked one by
+   * one (GitHub). `validate` must answer `workspace_identity_mismatch` for a token of another installation.
+   */
+  installation?(configuration: C): Readonly<Record<string, string | number>> | null
   /** Providers that invalidate the previous pair on refresh need persistence before API validation. */
   readonly refreshInvalidatesPreviousTokens?: boolean
   /**

@@ -7,6 +7,7 @@ import {
   startIntegrationAuthorization,
   type ChannelIntegrationSettings as View,
 } from '../../api/integrations'
+import { accessKeptNotice } from './connectionStatus'
 import { usePermissions } from '../../hooks/usePermissions'
 import { integrationQueries, queries } from '../../queryOptions'
 import { integrationQueryKeys, queryKeys } from '../../queryKeys'
@@ -58,6 +59,7 @@ export function ChannelIntegrationSettings({ provider, canWrite }: { provider: P
   useAdjustOnChange([savedGuildId], () => setGuildId(savedGuildId ?? ''), { onMount: true })
   const [authError, setAuthError] = useState('')
   const [disconnectArmed, setDisconnectArmed] = useState(false)
+  const [notice, setNotice] = useState('')
 
   const invalidate = () =>
     Promise.all([
@@ -93,8 +95,14 @@ export function ChannelIntegrationSettings({ provider, canWrite }: { provider: P
   })
   const disconnectManaged = useMutation({
     mutationFn: (connectionId: string) => removeIntegration(connectionId),
-    onMutate: () => setDisconnectArmed(false),
-    onSuccess: () => invalidate(),
+    onMutate: () => {
+      setDisconnectArmed(false)
+      setNotice('')
+    },
+    onSuccess: (removal) => {
+      setNotice(accessKeptNotice(removal, 'Slack'))
+      return invalidate()
+    },
   })
 
   const hint = providerHints[provider]
@@ -251,6 +259,11 @@ export function ChannelIntegrationSettings({ provider, canWrite }: { provider: P
                 </button>
               )}
             </div>
+          )}
+          {notice && (
+            <p role="status" className="text-muted">
+              {notice}
+            </p>
           )}
           {disconnectManaged.isError && (
             <p role="alert" className="text-status-danger-600 dark:text-status-danger-400">

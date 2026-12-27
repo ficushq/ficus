@@ -6,6 +6,7 @@ import {
   refreshIntegration,
   removeIntegration,
   startIntegrationAuthorization,
+  type IntegrationRemoval,
 } from '../../api/integrations'
 import { integrationQueries } from '../../queryOptions'
 import { integrationAuthorizationReturnPath } from '../../lib/integrationReturnPath'
@@ -14,7 +15,7 @@ import { integrationQueryKeys } from '../../queryKeys'
 import { useAdjustOnChange } from '../../hooks/useAdjustOnChange'
 import { ConnectionSquads } from './ConnectionSquads'
 import { ConnectionList, ConnectionRow } from './ConnectionRow'
-import { connectionConfirmQuestion, connectionStatus } from './connectionStatus'
+import { accessKeptNotice, connectionConfirmQuestion, connectionStatus } from './connectionStatus'
 
 export function NotionIntegrationSettings({
   canRead,
@@ -28,6 +29,7 @@ export function NotionIntegrationSettings({
   const client = useQueryClient()
   const pool = useQuery({ ...integrationQueries.pool('notion'), enabled: canRead })
   const oauthApp = useQuery({ ...integrationQueries.oauthApp('notion'), enabled: canRead })
+  const [notice, setNotice] = useState('')
   const [clientId, setClientId] = useState('')
   const [clientSecret, setClientSecret] = useState('')
   const [capabilitiesAcknowledged, setCapabilitiesAcknowledged] = useState(false)
@@ -74,8 +76,10 @@ export function NotionIntegrationSettings({
       if (input.action === 'remove') return removeIntegration(input.id, input.assigned)
       return integrationAction(input.id, input.action, input.assigned)
     },
-    onSuccess: async () => {
+    onMutate: () => setNotice(''),
+    onSuccess: async (result, input) => {
       setConfirmation(null)
+      if (input.action === 'remove') setNotice(accessKeptNotice(result as IntegrationRemoval | undefined, 'Notion'))
       await refresh()
     },
   })
@@ -254,6 +258,11 @@ export function NotionIntegrationSettings({
         >
           Connect Notion
         </button>
+      )}
+      {notice && (
+        <p role="status" className="mt-2 text-sm text-muted">
+          {notice}
+        </p>
       )}
       {(authorize.isError || lifecycle.isError || configure.isError) && (
         <p role="alert" className="mt-2 text-sm text-status-danger-600">

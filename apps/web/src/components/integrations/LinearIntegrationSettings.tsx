@@ -9,6 +9,7 @@ import {
   configureLinearWebhook,
   startIntegrationAuthorization,
   type IntegrationConnection,
+  type IntegrationRemoval,
   type OAuthAppSettings,
 } from '../../api/integrations'
 import { integrationQueries } from '../../queryOptions'
@@ -20,7 +21,7 @@ import { ApiError } from '../../api/client'
 import { ConfirmButton } from '../ConfirmButton'
 import { ConnectionSquads } from './ConnectionSquads'
 import { ConnectionList, ConnectionRow } from './ConnectionRow'
-import { connectionConfirmQuestion, connectionStatus } from './connectionStatus'
+import { accessKeptNotice, connectionConfirmQuestion, connectionStatus } from './connectionStatus'
 
 const field =
   'ficus-field w-full rounded-md border border-panel-border bg-surface-secondary px-3 py-2 text-sm text-primary'
@@ -36,6 +37,7 @@ export function LinearIntegrationSettings({ canWrite }: { canWrite: boolean }) {
   const oauthApp = useQuery(integrationQueries.oauthApp('linear'))
   const refresh = () => client.invalidateQueries({ queryKey: integrationQueryKeys.all })
   const install = useLinearAppInstall()
+  const [notice, setNotice] = useState('')
   const connections = pool.data ?? []
   return (
     <div className="space-y-6">
@@ -63,6 +65,7 @@ export function LinearIntegrationSettings({ canWrite }: { canWrite: boolean }) {
                   connections={connections}
                   canWrite={canWrite}
                   refresh={refresh}
+                  onRemoved={(removal) => setNotice(accessKeptNotice(removal, 'Linear'))}
                   reconnect={() => install.mutate(connection.id)}
                   reconnecting={install.isPending}
                 />
@@ -70,6 +73,11 @@ export function LinearIntegrationSettings({ canWrite }: { canWrite: boolean }) {
             </ConnectionList>
           </section>
         )
+      )}
+      {notice && (
+        <p role="status" className="text-sm text-muted">
+          {notice}
+        </p>
       )}
       <LinearConnect
         canWrite={canWrite}
@@ -491,6 +499,7 @@ function LinearConnection({
   connections,
   canWrite,
   refresh,
+  onRemoved,
   reconnect,
   reconnecting,
 }: {
@@ -498,6 +507,7 @@ function LinearConnection({
   connections: readonly IntegrationConnection[]
   canWrite: boolean
   refresh: () => Promise<void>
+  onRemoved: (removal: IntegrationRemoval | undefined) => void
   reconnect: () => void
   reconnecting: boolean
 }) {
@@ -511,7 +521,13 @@ function LinearConnection({
       await refresh()
     },
   })
-  const remove = useMutation({ mutationFn: () => removeIntegration(connection.id, true), onSuccess: refresh })
+  const remove = useMutation({
+    mutationFn: () => removeIntegration(connection.id, true),
+    onSuccess: async (removal) => {
+      onRemoved(removal)
+      await refresh()
+    },
+  })
   const replace = useMutation({
     mutationFn: () => replaceIntegrationCredential(connection.id, credential, true),
     onSuccess: async () => {
