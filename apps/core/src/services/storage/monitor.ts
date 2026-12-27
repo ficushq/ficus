@@ -15,7 +15,7 @@ import { defaultSshRunner } from '../machines/ssh'
 import { getSettingsStore } from '../settings'
 import { isVmRuntime } from '../sandbox/runtime'
 import { loadStorageTargets, type StorageTarget } from './index'
-import { pruneRemovedMachines, scanMachine } from './scanner'
+import { databaseNow, pruneRemovedMachines, scanMachine } from './scanner'
 import { buildStorageSnapshot } from './view'
 
 const ID = 'default'
@@ -88,25 +88,30 @@ async function readRow(): Promise<StatusRow | undefined> {
   )[0]
 }
 
-/** Pass timing across machines: the latest pass start, and whether any pass is measuring. */
+/** Pass timing across machines: the latest pass start, whether any pass is measuring, and the database's time. */
 async function passActivity() {
   const [row] = await db
     .select({
       lastStartedAt: sql<string | null>`max(${storageScanPasses.startedAt})`,
       running: sql<boolean>`coalesce(bool_or(${storageScanPasses.status} = 'running'), false)`,
+      now: sql<string>`now()`,
     })
     .from(storageScanPasses)
-  return { lastStartedAt: row?.lastStartedAt ? new Date(row.lastStartedAt) : null, running: Boolean(row?.running) }
+  return {
+    lastStartedAt: row?.lastStartedAt ? new Date(row.lastStartedAt) : null,
+    running: Boolean(row?.running),
+    now: row ? new Date(row.now).getTime() : Date.now(),
+  }
 }
 
 async function status(row: StatusRow | undefined, scannedAt: string | null): Promise<StorageStatus> {
   const config = storageMonitoringSettings()
   const interval = config.intervalHours * 3_600_000
-  const activity = isVmRuntime() ? await passActivity() : { lastStartedAt: null, running: false }
+  const activity = isVmRuntime() ? await passActivity() : { lastStartedAt: null, running: false, now: Date.now() }
   const requested = Boolean(row?.requestedAt && (!activity.lastStartedAt || row.requestedAt > activity.lastStartedAt))
   const next =
     isVmRuntime() && interval && !activity.running
-      ? Math.max(Date.now(), (activity.lastStartedAt?.getTime() ?? 0) + interval)
+      ? Math.max(activity.now, (activity.lastStartedAt?.getTime() ?? 0) + interval)
       : null
   return {
     supported: isVmRuntime(),
@@ -121,7 +126,7 @@ async function status(row: StatusRow | undefined, scannedAt: string | null): Pro
         stale:
           level.stale ||
           Boolean(row?.error) ||
-          Date.now() - Date.parse(level.measuredAt) > (interval || 12 * 3_600_000) * 1.5,
+          activity.now - Date.parse(level.measuredAt) > (interval || 12 * 3_600_000) * 1.5,
       })),
   }
 }
@@ -276,7 +281,7 @@ export async function runStorageMonitor(deps: StorageMonitorDeps = {}): Promise<
         ),
       })
     )
-    const measuredAt = new Date().toISOString()
+    const measuredAt = (await databaseNow()).toISOString()
     const result = evaluateStorageWarnings(
       {
         supported: true,
