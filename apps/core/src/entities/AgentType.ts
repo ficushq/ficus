@@ -1,5 +1,6 @@
 import { eq, inArray } from 'drizzle-orm'
 import { db, agentTypes } from '../db'
+import { ReadGeneration } from '../lib/infra/read-generation'
 import type { AgentType as AgentTypeJson, AgentTypeIntegrationPolicyV1 } from '@ficus/shared'
 import type { InferSelectModel } from 'drizzle-orm'
 import type { ToolSearchPolicy } from '../services/agent/tool-search/labels'
@@ -72,6 +73,7 @@ export class AgentType implements AgentTypeRow {
   private static allCached: AgentType[] | null = null
   private static cacheTimeout = 60_000 // 1 minute
   private static lastCacheRefresh = 0
+  private static reads = new ReadGeneration()
 
   constructor(row: AgentTypeRow) {
     Object.assign(this, row)
@@ -99,6 +101,7 @@ export class AgentType implements AgentTypeRow {
    * Invalidate the cache (call after upsert/create).
    */
   static invalidateCache(): void {
+    this.reads.invalidate()
     this.cache.clear()
     this.allCached = null
     this.lastCacheRefresh = 0
@@ -115,11 +118,12 @@ export class AgentType implements AgentTypeRow {
     const cached = this.cachedEntry(id)
     if (cached) return cached
 
+    const isCurrent = this.reads.start()
     const [row] = await db.select().from(agentTypes).where(eq(agentTypes.id, id))
     if (!row) return null
 
     const agentType = new AgentType(row)
-    this.cache.set(id, { agentType, at: Date.now() })
+    if (isCurrent()) this.cache.set(id, { agentType, at: Date.now() })
     return agentType
   }
 
@@ -137,11 +141,12 @@ export class AgentType implements AgentTypeRow {
       else misses.push(id)
     }
     if (misses.length > 0) {
+      const isCurrent = this.reads.start()
       const rows = await db.select().from(agentTypes).where(inArray(agentTypes.id, misses))
       const at = Date.now()
       for (const row of rows) {
         const agentType = new AgentType(row)
-        this.cache.set(agentType.id, { agentType, at })
+        if (isCurrent()) this.cache.set(agentType.id, { agentType, at })
         out.set(agentType.id, agentType)
       }
     }
@@ -166,16 +171,19 @@ export class AgentType implements AgentTypeRow {
       return this.allCached
     }
 
+    const isCurrent = this.reads.start()
     const results = await db.select().from(agentTypes)
     const agentTypesList = results.map((row) => new AgentType(row))
 
     // Populate caches
-    this.allCached = agentTypesList
-    const at = Date.now()
-    for (const agentType of agentTypesList) {
-      this.cache.set(agentType.id, { agentType, at })
+    if (isCurrent()) {
+      this.allCached = agentTypesList
+      const at = Date.now()
+      for (const agentType of agentTypesList) {
+        this.cache.set(agentType.id, { agentType, at })
+      }
+      this.lastCacheRefresh = at
     }
-    this.lastCacheRefresh = at
 
     return agentTypesList
   }

@@ -1,5 +1,6 @@
 import { eq } from 'drizzle-orm'
 import { db, squadPresets } from '../db'
+import { ReadGeneration } from '../lib/infra/read-generation'
 import { squadPresetWorkflowsSchema, type SquadPreset as SquadPresetJson } from '@ficus/shared'
 import type { ScheduleTemplateYaml } from '../services/config-sync'
 import type { InferSelectModel } from 'drizzle-orm'
@@ -46,6 +47,7 @@ export class SquadPreset implements SquadPresetRow {
   private static allCached: SquadPreset[] | null = null
   private static cacheTimeout = 60_000 // 1 minute
   private static lastCacheRefresh = 0
+  private static reads = new ReadGeneration()
 
   constructor(row: SquadPresetRow) {
     Object.assign(this, row)
@@ -67,6 +69,7 @@ export class SquadPreset implements SquadPresetRow {
    * Invalidate the cache (call after upsert).
    */
   static invalidateCache(): void {
+    this.reads.invalidate()
     this.cache.clear()
     this.allCached = null
     this.lastCacheRefresh = 0
@@ -85,11 +88,12 @@ export class SquadPreset implements SquadPresetRow {
       return this.cache.get(id)!
     }
 
+    const isCurrent = this.reads.start()
     const [row] = await db.select().from(squadPresets).where(eq(squadPresets.id, id))
     if (!row) return null
 
     const squadPreset = new SquadPreset(row)
-    this.cache.set(id, squadPreset)
+    if (isCurrent()) this.cache.set(id, squadPreset)
     return squadPreset
   }
 
@@ -111,15 +115,18 @@ export class SquadPreset implements SquadPresetRow {
       return this.allCached
     }
 
+    const isCurrent = this.reads.start()
     const results = await db.select().from(squadPresets)
     const squadPresetsList = results.map((row) => new SquadPreset(row))
 
     // Populate caches
-    this.allCached = squadPresetsList
-    for (const st of squadPresetsList) {
-      this.cache.set(st.id, st)
+    if (isCurrent()) {
+      this.allCached = squadPresetsList
+      for (const st of squadPresetsList) {
+        this.cache.set(st.id, st)
+      }
+      this.lastCacheRefresh = Date.now()
     }
-    this.lastCacheRefresh = Date.now()
 
     return squadPresetsList
   }

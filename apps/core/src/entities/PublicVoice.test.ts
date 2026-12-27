@@ -3,6 +3,7 @@ import { eq, like } from 'drizzle-orm'
 import { db, publicVoices, settings } from '../db'
 import { eventEmitter } from '../lib/infra/event-emitter'
 import { publicVoiceSync } from '../services/config-sync'
+import { holdNextSelects } from '../test-utils/held-select'
 import { INSTANCE_DEFAULT_VOICE_SETTING_KEY, PublicVoice } from './PublicVoice'
 
 const prefix = `pv-entity-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
@@ -42,6 +43,35 @@ test('a voice change in the other Core process clears this process cache at once
     expect(await PublicVoice.instanceDefaultId()).toBe(chosenId)
   } finally {
     stopWatching()
+    await stopListening()
+    await db.delete(settings).where(eq(settings.key, INSTANCE_DEFAULT_VOICE_SETTING_KEY))
+    PublicVoice.invalidateCache()
+  }
+})
+
+test('a load under way when the other process announces a change does not become the cache', async () => {
+  const id = `${prefix}-peer`
+  await PublicVoice.setInstanceDefaultId('default')
+  let deliver: ((payload: string) => void) | undefined
+  const stopListening = await eventEmitter.startListening(async (_channel, callback) => {
+    deliver = callback
+    return async () => {}
+  })
+  const held = holdNextSelects(2)
+  try {
+    const overtaken = PublicVoice.instanceDefaultId()
+    await held.read
+    // The other process writes to the database only; its event arrives before the load finishes.
+    await db.insert(publicVoices).values({ id, name: 'Peer', base: 'Peer voice.' })
+    await db.insert(settings).values({ key: INSTANCE_DEFAULT_VOICE_SETTING_KEY, value: id })
+    deliver!(JSON.stringify({ event: 'publicVoices.changed', data: {}, source: 'peer-process' }))
+    held.release()
+
+    expect(await overtaken).toBe('default')
+    expect(await PublicVoice.instanceDefaultId()).toBe(id)
+    expect((await PublicVoice.find(id))?.base).toBe('Peer voice.')
+  } finally {
+    held.release()
     await stopListening()
     await db.delete(settings).where(eq(settings.key, INSTANCE_DEFAULT_VOICE_SETTING_KEY))
     PublicVoice.invalidateCache()
