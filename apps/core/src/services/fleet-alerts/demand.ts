@@ -189,10 +189,20 @@ const heldByWaitSql = sql`(message.metadata->>'source'
   OR (message.metadata->>'source' = 'workflow-wait-resolution' AND message.metadata->>'recoveryId' IS NOT NULL))`
 
 /**
+ * The active squad with this ID, as a LATERAL item. Joined to `active_squads` directly, Postgres may start
+ * from the squads, when it expects only one, and read the open work again for each of them.
+ */
+function activeSquadSql(squadId: SQL): SQL {
+  return sql`(SELECT id, manager_agent_id FROM active_squads WHERE id = ${squadId} OFFSET 0)`
+}
+
+/**
  * The base read of the snapshot. It runs every minute, so its work must follow the active streams and
- * unfinished work, not the agents, executions and messages a squad has collected. Every step therefore
- * starts from such rows and looks agents up by ID. `OFFSET 0` keeps Postgres from turning a lookup into a
- * join over the whole table, which it otherwise picks when it overestimates the rows of an earlier step.
+ * unfinished work, not the agents, executions and messages a squad has collected, nor the number of squads.
+ * Every step therefore starts from such rows and looks agents and squads up by ID. `OFFSET 0` keeps Postgres
+ * from turning a lookup into a join, which could read a whole table or repeat the earlier steps. What the
+ * last step joins to each squad is `MATERIALIZED` for the same reason: it is read once, however often it is
+ * joined.
  */
 export function squadDemandQuery(input: {
   now: Date
@@ -205,9 +215,8 @@ export function squadDemandQuery(input: {
   // Only an agent of an active squad has a readmission clock.
   const slotReadyAt = (agentId: SQL) => sql`(SELECT MAX(waiter.ended_at)
     FROM slot_waiters AS waiter
-    JOIN slot_pools AS pool ON pool.id = waiter.pool_id
+    CROSS JOIN LATERAL (SELECT squad_id FROM active_squad_pools WHERE id = waiter.pool_id OFFSET 0) AS pool
     JOIN agents AS owner ON owner.id = waiter.owner_agent_id AND owner.squad_id = pool.squad_id
-    JOIN active_squads AS owner_squad ON owner_squad.id = owner.squad_id
     WHERE waiter.owner_agent_id = ${agentId}
       AND waiter.status IN ('granted', 'canceled') AND waiter.ended_at <= ${now}::timestamptz)`
   const scheduleTargetId = sql`(CASE WHEN schedule.action->'target'->>'type' = 'agent'
@@ -226,6 +235,10 @@ export function squadDemandQuery(input: {
               OR maintenance.platform_lease_expires_at > ${now}::timestamptz
             )
         )
+    ), active_squad_pools AS MATERIALIZED (
+      SELECT pool.id, pool.squad_id
+      FROM slot_pools AS pool
+      CROSS JOIN LATERAL ${activeSquadSql(sql`pool.squad_id`)} AS squad
     ), paused_agents AS MATERIALIZED (
       -- From the few paused streams to their agents, never from every agent to the streams.
       SELECT DISTINCT member.agent_id AS id
@@ -249,7 +262,7 @@ export function squadDemandQuery(input: {
       SELECT execution.id, execution.agent_id
       FROM executions AS execution
       CROSS JOIN LATERAL (SELECT squad_id FROM agents WHERE id = execution.agent_id OFFSET 0) AS owner
-      JOIN active_squads AS squad ON squad.id = owner.squad_id
+      CROSS JOIN LATERAL ${activeSquadSql(sql`owner.squad_id`)} AS squad
       WHERE execution.status IN ('running', 'stopping')
         AND execution.run_started_at IS NOT NULL
         AND execution.run_started_at <= ${now}::timestamptz
@@ -276,7 +289,7 @@ export function squadDemandQuery(input: {
         SELECT id, squad_id, status, pending_dormancy_at FROM agents
         WHERE id = ${uuidOrNullSql(sql`message.recipient_id`)} OFFSET 0
       ) AS agent
-      JOIN active_squads AS squad ON squad.id = agent.squad_id
+      CROSS JOIN LATERAL ${activeSquadSql(sql`agent.squad_id`)} AS squad
       WHERE message.recipient_type = 'agent'
         AND message.read_at IS NULL
         AND message.delivered_at IS NULL
@@ -300,6 +313,11 @@ export function squadDemandQuery(input: {
             AND question.status = 'answered'
             AND question.answer_delivery_status IN ('pending', 'delivering')
           OFFSET 0))
+    ), unresolved_schedules AS MATERIALIZED (
+      -- Schedules whose last work stream is still open, collected once and only when a due schedule asks.
+      SELECT DISTINCT metadata->>'scheduleId' AS schedule_id
+      FROM work_streams
+      WHERE status IN ('active', 'queued') AND metadata->>'scheduleId' IS NOT NULL
     ), demand AS (
       SELECT agent.squad_id, execution.started_at AS demanded_at, agent.id AS agent_id,
         GREATEST(execution.started_at, ${slotReadyAt(sql`agent.id`)},
@@ -315,7 +333,7 @@ export function squadDemandQuery(input: {
       CROSS JOIN LATERAL (
         SELECT id, squad_id, status, pending_dormancy_at FROM agents WHERE id = execution.agent_id OFFSET 0
       ) AS agent
-      JOIN active_squads AS squad ON squad.id = agent.squad_id
+      CROSS JOIN LATERAL ${activeSquadSql(sql`agent.squad_id`)} AS squad
       WHERE execution.status = 'queued'
         AND (execution.startup_retry_at IS NULL OR execution.startup_retry_at <= ${now}::timestamptz)
         -- Match pickup's lifecycle gates, not merely the existence of a row.
@@ -341,11 +359,10 @@ export function squadDemandQuery(input: {
         SELECT squad_id, status FROM agents
         WHERE schedule.scope_type = 'agent' AND id = schedule.scope_id OFFSET 0
       ) AS scoped_agent ON true
-      JOIN active_squads AS squad
-        ON squad.id = CASE
-          WHEN schedule.scope_type = 'agent' THEN scoped_agent.squad_id
-          ELSE schedule.scope_id
-        END
+      CROSS JOIN LATERAL ${activeSquadSql(sql`CASE
+        WHEN schedule.scope_type = 'agent' THEN scoped_agent.squad_id
+        ELSE schedule.scope_id
+      END`)} AS squad
       WHERE schedule.enabled = true
         AND schedule.next_trigger_at IS NOT NULL
         AND schedule.next_trigger_at <= ${now}::timestamptz
@@ -376,15 +393,10 @@ export function squadDemandQuery(input: {
             )
           )
           AND schedule.schedule->>'skipIfUnresolved' IS DISTINCT FROM 'false'
-          AND EXISTS (
-            SELECT 1
-            FROM work_streams AS prior
-            WHERE prior.metadata->>'scheduleId' = schedule.id::text
-              AND prior.status IN ('active', 'queued')
-          )
+          AND EXISTS (SELECT 1 FROM unresolved_schedules WHERE schedule_id = schedule.id::text)
         )
 
-    ), aggregate_demand AS (
+    ), aggregate_demand AS MATERIALIZED (
       SELECT squad_id, count(*)::integer AS count, min(demanded_at) AS first_demand_at, min(unserved_since) AS unserved_since,
         array_agg(DISTINCT agent_id) FILTER (WHERE agent_id IS NOT NULL) AS agent_ids,
         jsonb_agg(jsonb_build_object('agentId', agent_id, 'since', unserved_since)) FILTER (WHERE agent_id IS NOT NULL) AS agent_demand,
@@ -396,7 +408,7 @@ export function squadDemandQuery(input: {
       SELECT stream.id, stream.squad_id, stream.agent_ids, stream.created_at, stream.last_admitted_at, stream.metadata,
         flow.created_at AS flow_created_at, flow.version, flow.activated, flow.state, flow.attempt_agents
       FROM work_streams AS stream
-      JOIN active_squads AS squad ON squad.id = stream.squad_id
+      CROSS JOIN LATERAL ${activeSquadSql(sql`stream.squad_id`)} AS squad
       LEFT JOIN LATERAL (
         SELECT * FROM work_stream_flow_runs WHERE work_stream_id = stream.id OFFSET 0
       ) AS flow ON true
@@ -451,7 +463,7 @@ export function squadDemandQuery(input: {
         jsonb_agg(agent_id ORDER BY agent_id) FILTER (WHERE available AND NOT waiting) AS participants
       FROM stream_crew
       GROUP BY stream_id
-    ), squad_streams AS (
+    ), squad_streams AS MATERIALIZED (
       SELECT stream.squad_id, jsonb_agg(jsonb_build_object(
         'id', stream.id, 'createdAt', stream.created_at, 'lastAdmittedAt', stream.last_admitted_at, 'flowCreatedAt', stream.flow_created_at,
         'flowVersion', stream.version, 'metadata', stream.metadata,
@@ -466,7 +478,7 @@ export function squadDemandQuery(input: {
       FROM active_streams AS stream
       LEFT JOIN stream_crews AS crew ON crew.stream_id = stream.id
       GROUP BY stream.squad_id
-    ), squad_messages AS (
+    ), squad_messages AS MATERIALIZED (
       SELECT message.squad_id, jsonb_agg(${flowMessageSql} || jsonb_build_object(
         'createdAt', message.created_at, 'readyAt', GREATEST(
           ${slotReadyAt(sql`message.recipient_id::uuid`)},

@@ -10,6 +10,7 @@ import { streamDemandClocksQuery, type StreamDemandRoute } from './scoped-progre
 const NOW = new Date('2026-08-18T12:00:00.000Z')
 const ACTIVE = 12
 const HISTORY = 4000
+const OTHER_SQUADS = 40
 
 interface PlanNode {
   'Relation Name'?: string
@@ -67,7 +68,12 @@ test('the snapshot reads active work, not the agents, streams and messages a squ
   const state = JSON.stringify(createWorkflowRun(definition))
   const source = JSON.stringify(resolveWorkflow({ kind: 'inline', definition }))
   const rollback = new Error('rollback')
-  const reads: Array<Record<string, number>> = []
+  type Reads = Record<string, number>
+  // One entry per state of the crew statistics: not analyzed, analyzed.
+  const alone: Reads[] = []
+  // The same, for each state of the squad statistics.
+  const small: Reads[][] = []
+  const large: Reads[][] = []
   await db
     .transaction(async (tx) => {
       await tx.execute(sql`CREATE FUNCTION pg_temp.fid(kind text, n int) RETURNS uuid LANGUAGE sql IMMUTABLE
@@ -137,6 +143,17 @@ test('the snapshot reads active work, not the agents, streams and messages a squ
         await tx.execute(sql`INSERT INTO executions (agent_id, status, started_at)
           SELECT pg_temp.fid('crew', n), 'queued', ${NOW.toISOString()}::timestamptz - interval '1 hour' FROM ${series}`)
       }
+      // Squads that other tests left behind, each with a pool and a due schedule that asks for its open stream.
+      const addOtherSquads = async () => {
+        const series = sql`generate_series(1, ${OTHER_SQUADS}::int) AS n`
+        await tx.execute(sql`INSERT INTO squads (id, name, purpose)
+          SELECT pg_temp.fid('squad', n), 'other-' || pg_temp.fid('squad', n), 'left over' FROM ${series}`)
+        await tx.execute(sql`INSERT INTO slot_pools (squad_id, key, capacity, created_by)
+          SELECT pg_temp.fid('squad', n), 'other', 1, 'test' FROM ${series}`)
+        await tx.execute(sql`INSERT INTO schedules (scope_type, scope_id, name, schedule, action, next_trigger_at)
+          SELECT 'squad', pg_temp.fid('squad', n), 'other', '{}', '{"type": "create_work_stream"}',
+            ${NOW.toISOString()}::timestamptz - interval '1 hour' FROM ${series}`)
+      }
       const measure = async (analyzed: boolean) => {
         await tx.execute(sql`SAVEPOINT crews`)
         await addCrews()
@@ -156,14 +173,27 @@ test('the snapshot reads active work, not the agents, streams and messages a squ
         ])
           for (const [table, rows] of Object.entries(await rowsRead(tx, query)))
             total[table] = (total[table] ?? 0) + rows
-        reads.push(total)
         await tx.execute(sql`ROLLBACK TO SAVEPOINT crews`)
+        return total
+      }
+      // Fresh statistics know every squad. Stale ones come from a time with a single squad, pool and schedule.
+      const measureSquadStatistics = async (into: Reads[][]) => {
+        for (const stale of [false, true]) {
+          await tx.execute(sql`ANALYZE squads, slot_pools, schedules`)
+          if (stale)
+            for (const table of ['squads', 'slot_pools', 'schedules'])
+              await tx.execute(sql`SELECT pg_restore_relation_stats('schemaname', 'public', 'relname', ${table}::text,
+                'relpages', (pg_relation_size(${table}::regclass) / 8192)::int, 'reltuples', 1::real)`)
+          into.push([await measure(false), await measure(true)])
+        }
       }
       await add(1, ACTIVE)
       await add(ACTIVE + 1, HISTORY)
-      for (const analyzed of [false, true]) await measure(analyzed)
+      for (const analyzed of [false, true]) alone.push(await measure(analyzed))
+      await addOtherSquads()
+      await measureSquadStatistics(small)
       await add(HISTORY + 1, HISTORY * 3)
-      for (const analyzed of [false, true]) await measure(analyzed)
+      await measureSquadStatistics(large)
       throw rollback
     })
     .catch((error) => {
@@ -171,17 +201,25 @@ test('the snapshot reads active work, not the agents, streams and messages a squ
     })
 
   // The same must hold whether or not the statistics know the crews.
-  for (const [before, after] of [
-    [reads[0]!, reads[2]!],
-    [reads[1]!, reads[3]!],
-  ] as const) {
+  for (const crews of [0, 1]) {
     // The fixture is really read, so an empty result cannot pass.
     for (const table of ['agents', 'work_streams', 'work_stream_flow_runs', 'executions', 'inbox', 'slot_waiters'])
-      expect(before[table]).toBeGreaterThanOrEqual(3)
-    for (const [table, rows] of Object.entries(after)) {
-      expect({ table, few: rows < HISTORY / 4 }).toEqual({ table, few: true })
-      // Three times the history; other tests' leftovers may add a row or two.
-      expect({ table, grew: rows > (before[table] ?? 0) + 20 }).toEqual({ table, grew: false })
-    }
+      expect(alone[crews]![table]).toBeGreaterThanOrEqual(3)
+    // Another squad costs its own rows (one per table here, read by up to two of the statements), not another
+    // read of the open work, which would add ACTIVE rows per squad.
+    for (const after of small)
+      for (const [table, rows] of Object.entries(after[crews]!))
+        expect({ table, perSquad: rows > (alone[crews]![table] ?? 0) + 2 * OTHER_SQUADS + 20 }).toEqual({
+          table,
+          perSquad: false,
+        })
+    // Every pair, because the statistics can also change between two reads: from stale to fresh or back.
+    for (const before of small)
+      for (const after of large)
+        for (const [table, rows] of Object.entries(after[crews]!)) {
+          expect({ table, few: rows < HISTORY / 4 }).toEqual({ table, few: true })
+          // Three times the history; other tests' leftovers may add a row or two.
+          expect({ table, grew: rows > (before[crews]![table] ?? 0) + 20 }).toEqual({ table, grew: false })
+        }
   }
 }, 60_000)
