@@ -2,6 +2,7 @@ import { describe, test, expect, beforeEach, mock } from 'bun:test'
 import { WebSocketManager } from './manager'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { setupEventBridge } from './bridge'
+import type { Identity } from '../rbac'
 
 describe('WebSocket Event Bridge', () => {
   test('broadcasts schedule health transitions to collection and instance topics', () => {
@@ -447,6 +448,94 @@ describe('WebSocket Event Bridge', () => {
     releaseFirst()
     await Bun.sleep(0)
     expect(delivered).toEqual([`delete:${item.id}`, `upsert:${other.item.id}`, `upsert:${item.id}`])
+  })
+
+  describe('Activity access after a change', () => {
+    const squadId = '22222222-2222-4222-8222-222222222222'
+    const agentId = '11111111-1111-4111-8111-111111111111'
+    const topic = `squadActivity:${squadId}`
+
+    /** A person and an agent subscribed to a squad's Activity, and who had their access read since. */
+    async function subscribers() {
+      const reads: string[] = []
+      let answer = Promise.resolve()
+      const activity = new WebSocketManager(async (identity) => {
+        reads.push(identity.type)
+        await answer
+        return { agentsRead: true, workstreamsRead: true, inbox: { mode: 'none' } }
+      })
+      const connect = async (identity: Identity) => {
+        const ws = { send: mock((_data: string) => 0) }
+        await activity.subscribe(activity.addClient(ws as never, identity), topic)
+        ws.send.mockClear()
+        return ws
+      }
+      const person = await connect({ type: 'user', userId: '33333333-3333-4333-8333-333333333333' })
+      const agent = await connect({ type: 'agent', agentId, squadId })
+      reads.length = 0
+      setupEventBridge(activity)
+      /** Access reads wait until the returned function is called. */
+      const hold = () => {
+        const gate = Promise.withResolvers<void>()
+        answer = gate.promise
+        return gate.resolve
+      }
+      return { reads, person, agent, hold }
+    }
+
+    test.each([
+      { event: 'agent.updated', emit: () => eventEmitter.emit('agent.updated', { agentId, squadId }) },
+      {
+        event: 'agent.deleted',
+        emit: () => eventEmitter.emit('agent.deleted', { agentId, squadId, ownerUserId: null }),
+      },
+    ])('$event has only the access of agents read again', async ({ emit }) => {
+      const { reads } = await subscribers()
+      emit()
+      expect(reads).toEqual(['agent'])
+    })
+
+    test('an archived squad has the access of everyone read again', async () => {
+      const { reads } = await subscribers()
+      eventEmitter.emit('squad.archived', { squadId })
+      expect(reads).toEqual(['user', 'agent'])
+    })
+
+    test('a row being delivered while an agent is updated reaches everyone who may still see it', async () => {
+      const { person, agent, hold } = await subscribers()
+      const release = hold()
+      const delivered = [person, agent].map((ws) => {
+        const frame = Promise.withResolvers<string>()
+        ws.send.mockImplementation((data) => {
+          frame.resolve(JSON.parse(data).event)
+          return 0
+        })
+        return frame.promise
+      })
+      eventEmitter.emit('squadActivity.projected', {
+        squadId,
+        operation: 'upsert',
+        item: {
+          id: 'row',
+          at: '2026-08-20T00:00:00.000Z',
+          agentId: null,
+          agentTypeId: null,
+          kind: 'workstream',
+          summary: 'row',
+          preview: [{ text: 'row' }],
+          ref: { type: 'workstream', workStreamId: 'stream-1' },
+        },
+        quietEligible: true,
+        accessScope: 'workstreams',
+        inboxRecipientId: null,
+        agentTypeRequiresAgentsRead: false,
+      })
+      eventEmitter.emit('agent.updated', { agentId, squadId })
+      release()
+      expect(await Promise.all(delivered)).toEqual(['squadActivity.projected', 'squadActivity.projected'])
+      expect(person.send).toHaveBeenCalledTimes(1)
+      expect(agent.send).toHaveBeenCalledTimes(1)
+    })
   })
 
   test('bounds a stalled Activity queue and falls back to reconciliation', async () => {

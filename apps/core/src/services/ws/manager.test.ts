@@ -909,11 +909,15 @@ describe('WebSocketManager', () => {
     const revalidation = raceManager.revalidateActivitySubscriptions(squadAId)
     expect(lookups).toHaveLength(2)
 
+    // The old answer is not used: the delivery asks again instead.
     lookups[0].resolve({ agentsRead: true, workstreamsRead: true, inbox: { mode: 'none' } })
-    await broadcast
+    for (let turn = 0; turn < 100 && lookups.length < 3; turn++) await Promise.resolve()
+    expect(lookups).toHaveLength(3)
     expect(ws.send).not.toHaveBeenCalled()
     lookups[1].resolve(null)
     await revalidation
+    lookups[2].resolve(null)
+    await broadcast
     expect(ws.send).toHaveBeenCalledTimes(1)
     expect(JSON.parse(ws.send.mock.calls[0][0] as string)).toMatchObject({
       event: 'squadActivity.accessRevoked',
@@ -1122,21 +1126,6 @@ describe('WebSocketManager', () => {
     })
   })
 
-  test('cleans pending Activity generations invalidated by revalidation', async () => {
-    const lookup = Promise.withResolvers<any>()
-    const pendingManager = new WebSocketManager(async () => lookup.promise)
-    const ws = openSocket()
-    const client = pendingManager.addClient(ws, adminIdentity)
-    const squadId = crypto.randomUUID()
-    const subscription = pendingManager.subscribe(client, `squadActivity:${squadId}`)
-    expect(pendingManager.getDiagnostics().activityTopicGenerations).toBe(1)
-    await pendingManager.revalidateActivitySubscriptions(squadId)
-    expect(pendingManager.getDiagnostics().activityTopicGenerations).toBe(0)
-    lookup.resolve({ agentsRead: true, workstreamsRead: true, inbox: { mode: 'none' } })
-    await subscription
-    expect(pendingManager.getDiagnostics()).toMatchObject({ subscriptions: 0, activityTopicGenerations: 0 })
-  })
-
   test('contains asynchronous Activity subscription lookup failures', async () => {
     const failedManager = new WebSocketManager(async () => {
       throw new Error('database unavailable')
@@ -1267,6 +1256,15 @@ describe('WebSocketManager', () => {
 
     const activityTopic = `squadActivity:${squadAId}`
     const full = { agentsRead: true, workstreamsRead: true, inbox: { mode: 'none' as const } }
+    const narrowed = { ...full, workstreamsRead: false }
+    /** Everything that has Activity access checked again. */
+    const rechecks = [
+      { recheck: 'a role change', run: (activity: WebSocketManager) => activity.invalidateAccessCache() },
+      {
+        recheck: 'a check of the squad',
+        run: (activity: WebSocketManager) => void activity.revalidateActivitySubscriptions(squadAId),
+      },
+    ]
 
     /** A manager whose Activity access reads wait for the test to answer them, in order. */
     function activityManager() {
@@ -1285,13 +1283,15 @@ describe('WebSocketManager', () => {
       return { activity, lookups, asked, ws, client: activity.addClient(ws, adminIdentity) }
     }
 
-    test.each([
-      { change: 'still held', access: full },
-      { change: 'taken away', access: null },
-    ])('an Activity subscription is answered when access was $change', async ({ access }) => {
+    test.each(
+      rechecks.flatMap((recheck) => [
+        { ...recheck, change: 'still held', access: full },
+        { ...recheck, change: 'taken away', access: null },
+      ])
+    )('an Activity subscription is answered after $recheck with access $change', async ({ run, access }) => {
       const { activity, lookups, asked, ws, client } = activityManager()
       const subscription = activity.subscribe(client, activityTopic)
-      activity.invalidateAccessCache()
+      run(activity)
       lookups[0]!.resolve(full)
       await asked(2)
       lookups[1]!.resolve(access)
@@ -1304,10 +1304,13 @@ describe('WebSocketManager', () => {
       expect(activity.getDiagnostics().activityTopicGenerations).toBe(access ? 1 : 0)
     })
 
-    test.each([
-      { change: 'still held', access: full, event: 'squadActivity.projected' },
-      { change: 'taken away', access: null, event: 'squadActivity.accessRevoked' },
-    ])('an Activity row being delivered follows access that was $change', async ({ access, event }) => {
+    test.each(
+      rechecks.flatMap((recheck) => [
+        { ...recheck, change: 'still held', access: full, event: 'squadActivity.projected' },
+        { ...recheck, change: 'narrowed', access: narrowed, event: 'squadActivity.accessRevoked' },
+        { ...recheck, change: 'taken away', access: null, event: 'squadActivity.accessRevoked' },
+      ])
+    )('an Activity row being delivered during $recheck follows access $change', async ({ run, access, event }) => {
       const { activity, lookups, asked, ws, client } = activityManager()
       const subscription = activity.subscribe(client, activityTopic)
       lookups[0]!.resolve(full)
@@ -1331,13 +1334,26 @@ describe('WebSocketManager', () => {
         inboxRecipientId: null,
         agentTypeRequiresAgentsRead: false,
       })
-      activity.invalidateAccessCache() // reads for its own revalidation: lookups[2]
+      run(activity) // reads for its own revalidation: lookups[2]
       lookups[1]!.resolve(full)
       await asked(4)
       lookups[3]!.resolve(access)
       await delivery
       lookups[2]!.resolve(access)
       expect(sent(ws).map((frame) => frame.event)).toEqual([event])
+    })
+
+    test('checking one squad again leaves a running check of another squad to finish', async () => {
+      const { activity, lookups, ws, client } = activityManager()
+      const subscription = activity.subscribe(client, activityTopic)
+      lookups[0]!.resolve(full)
+      await subscription
+      ws.send.mockClear()
+      const revalidation = activity.revalidateActivitySubscriptions(squadAId)
+      await activity.revalidateActivitySubscriptions(squadBId)
+      lookups[1]!.resolve(null)
+      await revalidation
+      expect(sent(ws).map((frame) => frame.event)).toEqual(['squadActivity.accessRevoked'])
     })
   })
 
