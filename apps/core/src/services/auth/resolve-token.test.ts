@@ -71,6 +71,7 @@ describe('resolveToken — disabled agent-token owner', () => {
         userId: user.id,
       },
       deviceTokenId: null,
+      credential: { kind: 'agent-token', id: expect.any(String), expiresAt: null },
     })
 
     const owner = await User.findById(user.id)
@@ -123,6 +124,7 @@ describe('resolveToken — FICUS_PASSWORD gated on admin passkey', () => {
     expect(await resolveTokenContext(testPassword)).toEqual({
       identity: { type: 'legacy' },
       deviceTokenId: null,
+      credential: { kind: 'bootstrap', id: expect.any(String), expiresAt: null },
     })
   })
 
@@ -219,6 +221,7 @@ describe('resolveTokenContext — session sign-in origin', () => {
     expect(await resolveTokenContext(token)).toEqual({
       identity: { type: 'user', userId: user.id },
       deviceTokenId: null,
+      credential: { kind: 'session', id: expect.any(String), expiresAt: expect.any(Date) },
       signInOrigin: 'https://old.example.com',
     })
     expect((await resolveTokenContext(user.token))?.signInOrigin).toBeNull()

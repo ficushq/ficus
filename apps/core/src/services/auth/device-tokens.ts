@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'crypto'
 import { and, desc, eq, inArray, isNull } from 'drizzle-orm'
 import { db } from '../../db'
 import { deviceTokens, users } from '../../db/schema'
-import { publishDeviceTokenRevocation } from './device-token-events'
+import { announceEnded } from './access-events'
 
 /** Per-device tokens carry this prefix so resolveToken can route them without a DB hit for other kinds. */
 export const DEVICE_TOKEN_PREFIX = 'ficus_dev_'
@@ -67,7 +67,7 @@ export async function listDeviceTokens(userId: string): Promise<DeviceTokenSumma
 }
 
 interface RevokeDeviceTokenDependencies {
-  publishRevocation: typeof publishDeviceTokenRevocation
+  announce: typeof announceEnded
 }
 
 /**
@@ -89,7 +89,7 @@ export async function revokeDeviceToken(
     .where(and(eq(deviceTokens.id, id), eq(deviceTokens.userId, userId), isNull(deviceTokens.revokedAt)))
     .returning({ id: deviceTokens.id })
   if (!res[0]) return false
-  await (dependencies.publishRevocation ?? publishDeviceTokenRevocation)(res[0].id)
+  await (dependencies.announce ?? announceEnded)('device', [res[0].id])
   return true
 }
 

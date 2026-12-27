@@ -3,6 +3,8 @@ import { Hono } from 'hono'
 import { getOpenAIServiceKey } from '../services/integrations/openai-services/settings'
 import { createLogger } from '../lib/infra/logger'
 import { requirePermission } from '../middleware/require-permission'
+import { requestStillAuthorized } from '../middleware/access-checks'
+import { endCallWithAccess, realtimeCallId } from '../services/voice-calls'
 
 const log = createLogger('voice-session')
 
@@ -60,6 +62,12 @@ export const voiceSessionRouter = new Hono().post('/', requirePermission('ai:voi
         },
       })
     }
+
+    const callId = realtimeCallId(realtimeResponse.headers.get('location'))
+    const auth = c.get('authContext')
+    if (!callId) log.warn('OpenAI answered a voice call without its id; it cannot be ended from here')
+    else if (auth && !(await endCallWithAccess(auth, callId, requestStillAuthorized(c))))
+      return c.json({ error: 'Your access ended while the call was starting.' }, 401)
 
     return new Response(await realtimeResponse.text(), {
       status: 200,

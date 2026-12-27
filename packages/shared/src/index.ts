@@ -178,3 +178,5 @@ export * from './public-voice-progress'
 export * from './ghcr-pull'
 
 export * from './log-search'
+
+export * from './access-close'

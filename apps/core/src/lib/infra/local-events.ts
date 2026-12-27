@@ -6,7 +6,7 @@ import { createLogger } from './logger'
  * Authenticated HTTP transport for best-effort cross-process events.
  *
  * The API and worker exchange eight channels: `app_events`, `agent_control`,
- * `secret_changed`, `setting_changed`, `device_token_revoked`,
+ * `secret_changed`, `setting_changed`, `access_changed`,
  * `instance_maintenance_changed`, `system_restart`, and `farm_watching`. Notifications dispatch
  * locally and are forwarded to the configured peer without acknowledgement or
  * persistence. The ONE retry the transport performs is a short, bounded one
@@ -58,7 +58,7 @@ export const LOCAL_EVENT_CHANNELS = [
   'agent_control',
   'secret_changed',
   'setting_changed',
-  'device_token_revoked',
+  'access_changed',
   'instance_maintenance_changed',
   'system_restart',
   'farm_watching',

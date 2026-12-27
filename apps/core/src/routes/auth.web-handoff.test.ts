@@ -12,9 +12,8 @@ import { createDeviceToken, revokeDeviceToken } from '../services/auth/device-to
 import { resolveTokenContext } from '../services/auth/resolve-token'
 import { primaryWebOrigin } from '../services/auth/web-origins'
 import { consumeWsTicket } from '../services/auth/ws-ticket'
-import { DeviceConnectionRegistry } from '../services/auth/device-connection-registry'
-import { findActiveDeviceTokenIds } from '../services/auth/device-tokens'
-import { withDeviceRevocation } from '../services/ws/device-revocation'
+import { ConnectionRegistry } from '../services/auth/connection-registry'
+import { withConnectionAccess } from '../services/ws/connection-access'
 
 const PREFIX = 'web-handoff-route'
 
@@ -80,6 +79,7 @@ describe('web handoff routes', () => {
     expect(await resolveTokenContext(token)).toEqual({
       identity: { type: 'user', userId: user.id },
       deviceTokenId: device.id,
+      credential: { kind: 'session', id: expect.any(String), expiresAt: expect.any(Date) },
       // No Origin on this exchange, so the session records the primary origin.
       signInOrigin: primaryWebOrigin(),
     })
@@ -188,13 +188,15 @@ describe('web handoff routes', () => {
     const context = await consumeWsTicket(ticket)
     expect(context?.deviceTokenId).toBe(device.id)
 
-    const registry = new DeviceConnectionRegistry(findActiveDeviceTokenIds)
+    const registry = new ConnectionRegistry()
     const raw = { close: mock(() => {}) }
     const delegate = { onOpen: mock(async () => {}), onMessage: mock(() => {}), onClose: mock(() => {}) }
-    const handlers = withDeviceRevocation(context!, delegate, registry)
+    const handlers = withConnectionAccess(context!, delegate, {}, registry)
     await handlers.onOpen?.({} as never, { raw } as never)
-    await revokeDeviceToken(user.id, device.id, { publishRevocation: async (id) => registry.revoke(id) })
-    expect(raw.close).toHaveBeenCalledWith(4401, 'Authentication revoked')
+    await revokeDeviceToken(user.id, device.id, {
+      announce: async (subject, ids) => registry.apply({ kind: 'ended', subject, ids }),
+    })
+    expect(raw.close).toHaveBeenCalledWith(4401, 'This device is no longer paired. Pair it again.')
   })
 
   it('rejects a malformed exchange without a cookie', async () => {

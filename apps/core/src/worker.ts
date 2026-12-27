@@ -59,6 +59,8 @@ import { claimPeriodicSandboxMaintenance } from './services/sandbox/factory'
 import { setPrecompactionLifecycleSink, registerPrecompactionEviction } from './services/agent/precompaction/registry'
 import { markWorkerStopping, precompactionLifecycleSink } from './services/execution/session-state'
 import { Agent } from './entities/Agent'
+import { onPeerAccessChange } from './services/auth/access-events'
+import { invalidatePermissionCache } from './services/rbac/permissions'
 import { registerBuiltinHooks } from './services/turn-hooks'
 import {
   startLocalDeploymentHealthPoller,
@@ -1005,6 +1007,8 @@ async function startup(): Promise<void> {
   registerConcurrencyReleaseListeners()
 
   // Listen for unified control signals
+  // Role changes are made in the API process; this one only caches what they allow.
+  await onPeerAccessChange(() => invalidatePermissionCache())
   await listen('agent_control', (payload) => {
     try {
       const signal = JSON.parse(payload)

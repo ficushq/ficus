@@ -120,6 +120,7 @@ describe('monitor tokens', () => {
     expect(await resolveTokenContext(token, { allowMonitorTokens: true })).toEqual({
       identity: { type: 'agent', agentId: agent.id, squadId: squad.id, monitorId: monitor.id },
       deviceTokenId: null,
+      credential: { kind: 'agent-token', id: expect.any(String), expiresAt: expect.any(Date) },
     })
   })
 
