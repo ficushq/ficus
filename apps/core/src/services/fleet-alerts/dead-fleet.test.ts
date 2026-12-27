@@ -682,11 +682,11 @@ describe('dead fleet reconciliation', () => {
       await reconcileAt(new Date(progressedAt.getTime() + WINDOW))
       expect((await notifications(incident!.id)).filter((row) => row.kind === 'alert')).toHaveLength(2)
       expect((await incidents())[0]!.startedAt).toEqual(progressedAt)
-      expect((await incidents())[0]!.details).toMatchObject({ oldestDemandAt: START.toISOString() })
+      expect((await incidents())[0]!.details).toMatchObject({ oldestDemandAt: progressedAt.toISOString() })
     }
   )
 
-  test('own progress moves a pending episode clock and preserves the original backlog age', async () => {
+  test('own progress moves a pending episode clock and the age of its work', async () => {
     await db.insert(workStreams).values({
       squadId,
       title: 'Pending episode progress',
@@ -714,7 +714,7 @@ describe('dead fleet reconciliation', () => {
     await reconcileAt(at(32 * 60_000))
     const next = (await incidents()).find((incident) => incident.id !== pending!.id)!
     expect(next.startedAt).toEqual(at(29.5 * 60_000))
-    expect(next.details).toMatchObject({ oldestDemandAt: START.toISOString() })
+    expect(next.details).toMatchObject({ oldestDemandAt: at(29.5 * 60_000).toISOString() })
     expect(await notifications(next.id)).toEqual([])
   })
 

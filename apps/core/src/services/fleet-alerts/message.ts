@@ -3,7 +3,7 @@ import type { ProviderHealthKind } from '@ficus/shared/provider-health'
 import { SLOT_KEY_PATTERN } from '../slots/types'
 import { SANDBOX_OVERLOAD_STALE_MS } from './audience-policy'
 import type { FleetIncidentNotificationClaim } from './store'
-import { parseStalledWork } from './stalled-work'
+import { FOREGROUND_PROGRESS_WINDOW_MS, parseStalledWork } from './stalled-work'
 
 /** Display names resolved at delivery time, so a rename is reflected and no raw ID reaches a reader. */
 export interface FleetIncidentNames {
@@ -120,8 +120,21 @@ function linkText(value: string): string {
 
 /** The agents and streams of a stall as linked lines, or only their number for readers who may not see them. */
 function stalledLines(details: Record<string, unknown>, names: FleetIncidentNames, now: Date): string[] {
-  const { items, count } = parseStalledWork(details)
-  if (!items.length) return []
+  const { items, count, unlisted } = parseStalledWork(details)
+  const minutes = FOREGROUND_PROGRESS_WINDOW_MS / 60_000
+  const rest = [
+    ...(unlisted.recent
+      ? [
+          `- ${unlisted.recent === 1 ? '1 work item' : `${unlisted.recent} work items`} ready for less than ${minutes} minutes`,
+        ]
+      : []),
+    ...(unlisted.schedules
+      ? [
+          `- ${unlisted.schedules === 1 ? '1 overdue schedule' : `${unlisted.schedules} overdue schedules`}, not yet assigned to an agent or work stream`,
+        ]
+      : []),
+  ]
+  if (!items.length) return rest.length ? ['Work items:', ...rest] : []
   const visible = names.stalled
   const named = items.flatMap((item) => {
     const agent = item.agentId ? visible?.agents.get(item.agentId) : undefined
@@ -136,12 +149,21 @@ function stalledLines(details: Record<string, unknown>, names: FleetIncidentName
     const since = `${item.since.toISOString().slice(0, 16).replace('T', ' ')} UTC`
     return [
       `- ${[agentLink, streamLink].filter(Boolean).join(' on ')}: no progress since ${since} (${formatFleetDuration(now.getTime() - item.since.getTime())})` +
-        (item.toolName ? `, in a \`${item.toolName}\` call far past its time limit` : ''),
+        (item.toolName ? `, in a \`${item.toolName}\` call far past its time limit` : '') +
+        (item.items ? `, ${item.items} work items` : ''),
     ]
   })
-  if (!named.length) return [`Stuck: ${count === 1 ? '1 agent or work stream' : `${count} agents or work streams`}`]
-  const more = count - named.length
-  return ['Stuck:', ...named, ...(more > 0 ? [`- and ${more} more`] : [])]
+  const some = (n: number) => (n === 1 ? '1 agent or work stream' : `${n} agents or work streams`)
+  if (!visible) return [`Stuck: ${some(count)}, not named because not every reader may see them`, ...rest]
+  const beyond = count - items.length
+  const unknown = items.length - named.length
+  return [
+    'Stuck:',
+    ...named,
+    ...(unknown ? [`- ${some(unknown)} that can no longer be looked up`] : []),
+    ...(beyond ? [`- and ${beyond} more, stuck for less time than these`] : []),
+    ...rest,
+  ]
 }
 
 /**

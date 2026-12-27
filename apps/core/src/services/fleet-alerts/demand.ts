@@ -21,7 +21,9 @@ import {
 import { agentsOfParkedFlowsSql, heldByParkedStreamSql } from '../work-streams/parked-crew'
 import { findOverdueToolCalls } from './overdue-tool-calls'
 import { SnapshotTimeLimit } from './snapshot-time-limit'
-import { stalledWorkBefore, type StalledWork } from './stalled-work'
+import { FOREGROUND_PROGRESS_WINDOW_MS, stalledWorkBefore, type StalledWork, type UnlistedWork } from './stalled-work'
+
+export { FOREGROUND_PROGRESS_WINDOW_MS }
 
 export interface SquadDemandSnapshot {
   count: number
@@ -36,15 +38,14 @@ export interface SquadDemandSnapshot {
   agentIds?: string[]
   /** The agents and streams without progress for the whole foreground window, longest first. */
   stalled?: StalledWork[]
+  /** Counted items that `stalled` does not contain. */
+  unlisted?: UnlistedWork
 }
 
 const liveAgentStatusSql = sql.join(
   [...LIVE_AGENT_STATUSES].map((status) => sql`${status}`),
   sql`, `
 )
-
-/** Maximum silence after an attributed start, assistant step or successful completion. */
-export const FOREGROUND_PROGRESS_WINDOW_MS = 30 * 60_000
 
 /** Freshness window for managed local apps and their owners' check-ins. */
 export const SUPERVISED_ACTIVITY_WINDOW_MS = 2 * 60 * 60_000
@@ -54,6 +55,7 @@ interface StreamDemand {
   flowCreatedAt?: string
   flowVersion?: number
   createdAt: string
+  lastAdmittedAt?: string | null
   metadata: unknown
   participants: string[]
   busy: boolean
@@ -384,7 +386,7 @@ export function squadDemandQuery(input: { now: Date }): SQL {
       GROUP BY squad_id
     )
     , active_streams AS MATERIALIZED (
-      SELECT stream.id, stream.squad_id, stream.agent_ids, stream.created_at, stream.metadata,
+      SELECT stream.id, stream.squad_id, stream.agent_ids, stream.created_at, stream.last_admitted_at, stream.metadata,
         flow.created_at AS flow_created_at, flow.version, flow.activated, flow.state, flow.attempt_agents
       FROM work_streams AS stream
       JOIN active_squads AS squad ON squad.id = stream.squad_id
@@ -444,7 +446,7 @@ export function squadDemandQuery(input: { now: Date }): SQL {
       GROUP BY stream_id
     ), squad_streams AS (
       SELECT stream.squad_id, jsonb_agg(jsonb_build_object(
-        'id', stream.id, 'createdAt', stream.created_at, 'flowCreatedAt', stream.flow_created_at,
+        'id', stream.id, 'createdAt', stream.created_at, 'lastAdmittedAt', stream.last_admitted_at, 'flowCreatedAt', stream.flow_created_at,
         'flowVersion', stream.version, 'metadata', stream.metadata,
         'busy', COALESCE(crew.busy, false),
         'state', CASE WHEN stream.activated THEN stream.state ELSE NULL END,
@@ -516,8 +518,8 @@ export async function getSquadDemandSnapshots(input: {
   for (const row of rows) {
     for (const stream of row.streams ?? []) {
       const readyTimes = [new Date(stream.createdAt).getTime()]
-      if (stream.flowCreatedAt && new Date(stream.flowCreatedAt) <= input.now)
-        readyTimes.push(new Date(stream.flowCreatedAt).getTime())
+      for (const time of [stream.flowCreatedAt, stream.lastAdmittedAt])
+        if (time && new Date(time) <= input.now) readyTimes.push(new Date(time).getTime())
       routesByStream.set(
         stream,
         runnableStreamRoutes(stream).map((route, index) => ({
@@ -540,7 +542,8 @@ export async function getSquadDemandSnapshots(input: {
     const messages = eligible.filter(
       (message) => message.agentStatus !== 'dormant' || wakingAgents.has(message.recipientId)
     )
-    const streamClocks = new Map<StreamDemand, number>()
+    const streams: StreamDemand[] = []
+    const streamClocks: number[] = []
     const waiting: StalledWork[] = (row.agentDemand ?? []).map((item) => ({
       agentId: item.agentId,
       since: new Date(item.since),
@@ -570,7 +573,8 @@ export async function getSquadDemandSnapshots(input: {
         waiting.push({ workStreamId: stream.id, agentId: group.agentIds[0], since: new Date(since) })
         return [since]
       })
-      if (unserved.length) streamClocks.set(stream, Math.min(...unserved))
+      if (unserved.length) streams.push(stream)
+      streamClocks.push(...unserved)
     }
     // A run stuck in a tool call still looks busy to every other source, and an agent without a stream
     // has no other source at all. Count it unless its stream is already listed as stalled.
@@ -579,7 +583,6 @@ export async function getSquadDemandSnapshots(input: {
       (call) =>
         !waiting.some((item) => item.workStreamId && item.agentId === call.agentId && item.since <= stalledCutoff)
     )
-    const streams = [...streamClocks.keys()]
     const dates = [
       ...streams.map((stream) => new Date(stream.createdAt).getTime()),
       ...messages.map((message) => new Date(message.createdAt).getTime()),
@@ -593,23 +596,33 @@ export async function getSquadDemandSnapshots(input: {
       ),
     }))
     const unservedTimes = [
-      ...streamClocks.values(),
+      ...streamClocks,
       ...messageClocks.map((message) => message.since.getTime()),
       ...overdueAlone.map((call) => call.since.getTime()),
     ]
-    const stalled = stalledWorkBefore(stalledCutoff, [
+    // Everything counted that belongs to an agent or a stream, so the alert can account for all of it.
+    const work: StalledWork[] = [
       ...waiting,
       ...messageClocks,
-      ...overdue.map((call) => ({ agentId: call.agentId, since: call.since, toolName: call.toolName })),
-    ])
+      ...overdue.map((call) => ({
+        agentId: call.agentId,
+        since: call.since,
+        toolName: call.toolName,
+        ...(overdueAlone.includes(call) ? {} : { items: 0 }),
+      })),
+    ]
+    const stalled = stalledWorkBefore(stalledCutoff, work)
+    const recent = work.reduce((sum, item) => sum + (item.since > stalledCutoff ? (item.items ?? 1) : 0), 0)
+    const schedules = Number(row.count) - (row.agentDemand ?? []).length
     if (row.unservedSince) unservedTimes.push(new Date(row.unservedSince).getTime())
     // An undispatched stream or a schedule may still need routing/spawning.
     // Keep its demand, but do not invent a provider explanation for it.
     snapshots.set(row.squadId, {
-      count: Number(row.count) + messages.length + streams.length + overdueAlone.length,
+      count: Number(row.count) + messages.length + streamClocks.length + overdueAlone.length,
       firstDemandAt: dates.length ? new Date(Math.min(...dates)) : null,
       unservedSince: unservedTimes.length ? new Date(Math.min(...unservedTimes)) : null,
       ...(stalled.length ? { stalled } : {}),
+      ...(recent || schedules ? { unlisted: { recent, schedules } } : {}),
       ...(!row.unknownRoutes && streams.length === 0 && overdueAlone.length === 0 && dates.length > 0
         ? { agentIds: [...new Set([...(row.agentIds ?? []), ...messages.map((message) => message.recipientId)])] }
         : {}),

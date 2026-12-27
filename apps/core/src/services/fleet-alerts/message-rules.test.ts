@@ -276,13 +276,17 @@ describe('the stall check agrees with delivery on', () => {
     const assignment = { source: 'workflow', workStreamId: streamId, attemptId: 1 }
     expect(await answers(await store(assignment))).toEqual(CURRENT)
     expect(await answers(await store({ ...assignment, attemptId: 2 }))).toEqual(NOT_CURRENT)
-    // A readmission notice waits while the agent is queued for a slot; the assignment itself does not.
+    // Whatever starts or continues the attempt waits while the agent is queued for a slot. Other mail does not.
     const readmission = await store({ ...assignment, workStreamReadmission: true })
     expect(await answers(readmission)).toEqual(CURRENT)
     const [pool] = await db.insert(slotPools).values({ squadId, key: 'heavy', createdBy: 'test' }).returning()
     await db.insert(slotWaiters).values({ poolId: pool!.id, ownerAgentId: agentId, status: 'queued' })
     expect(await answers(readmission)).toEqual(NOT_CURRENT)
-    expect(await answers(await store(assignment))).toEqual(CURRENT)
+    expect(await answers(await store(assignment))).toEqual(NOT_CURRENT)
+    expect(
+      await answers(await store({ source: 'workflow-wait-resolution', workStreamId: streamId, attemptId: 1 }))
+    ).toEqual(CURRENT)
+    expect(await answers(await store({}))).toEqual(CURRENT)
   })
 
   test('workflow-wait-resolution', async () => {

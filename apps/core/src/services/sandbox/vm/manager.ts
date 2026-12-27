@@ -1112,7 +1112,10 @@ export class VmSandboxManager implements ISandboxManager {
           } else {
             readyLine = `${readyLine} readiness=ready`
           }
-          log.info(readyLine)
+          // The keep-warm sweep ensures every box in use once a minute. When the box is listening and its
+          // setup is current, nothing was started, so do not report it like a start.
+          if (skipSetup && opts.boxLiveness === 'listening' && setupResult.readiness === 'ready') log.debug(readyLine)
+          else log.info(readyLine)
         } catch (err) {
           log.warn(`Failed to format "Box ready" summary line for ${sandboxId} (measurement only, non-fatal):`, err)
         }

@@ -21,6 +21,7 @@ import { prepareInboxDelivery } from '../inbox/inboxDelivery'
 import { InboxMessage } from '../../entities/InboxMessage'
 import { WorkStream } from '../../entities/WorkStream'
 import { attachFlow, dispatchFlow, ensureFlowDispatch, advanceFlow, getFlow, isCurrentFlowMessage } from './execution'
+import { loadStreamSlotWaits } from '../work-streams/slot-waits'
 import { openWait, closeOpenWaits } from '../work-streams/waits'
 import { pauseWorkStream } from '../work-streams/pause'
 import { parkWorkStream, promoteEligibleQueuedStreams, runSquadAdmissionMaintenance } from '../work-streams/admission'
@@ -214,6 +215,43 @@ test('readmission stays pending behind a queued slot and rechecks the slot at ac
   await db.update(slotWaiters).set({ status: 'canceled', endedAt: new Date() }).where(eq(slotWaiters.id, waiter!.id))
   await ensureFlowDispatch(id)
   expect(await executionRows(agentId)).toHaveLength(2)
+})
+
+test('an assignment behind a queued slot does not hold up other mail, and comes with the grant', async () => {
+  const { id, agentId, squadId } = await fixture(false, false)
+  const [assignment] = await db
+    .select()
+    .from(inbox)
+    .where(eq(inbox.idempotencyKey, `flow:${id}:1`))
+  // As when it arrived during a turn it could not join.
+  await db.update(inbox).set({ readAt: null, deliveredAt: null }).where(eq(inbox.id, assignment!.id))
+  const [pool] = await db.insert(slotPools).values({ squadId, key: 'held', createdBy: 'test' }).returning()
+  const [waiter] = await db.insert(slotWaiters).values({ poolId: pool!.id, ownerAgentId: agentId }).returning()
+  const mail = async (content: string) =>
+    (
+      await db
+        .insert(inbox)
+        .values({ recipientType: 'agent', recipientId: agentId, senderType: 'system', content })
+        .returning()
+    )[0]!.id
+  const delivered = async (messageId: string) =>
+    (await db.select().from(inbox).where(eq(inbox.id, messageId)))[0]!.deliveredAt !== null
+
+  const first = await mail('From the manager')
+  await ensureFlowDispatch(id)
+  expect(await executionRows(agentId)).toHaveLength(2)
+  expect(await delivered(first)).toBe(true)
+  expect(await delivered(assignment!.id)).toBe(false)
+  // Its attempt waits for the slot, and says so.
+  expect((await loadStreamSlotWaits([id])).get(id)).toMatchObject({ poolKey: 'held', attemptId: 1 })
+
+  await db.update(executions).set({ status: 'completed', endedAt: new Date() }).where(eq(executions.agentId, agentId))
+  await db.update(slotWaiters).set({ status: 'granted', endedAt: new Date() }).where(eq(slotWaiters.id, waiter!.id))
+  const grant = await mail('Slot granted')
+  await ensureFlowDispatch(id)
+  expect(await executionRows(agentId)).toHaveLength(3)
+  expect(await delivered(grant)).toBe(true)
+  expect(await delivered(assignment!.id)).toBe(true)
 })
 
 // Gate fixtures use the same durable waits consumed by dispatch and final inbox acceptance.

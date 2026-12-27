@@ -103,15 +103,43 @@ describe('fleet incident messages', () => {
         'Stuck:\n' +
           `- [engineer 9f6c186f](ficus:agent:${agentId}) on [#2187 Fix \\[x\\]\\(https://evil.example\\) \\# now](ficus:ws:2187): ` +
           'no progress since 2026-09-23 11:15 UTC (45m), in a `squad_bash` call far past its time limit\n' +
-          '- and 6 more'
+          '- and 6 more, stuck for less time than these'
       )
       expect(JSON.stringify(message.push)).not.toContain('2187')
     })
 
     test('are only counted for readers who may not see them', () => {
       const message = renderFleetIncidentMessage(claim({ details }), { squadName: 'Source' }, NOW)
-      expect(message.content).toEndWith('Stuck: 7 agents or work streams')
+      expect(message.content).toEndWith(
+        'Stuck: 7 agents or work streams, not named because not every reader may see them'
+      )
       expect(message.content).not.toContain(agentId.slice(0, 8))
+    })
+
+    test('come with every counted item that is not one of them', () => {
+      const names = { agents: new Map([[agentId, 'engineer']]), workStreams: new Map() }
+      const since = ago(45).toISOString()
+      const render = (more: Record<string, unknown>) =>
+        renderFleetIncidentMessage(claim({ details: { demandCount: 6, ...more } }), { stalled: names }, NOW).content
+      expect(
+        render({
+          stalledCount: 2,
+          stalled: [
+            { agentId, since, items: 2 },
+            { agentId: streamId, since },
+          ],
+          unlisted: { recent: 2, schedules: 1 },
+        })
+      ).toEndWith(
+        'Stuck:\n' +
+          `- [engineer 9f6c186f](ficus:agent:${agentId}): no progress since 2026-09-23 11:15 UTC (45m), 2 work items\n` +
+          '- 1 agent or work stream that can no longer be looked up\n' +
+          '- 2 work items ready for less than 30 minutes\n' +
+          '- 1 overdue schedule, not yet assigned to an agent or work stream'
+      )
+      expect(render({ unlisted: { recent: 0, schedules: 2 } })).toEndWith(
+        'Work items:\n- 2 overdue schedules, not yet assigned to an agent or work stream'
+      )
     })
   })
 

@@ -1,4 +1,5 @@
 import { sql } from 'drizzle-orm'
+import { slotWaitOfAttemptSql } from '../work-streams/slot-waits'
 import { currentWorkflowActorIdsSql } from '../workflows/membership-sql'
 import { SnapshotTimeLimit } from './snapshot-time-limit'
 
@@ -68,8 +69,7 @@ export function streamDemandClocksQuery(routes: StreamDemandRoute[], now: Date) 
         admission.ready_at, progress.at) AS "unservedSince",
       progress.at AS "progressAt", COALESCE(execution.status IN ('running', 'stopping'), false) AS running,
       EXISTS (
-        -- Match loadStreamSlotWaits attribution: the subscription must have
-        -- been enqueued inside an execution of this still-current pinned attempt.
+        -- The same rule as the status of the stream (slotWaitOfAttemptSql).
         -- A queued attempt waits for capacity, which is not a stall at any age:
         -- an abnormally long capacity wait is the separate slot_capacity_wait
         -- incident (slot-capacity.ts), which names the pool and its queue.
@@ -79,18 +79,18 @@ export function streamDemandClocksQuery(routes: StreamDemandRoute[], now: Date) 
         JOIN work_stream_flow_runs AS flow ON flow.work_stream_id = route.stream_id
           AND flow.activated AND flow.state->>'status' = 'running'
           AND flow.attempt_agents->>route.attempt_id::text = route.agent_id::text
-        JOIN executions AS origin ON origin.agent_id = waiter.owner_agent_id
-          AND origin.started_at <= waiter.queued_at
-          AND (origin.ended_at IS NULL OR origin.ended_at >= waiter.queued_at)
-          AND origin.flow_context->>'workStreamId' = route.stream_id::text
-          AND origin.flow_context->>'attemptId' = route.attempt_id::text
-          AND origin.flow_context->>'stepId' = route.step_id
-          AND NOT (origin.flow_context ? 'deliveryVersion') AND route.delivery_version IS NULL
-        WHERE waiter.owner_agent_id = route.agent_id AND waiter.status = 'queued'
+        WHERE route.delivery_version IS NULL AND waiter.owner_agent_id = route.agent_id AND waiter.status = 'queued'
           AND waiter.ended_at IS NULL AND waiter.resulting_claim_id IS NULL
           AND pool.disabled_at IS NULL AND pool.unregistered_at IS NULL
           AND owner.status NOT IN ('dormant', 'terminated')
           AND waiter.queued_at <= ${now.toISOString()}::timestamptz
+          AND ${slotWaitOfAttemptSql({
+            waiter: sql`waiter`,
+            streamId: sql`route.stream_id`,
+            attemptId: sql`route.attempt_id`,
+            stepId: sql`route.step_id`,
+            agentId: sql`route.agent_id`,
+          })}
       ) AS "slotWaiting"
     FROM routes AS route
     LEFT JOIN LATERAL (

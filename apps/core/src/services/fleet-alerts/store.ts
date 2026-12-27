@@ -13,7 +13,7 @@ import {
   type FleetIncidentAudience,
 } from './audience-policy'
 import { sanitizeProviderRecord } from './cause'
-import { stalledWorkDetails, type StalledWork } from './stalled-work'
+import { stalledWorkDetails, type StalledWork, type UnlistedWork } from './stalled-work'
 
 const PROVIDER_ALERT_WINDOW_MS = 15 * 60 * 1000
 const DEAD_FLEET_ALERT_WINDOW_MS = 30 * 60 * 1000
@@ -42,20 +42,18 @@ const PROVIDER_WIDE_ACCOUNT = '__provider__'
  */
 function describeStall(
   demandCount: number,
-  firstDemandAt: Date,
+  waitingSince: Date,
   now: Date
 ): {
   code: string
   summary: string
   remediation: string
 } {
-  const oldestMin = Math.max(1, Math.round((now.getTime() - firstDemandAt.getTime()) / 60_000))
-  // The aggregate also includes inbox messages, schedules, and work streams;
-  // its oldest row may predate recent progress by days.
+  const oldestMin = Math.max(1, Math.round((now.getTime() - waitingSince.getTime()) / 60_000))
   const work = demandCount === 1 ? '1 pending work item remains' : `${demandCount} pending work items remain`
   return {
     code: 'demand-not-served',
-    summary: `${work}; oldest is ${oldestMin}m old. No fresh execution progress serves this demand, and no open provider or sandbox incident explains the delay.`,
+    summary: `${work}; the oldest has waited ${oldestMin}m. No fresh execution progress serves this demand, and no open provider or sandbox incident explains the delay.`,
     remediation:
       'Check sandbox health with `ficus squad sandbox-status <squad-id>` and `ficus agent sandbox-status <agent-id>`; ask an authorized operator to inspect worker pickup if needed.',
   }
@@ -79,6 +77,8 @@ export type DeadFleetObservation =
       demandCount: number
       /** The agents and streams the stall is about, longest first. */
       stalled?: readonly StalledWork[]
+      /** Counted items that `stalled` does not contain. */
+      unlisted?: UnlistedWork
       /** Proven by the current executable demand routes and routing cooldown. */
       providerCause?: ProviderHealthRecord
       firstDemandAt: Date
@@ -389,6 +389,8 @@ export async function observeDeadFleet(
       return openIncident.id
     }
 
+    // How long the work waits now. A stream or message can be days older than that.
+    const waitingSince = input.unservedSince ?? input.firstDemandAt
     // Attribution arrives from current demand routes, never the newest global
     // health incident. Provider persistence can race this transaction safely.
     const providerCause = input.providerCause
@@ -432,12 +434,12 @@ export async function observeDeadFleet(
               : explaining.causeSummary,
           remediation: explaining.remediation,
         }
-      : describeStall(input.demandCount, input.firstDemandAt, input.now)
+      : describeStall(input.demandCount, waitingSince, input.now)
     // Structured facts let delivery name the provider and phrase reasons and durations for readers.
     const details = {
       demandCount: input.demandCount,
-      oldestDemandAt: input.firstDemandAt.toISOString(),
-      ...stalledWorkDetails(input.stalled ?? []),
+      oldestDemandAt: waitingSince.toISOString(),
+      ...stalledWorkDetails(input.stalled ?? [], input.unlisted),
       ...(providerCause
         ? {
             provider: providerCause.provider,

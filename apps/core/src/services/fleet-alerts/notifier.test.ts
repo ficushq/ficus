@@ -254,7 +254,7 @@ describe('fleet incident notifier', () => {
         expect(content).toContain(`[Alder ${agent!.id.slice(0, 8)}](ficus:agent:${agent!.id})`)
         expect(content).toContain(`Fix sign-in](ficus:ws:${stream!.number})`)
         expect(content).not.toContain(other.manager.id)
-        expect(content).toContain('- and 1 more')
+        expect(content).toContain('- 1 agent or work stream that can no longer be looked up')
       }
 
       await db
