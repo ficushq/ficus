@@ -13,6 +13,7 @@ import { acquireAgentQueueLock } from '../execution/agent-admission'
 import type { DbTransaction } from '../machines/queries'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { notify } from '../../lib/infra/local-events'
+import { announceEnded } from '../auth/access-events'
 import { createLogger } from '../../lib/infra/logger'
 import type { Agent } from '../../entities/Agent'
 import {
@@ -1577,8 +1578,16 @@ export async function deleteAgent(
   // Failure is non-fatal: deleting the authoritative lifecycle record comes first.
   const sandboxId = agent.getPersonalSandboxIdForCleanup()
 
-  // Delete agent (cascade will handle related data)
+  // Delete agent (cascade will handle related data, its tokens included)
+  const tokens = await db
+    .select({ id: agentTokens.id })
+    .from(agentTokens)
+    .where(and(eq(agentTokens.agentId, agent.id), isNull(agentTokens.revokedAt)))
   await db.delete(agents).where(eq(agents.id, agent.id))
+  void announceEnded(
+    'agent-token',
+    tokens.map(({ id }) => id)
+  )
   eventEmitter.emit('agent.deleted', {
     agentId: agent.id,
     squadId: agent.squadId,

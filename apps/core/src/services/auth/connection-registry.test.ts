@@ -155,18 +155,20 @@ describe('ConnectionRegistry', () => {
     let peer!: AccessChangeHandler
     const deviceTokenId = randomUUID()
     const close = closer()
-    const afterPeerChange = mock(() => {})
+    const onPeerPermissionsChanged = mock(() => {})
     const registry = registryWith({
       onPeerChange: async (handler) => {
         peer = handler
         return async () => {}
       },
     })
-    await registry.start({ afterPeerChange })
+    await registry.start({ onPeerPermissionsChanged })
     await registry.register(auth({ deviceTokenId }), close)
     peer({ kind: 'ended', subject: 'device', ids: [deviceTokenId] })
     expect(close).toHaveBeenCalledWith(CONNECTION_ENDS.device)
-    expect(afterPeerChange).toHaveBeenCalledTimes(1)
+    expect(onPeerPermissionsChanged).not.toHaveBeenCalled()
+    peer({ kind: 'permissions' })
+    expect(onPeerPermissionsChanged).toHaveBeenCalledTimes(1)
     await registry.stop()
   })
 

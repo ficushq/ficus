@@ -1,5 +1,6 @@
 import { createLogger } from '../lib/infra/logger'
-import { CONNECTION_ENDS } from './auth/connection-checks'
+import { ACCESS_ENDED_CLOSE_CODE, ACCESS_REMOVED_CLOSE_CODE } from '@ficus/shared'
+import { CONNECTION_ENDS, type ConnectionEnd } from './auth/connection-checks'
 import { connectionRegistry, type ConnectionRegistry } from './auth/connection-registry'
 import type { AuthContext } from './auth/resolve-token'
 import { getOpenAIServiceKey } from './integrations/openai-services/settings'
@@ -29,7 +30,8 @@ async function hangUp(callId: string): Promise<void> {
 /**
  * Ends a voice call when the credential that started it, or its permission, ends. The audio goes
  * straight between the browser and OpenAI, so Core cannot close it; it asks OpenAI to hang up.
- * Resolves to false when access ended before the call was handed to the browser.
+ * Resolves to why the call may not go ahead, or null when it may. A refused call is hung up at once,
+ * because the browser never gets its answer.
  *
  * Calls are remembered in memory only: a call open across a Core restart is not ended by a later change.
  */
@@ -38,18 +40,28 @@ export async function endCallWithAccess(
   callId: string,
   authorize: () => Promise<boolean>,
   registry: ConnectionRegistry = connectionRegistry
-): Promise<boolean> {
+): Promise<ConnectionEnd | null> {
+  let started = false
+  let refused: ConnectionEnd | null = null
   const handle = await registry.register(
     auth,
     (end) => {
-      // A restart ends nobody's access.
-      if (end === CONNECTION_ENDS.restarting) return
+      // A restart ends nobody's access, so a call under way goes on.
+      if (started && end === CONNECTION_ENDS.restarting) return
+      refused = end
       void hangUp(callId).catch((error) => log.warn('Ending a voice call failed:', error))
     },
     { authorize }
   )
-  if (!handle.isActive()) return false
+  if (!handle.isActive()) return refused ?? CONNECTION_ENDS.unavailable
+  started = true
   const forget = setTimeout(() => handle.dispose(), CALL_MAX_MS)
   forget.unref?.()
-  return true
+  return null
+}
+
+/** The HTTP status for a call refused for `end`: only ended or removed access tells the browser to stop trying. */
+export function refusedCallStatus(end: ConnectionEnd): 401 | 403 | 503 {
+  if (end.code === ACCESS_ENDED_CLOSE_CODE) return 401
+  return end.code === ACCESS_REMOVED_CLOSE_CODE ? 403 : 503
 }

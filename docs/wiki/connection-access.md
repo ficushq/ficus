@@ -46,6 +46,16 @@ Limits:
 | `1012`     | Core is restarting                                 | Reconnects                                                                                                                                                                                      |
 | `1013`     | The check could not be made (database unreachable) | Reconnects                                                                                                                                                                                      |
 
+A voice call has no close code. When Core hangs up, the page tries once to start it again, and the answer decides:
+
+| Answer from `POST /api/voice-session` | Meaning                                                        | Voice on the page                                     |
+| ------------------------------------- | -------------------------------------------------------------- | ----------------------------------------------------- |
+| `401`                                 | The credential ended                                           | Stops; the web app shows the sign-in screen           |
+| `403`                                 | `ai:voice` is gone                                             | Stops and shows "You no longer have access to voice." |
+| `503`, `502`, no answer               | Core is restarting, a check failed, or OpenAI refused the call | Retries as for any lost connection                    |
+
+`401` and `403` are only ever Core's own: when OpenAI refuses the instance's key, Core answers `502`.
+
 If the web app's session is still good (someone signed in again in another tab), it reconnects instead of signing out. The codes are in `packages/shared/src/access-close.ts`.
 
 ## In the code

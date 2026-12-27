@@ -832,7 +832,7 @@ const subsystems: Subsystem[] = [
     'connection-access',
     () => {
       const refresh = () => wsManager.refreshAccess()
-      return connectionRegistry.start({ afterPeerChange: refresh, beforeRecheck: refresh })
+      return connectionRegistry.start({ onPeerPermissionsChanged: refresh, beforeRecheck: refresh })
     },
     () => connectionRegistry.stop()
   ),

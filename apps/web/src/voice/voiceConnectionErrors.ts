@@ -1,3 +1,22 @@
+/** Core refused to start a voice call. Signed out or not allowed to use voice: retrying cannot help. */
+export class VoiceSessionError extends Error {
+  readonly final: boolean
+
+  constructor(
+    readonly status: number,
+    detail: string
+  ) {
+    const reason =
+      status === 401
+        ? 'Your session ended. Sign in again to use voice.'
+        : status === 403
+          ? 'You no longer have access to voice.'
+          : null
+    super(reason ?? `Voice session failed: ${detail}`)
+    this.final = reason !== null
+  }
+}
+
 export function isRecoverableVoiceConnectionError(message: string | null | undefined): boolean {
   if (!message) return false
   const normalized = message.toLowerCase()

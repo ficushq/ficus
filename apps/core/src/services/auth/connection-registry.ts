@@ -166,11 +166,11 @@ export class ConnectionRegistry {
     await this.recheckPermissions()
   }
 
-  /** `afterPeerChange` and `beforeRecheck` let the event socket refresh what it cached about access. */
-  async start(hooks: { afterPeerChange?: () => void; beforeRecheck?: () => void } = {}): Promise<void> {
+  /** Both hooks let the event socket refresh what it cached about access, before connections are asked again. */
+  async start(hooks: { onPeerPermissionsChanged?: () => void; beforeRecheck?: () => void } = {}): Promise<void> {
     if (this.runner || this.stopping) return
     this.unlisten = await this.deps.onPeerChange((change) => {
-      hooks.afterPeerChange?.()
+      if (change.kind === 'permissions') hooks.onPeerPermissionsChanged?.()
       this.apply(change)
     })
     this.runner = this.deps.createRunner({

@@ -1006,9 +1006,10 @@ async function startup(): Promise<void> {
   })
   registerConcurrencyReleaseListeners()
 
-  // Listen for unified control signals
   // Role changes are made in the API process; this one only caches what they allow.
   await onPeerAccessChange(() => invalidatePermissionCache())
+
+  // Listen for unified control signals
   await listen('agent_control', (payload) => {
     try {
       const signal = JSON.parse(payload)

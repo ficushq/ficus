@@ -4,7 +4,7 @@ import { CONNECTION_ENDS } from './auth/connection-checks'
 import { ConnectionRegistry } from './auth/connection-registry'
 import type { AuthContext } from './auth/resolve-token'
 import * as openai from './integrations/openai-services/settings'
-import { endCallWithAccess, realtimeCallId } from './voice-calls'
+import { endCallWithAccess, realtimeCallId, refusedCallStatus } from './voice-calls'
 
 const realFetch = globalThis.fetch
 afterEach(() => {
@@ -35,7 +35,7 @@ describe('voice calls', () => {
     const { id, auth, request, registry } = fixture()
     const key = spyOn(openai, 'getOpenAIServiceKey').mockReturnValue('key')
     try {
-      expect(await endCallWithAccess(auth, 'rtc_1', async () => true, registry)).toBe(true)
+      expect(await endCallWithAccess(auth, 'rtc_1', async () => true, registry)).toBeNull()
       expect(request).not.toHaveBeenCalled()
       registry.apply({ kind: 'ended', subject: 'session', ids: [id] })
       expect(request).toHaveBeenCalledTimes(1)
@@ -52,11 +52,39 @@ describe('voice calls', () => {
     const { auth, request, registry } = fixture()
     const key = spyOn(openai, 'getOpenAIServiceKey').mockReturnValue('key')
     try {
-      expect(await endCallWithAccess(auth, 'rtc_1', async () => false, registry)).toBe(false)
+      expect(await endCallWithAccess(auth, 'rtc_1', async () => false, registry)).toBe(CONNECTION_ENDS.access)
       expect(request).toHaveBeenCalledTimes(1)
     } finally {
       key.mockRestore()
     }
+  })
+
+  test('hangs up a call refused by a restart, which the browser may try again', async () => {
+    const { auth, request, registry } = fixture()
+    const key = spyOn(openai, 'getOpenAIServiceKey').mockReturnValue('key')
+    try {
+      await registry.stop()
+      expect(await endCallWithAccess(auth, 'rtc_1', async () => true, registry)).toBe(CONNECTION_ENDS.restarting)
+      expect(request).toHaveBeenCalledTimes(1)
+    } finally {
+      key.mockRestore()
+    }
+  })
+
+  test('answers 401 or 403 only when access is what ended', () => {
+    const statuses = Object.fromEntries(
+      Object.entries(CONNECTION_ENDS).map(([name, end]) => [name, refusedCallStatus(end)])
+    )
+    expect(statuses).toEqual({
+      account: 401,
+      session: 401,
+      device: 401,
+      token: 401,
+      access: 403,
+      restarting: 503,
+      unavailable: 503,
+      failed: 503,
+    })
   })
 
   test('a Core restart leaves the call alone', async () => {
