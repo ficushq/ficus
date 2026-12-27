@@ -1,8 +1,8 @@
 import { expect } from 'bun:test'
-import { getTableName, sql } from 'drizzle-orm'
+import { getTableName, sql, type SQL } from 'drizzle-orm'
 import { getTableConfig, type PgTable } from 'drizzle-orm/pg-core'
 import { drizzle } from 'drizzle-orm/postgres-js'
-import type { db } from '../db'
+import { setDatabaseQueryObserverForTest, type db } from '../db'
 import { createPostgresConnection, getDirectConnectionString } from '../db/connection'
 import * as schema from '../db/schema'
 import { generatedIndexStatement } from './message-query-indexes'
@@ -58,6 +58,39 @@ export async function withShadowTables<T>(tables: PgTable[], fn: (session: Sessi
   } finally {
     await client.end()
   }
+}
+
+export type SentQuery = { query: string; params: unknown[] }
+
+/** The statements `run` sends that match `pattern`, so a plan test explains what Core really runs. */
+export async function sentQueries(pattern: RegExp, run: () => Promise<unknown>): Promise<SentQuery[]> {
+  const sent: SentQuery[] = []
+  setDatabaseQueryObserverForTest((query, params) => {
+    if (pattern.test(query)) sent.push({ query, params })
+  })
+  try {
+    await run()
+  } finally {
+    setDatabaseQueryObserverForTest(undefined)
+  }
+  return sent
+}
+
+/** The plan of a sent statement as it runs in `session`. Whatever it writes is rolled back. */
+export async function explainSent(session: Session, { query, params }: SentQuery): Promise<any> {
+  const statement = sql.join(
+    query.split(/\$(\d+)/).map((part, i): SQL => (i % 2 ? sql`${params[Number(part) - 1]}` : sql.raw(part)))
+  )
+  const rollback = new Error('explained')
+  let plan: any
+  await expect(
+    session.transaction(async (tx) => {
+      const [row] = await tx.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${statement}`)
+      plan = (row!['QUERY PLAN'] as any)[0].Plan
+      throw rollback
+    })
+  ).rejects.toBe(rollback)
+  return plan
 }
 
 /** Every node of an EXPLAIN (FORMAT JSON) plan. */
