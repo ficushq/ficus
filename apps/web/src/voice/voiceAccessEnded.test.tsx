@@ -124,6 +124,9 @@ describe('a voice call that Core hangs up', () => {
     await dom.act(async () => latest.connect())
     expect(latest.status).toBe('listening')
     const [channel] = FakePeerConnection.channels
+    // connect() first clears any earlier call and ignores closes until a zero timer it set has run.
+    // This one is set later, so it runs after that.
+    await dom.act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)))
     await dom.act(async () => {
       channel!.close()
       channel!.dispatchEvent(new NativeEvent('close'))
