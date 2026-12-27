@@ -382,6 +382,8 @@ describe('slot renewal, expiry, and unsubscribe', () => {
     const renewed = await renewSlot(squad.id, 'tests', owner, granted.claim.id!)
 
     expect(renewed.outcome).toBe('renewed')
+    const [row] = await db.select().from(slotClaims).where(eq(slotClaims.id, granted.claim.id!))
+    expect(row!.renewalCount).toBe(1)
     expect(renewed.expiresAt.getTime()).toBeGreaterThan(originalExpiry.getTime())
     expect(renewed.expiresAt.getTime() - Date.now()).toBeGreaterThan(115_000)
   })
