@@ -1,13 +1,19 @@
 import { useEnabledIntegrationFixtures } from '../../test-utils/enabled-integrations'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'bun:test'
-import { and, eq, inArray, like, notInArray, sql } from 'drizzle-orm'
+import { eq, inArray, like, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
-import { db, integrationConnections, integrationRevocationJobs, secrets, users } from '../../db'
+import {
+  db,
+  integrationConnections,
+  integrationCredentialCleanupJobs,
+  integrationRevocationJobs,
+  secrets,
+  users,
+} from '../../db'
 import { createPostgresConnection, getDirectConnectionString } from '../../db/connection'
 import { createIntegrationsRouter, type IntegrationRoutesService } from '../../routes/integrations'
 import { getSecretStore, resetSecretStore } from '../secrets'
 import { OAuthConnectionAuthorizer } from './authorization/connection-authorizer'
-import { ConnectionAuthorizationLease } from './authorization/connection-lease'
 import { parseOAuthCredential } from './authorization/credential-bundle'
 import { RevocationArtifactStager } from './authorization/revocation-artifact-stager'
 import type { OAuthStateRecord } from './authorization/state-repository'
@@ -61,8 +67,11 @@ beforeEach(async () => {
 afterEach(async () => {
   await db.delete(integrationConnections).where(inArray(integrationConnections.providerKey, [OAUTH, MANUAL]))
   await db.delete(integrationRevocationJobs).where(eq(integrationRevocationJobs.providerKey, OAUTH))
-  // Deleting a secret also deletes its cleanup job.
-  await db.delete(secrets).where(and(like(secrets.key, CREDENTIALS), notInArray(secrets.key, priorCredentials)))
+  const created = (await credentialKeys()).filter((key) => !priorCredentials.includes(key))
+  await db
+    .delete(integrationCredentialCleanupJobs)
+    .where(inArray(integrationCredentialCleanupJobs.credentialRef, created))
+  await db.delete(secrets).where(inArray(secrets.key, created))
   await db.delete(users).where(eq(users.id, userId))
   if (priorKey === undefined) delete process.env.FICUS_ENCRYPTION_KEY
   else process.env.FICUS_ENCRYPTION_KEY = priorKey
@@ -90,7 +99,10 @@ const configuration = (workspace: Workspace) => ({
   botId: 'bot-1',
 })
 
-/** The real repository, connection service, secret store and lease; only the provider is a fake. */
+/**
+ * The real repository, connection service and secret store. The provider is a fake, and the lease is left out:
+ * it covers one account at a time and limits how many connects of one process overlap.
+ */
 function harness(options: { afterList?: () => Promise<void> } = {}) {
   const repository = new DbIntegrationConnectionRepository()
   const notion = createNotionPlugin({
@@ -138,7 +150,7 @@ function harness(options: { afterList?: () => Promise<void> } = {}) {
     credentials,
     plugin,
     transport: { authority: 'local', revoke: async () => {} },
-    lease: new ConnectionAuthorizationLease(),
+    lease: { runExclusiveMany: (_resources, operation) => operation() },
   })
   const install = (workspace: Workspace, target?: { id: string; materialRevision: string }) =>
     authorizer.install({
@@ -182,7 +194,7 @@ async function account(workspaceId: string) {
 async function withOtherSession(
   run: (session: Awaited<ReturnType<ReturnType<typeof createPostgresConnection>['reserve']>>) => Promise<void>
 ) {
-  const connection = createPostgresConnection(getDirectConnectionString(), { max: 1 })
+  const connection = createPostgresConnection(getDirectConnectionString(), { max: 1, onnotice: () => {} })
   try {
     const session = await connection.reserve()
     try {
@@ -367,7 +379,7 @@ function postManualAccount(displayName: string) {
 }
 const nameTaken = { error: 'An account named “Production” already exists. Choose another name.', code: 'name_taken' }
 
-test('adding an account by hand under a taken name is refused with a clear message and stores nothing', async () => {
+test('adding an account by hand under a taken name is refused with a clear message and leaves nothing behind', async () => {
   expect((await postManualAccount('Production')).status).toBe(201)
   const stored = await credentialKeys()
 
@@ -378,7 +390,13 @@ test('adding an account by hand under a taken name is refused with a clear messa
   expect(
     await db.select().from(integrationConnections).where(eq(integrationConnections.providerKey, MANUAL))
   ).toHaveLength(1)
-  expect(await credentialKeys()).toEqual(stored)
+  // The refused credential is not kept: the cleanup worker owns whatever is left of it.
+  const left = (await credentialKeys()).filter((key) => !stored.includes(key))
+  const cleanups = await db
+    .select({ ref: integrationCredentialCleanupJobs.credentialRef })
+    .from(integrationCredentialCleanupJobs)
+    .where(inArray(integrationCredentialCleanupJobs.credentialRef, left))
+  expect(cleanups.map((job) => job.ref).sort()).toEqual(left.sort())
   expect((await postManualAccount('Staging')).status).toBe(201)
 })
 
