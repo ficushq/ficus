@@ -84,6 +84,8 @@ WebSocket routing is defined in `packages/shared/src/ws-topics.ts`. Current coll
 
 The backend bridge in `apps/core/src/services/ws/bridge.ts` maps typed events to topics. Its discriminated unions and exhaustive checks make the compiler flag unmapped events. Frontend subscribers receive the same typed `{ event, data }` entries and typically invalidate hierarchical React Query keys so current state is refetched.
 
+A socket's squad access is cached for up to 60 seconds. Role changes drop it at once, and so do `agent.updated`, `agent.terminated` and `agent.deleted`, from either process, for the connected agents of that squad. The 60 seconds only bound what a lost peer post would leave behind.
+
 ## Adding an event
 
 1. Add its typed payload to `EventMap` in `packages/shared/src/events.ts`.

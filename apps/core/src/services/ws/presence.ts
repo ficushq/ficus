@@ -66,6 +66,12 @@ export class PresenceRegistry {
     return latest ? { userId, focus: latest.focus, since: latest.since } : null
   }
 
+  /** Whether someone is on the farm just as `person` says: they haven't left or moved since. */
+  isCurrent(person: PresentPerson): boolean {
+    const now = this.person(person.userId)
+    return now !== null && now.since === person.since && sameFocus(now.focus, person.focus)
+  }
+
   people(): PresentPerson[] {
     const userIds = new Set([...this.byClient.values()].map((announcement) => announcement.userId))
     return [...userIds].map((userId) => this.person(userId)!)

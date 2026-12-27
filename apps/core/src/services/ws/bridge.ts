@@ -315,6 +315,9 @@ export function setupEventBridge(
     })()
   }
   return eventEmitter.onAny((event, data) => {
+    // Before this event is broadcast, so its own delivery already follows the agent's new access.
+    if (event === 'agent.updated' || event === 'agent.terminated' || event === 'agent.deleted')
+      manager.invalidateAgentAccess((data as EventMap['agent.updated']).squadId)
     if (event === 'agent.deleted' || event === 'agent.updated' || event === 'squad.archived') {
       const squadId = 'squadId' in data && typeof data.squadId === 'string' ? data.squadId : undefined
       void manager

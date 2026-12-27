@@ -50,6 +50,10 @@ interface Client {
   activityTopicGenerations: Map<string, symbol>
   activityAccessEpoch: symbol
   accessCache?: { value: string[] | 'all'; expires: number }
+  /** Raised when this connection's access may have changed, so nothing read before is cached or acted on after. */
+  accessReads: ReadGeneration
+  /** Farm events are checked and sent one after another, in the order they happened. */
+  farmChain?: Promise<void>
   /** When this connection last said it was typing, per farm chat room (to keep it to one every few seconds). */
   typingAt?: Map<string, number>
   /** When this connection last said it's typing anywhere (a gap across rooms, too). */
@@ -82,11 +86,12 @@ const PEOPLE_TOPICS = new Set<string>(['presence', 'farmChat'])
 
 /**
  * Why the manager stopped tracking a socket. `closed` and `error` come from the
- * socket's own events (index.ts); the rest are the manager noticing on its own
- * that a socket is unusable, which is exactly the half-open case a stalled
- * client cannot report itself.
+ * socket's own events (index.ts). `access-unknown` is the manager closing a
+ * socket whose access it could not read. The rest are the manager noticing on
+ * its own that a socket is unusable, which is exactly the half-open case a
+ * stalled client cannot report itself.
  */
-export type SocketCloseCause = 'closed' | 'error' | 'send-failed' | 'not-open' | 'removed'
+export type SocketCloseCause = 'closed' | 'error' | 'send-failed' | 'not-open' | 'removed' | 'access-unknown'
 
 export interface WebSocketManagerOptions {
   /** Where open/close lines go; defaults to the `ws` logger. */
@@ -119,8 +124,6 @@ export class WebSocketManager {
   private readonly pendingFarm = new Set<Promise<unknown>>()
   /** Who is typing in which agent's chat (people only; in memory, never stored). */
   private readonly agentChatTyping: AgentChatTypingRegistry
-  /** Raised by every access change, so nothing read before one is cached or acted on after it. */
-  private readonly accessReads = new ReadGeneration()
 
   private readonly log: Pick<ScopedLogger, 'info' | 'warn' | 'error'>
   private readonly now: () => number
@@ -152,6 +155,7 @@ export class WebSocketManager {
       activityAccessSignatures: new Map(),
       activityTopicGenerations: new Map(),
       activityAccessEpoch: Symbol(),
+      accessReads: new ReadGeneration(),
     })
     this.log.info('Socket opened', { clientId: id, identity: describeIdentity(identity), open: this.clients.size })
     return id
@@ -196,7 +200,9 @@ export class WebSocketManager {
     }
     const change = this.presence.withdraw(client.id)
     if (change)
-      void this.deliverPresence(change).catch((error) => console.error('[ws] presence delivery failed:', error))
+      void this.track(this.deliverPresence(change)).catch((error) =>
+        console.error('[ws] presence delivery failed:', error)
+      )
     // Whatever this connection was typing in stops for everyone else.
     for (const stop of this.agentChatTyping.withdraw(client.id))
       this.queueAgentChatTyping(client, () => this.deliverAgentChatTyping(stop.agentId, stop.userId, false))
@@ -238,7 +244,8 @@ export class WebSocketManager {
     if (PEOPLE_TOPICS.has(topic)) {
       // People only, who may see the farm (farm:read); see routes/farm-chat.ts.
       const subscribed = await this.withCurrentAccess(
-        async () => client.identity.type === 'user' && hasPermission(client.identity, 'farm:read'),
+        client,
+        () => this.maySeeFarm(client),
         (allowed) => this.answerSubscription(client, topic, allowed)
       )
       if (topic === 'presence' && subscribed) await this.sendPresenceSnapshot(client)
@@ -300,6 +307,7 @@ export class WebSocketManager {
     }
 
     await this.withCurrentAccess(
+      client,
       () => this.canSubscribe(client, topic),
       (allowed) => this.answerSubscription(client, topic, allowed)
     )
@@ -316,13 +324,17 @@ export class WebSocketManager {
   }
 
   /**
-   * Checks access and acts on the answer. When access changes while the check is running (see
-   * {@link invalidateAccessCache}), its answer may be from before the change, so it is asked again.
+   * Checks a connection's access and acts on the answer. When its access changes while the check is running
+   * (see {@link dropAccess}), the answer may be from before the change, so it is asked again.
    * `act` runs in the same tick as the last look at the generation: no change can come in between.
    */
-  private async withCurrentAccess<T, R>(check: () => Promise<T>, act: (answer: T) => R | Promise<R>): Promise<R> {
+  private async withCurrentAccess<T, R>(
+    client: Client,
+    check: () => Promise<T>,
+    act: (answer: T) => R | Promise<R>
+  ): Promise<R> {
     for (;;) {
-      const isCurrent = this.accessReads.start()
+      const isCurrent = client.accessReads.start()
       const answer = await check()
       if (isCurrent()) return act(answer)
     }
@@ -445,6 +457,7 @@ export class WebSocketManager {
         if (!this.isActiveSubscriber(client, topic)) return
 
         await this.withCurrentAccess(
+          client,
           async () => {
             const authorized = privateRecipient
               ? await this.canAccessInboxRecipient(privateRecipient, client)
@@ -633,7 +646,9 @@ export class WebSocketManager {
         case 'presence.leave': {
           const change = this.presence.withdraw(client.id)
           if (change)
-            void this.deliverPresence(change).catch((error) => console.error('[ws] presence delivery failed:', error))
+            void this.track(this.deliverPresence(change)).catch((error) =>
+              console.error('[ws] presence delivery failed:', error)
+            )
           break
         }
         default:
@@ -648,16 +663,32 @@ export class WebSocketManager {
    * Call after a change to access (roles, assignments, scopes) has committed. The next check reads the
    * new state instead of waiting for a cache's TTL, and a check already running is asked again.
    * Sockets, and every write that changes roles, live in the API process, so no other process needs
-   * to announce one here. The worker's own permission cache follows within its short TTL.
+   * to announce one here. The worker's own permission cache follows within its short TTL. Changes of
+   * agents, which either process makes, go through {@link invalidateAgentAccess}.
    */
   invalidateAccessCache(): void {
     invalidatePermissionCache()
-    this.accessReads.invalidate()
-    for (const client of this.clients.values()) client.accessCache = undefined
+    for (const client of this.clients.values()) this.dropAccess(client)
     void this.revalidateActivitySubscriptions().catch((error) =>
       console.error('[ws] Activity subscription revalidation failed:', error)
     )
     void this.track(this.revalidateFarm()).catch((error) => console.error('[ws] farm revalidation failed:', error))
+  }
+
+  /**
+   * Call after an agent changed (its status, or its deletion), whichever process changed it: the bridge does,
+   * for the agent events of both. An agent's access follows its chain of parents, which all share its squad
+   * (or have none), so every connected agent of that squad is asked again.
+   */
+  invalidateAgentAccess(squadId: string | null): void {
+    for (const client of this.clients.values())
+      if (client.identity.type === 'agent' && client.identity.squadId === squadId) this.dropAccess(client)
+  }
+
+  /** Forgets what is known of a connection's access, also what a check still running is about to answer. */
+  private dropAccess(client: Client): void {
+    client.accessCache = undefined
+    client.accessReads.invalidate()
   }
 
   /**
@@ -672,35 +703,47 @@ export class WebSocketManager {
           (client) =>
             this.presence.isAnnounced(client.id) || [...PEOPLE_TOPICS].some((t) => client.subscriptions.has(t))
         )
-        .map((client) =>
-          this.withCurrentAccess(
-            () =>
-              Promise.all([
-                client.identity.type === 'user' && hasPermission(client.identity, 'farm:read'),
-                this.mayTalk(client),
-              ]),
-            async ([reads, talks]) => {
-              if (this.clients.get(client.id) !== client) return
+        .map(async (client) => {
+          const change = await this.withCurrentAccess(
+            client,
+            () => Promise.all([this.maySeeFarm(client), this.mayTalk(client)]),
+            ([reads, talks]) => {
+              if (this.clients.get(client.id) !== client) return null
               if (!reads) {
                 for (const topic of ['presence', 'farmChat'] as const)
                   if (client.subscriptions.delete(topic)) this.send(client.ws, { type: 'unsubscribed', topic })
               }
-              if (!talks) {
-                const change = this.presence.withdraw(client.id)
-                if (change) await this.deliverPresence(change)
-              }
+              return talks ? null : this.presence.withdraw(client.id)
             }
-          )
-        )
+          ).catch((error) => {
+            this.closeUnchecked(client, error)
+            return null
+          })
+          if (change) await this.deliverPresence(change)
+        })
     )
+  }
+
+  /**
+   * Ends a connection on the farm whose access could not be read, so it hears nothing it may no longer hear.
+   * The socket is closed rather than only unsubscribed: the page then reconnects, which checks its access
+   * again, and catches up on what it missed.
+   */
+  private closeUnchecked(client: Client, error: unknown): void {
+    if (this.clients.get(client.id) !== client) return
+    console.error('[ws] farm access check failed:', error)
+    this.forget(client, 'access-unknown')
+    client.ws.close(1011, 'Access check failed')
   }
 
   private async getAccessible(client: Client): Promise<string[] | 'all'> {
     const now = Date.now()
     if (client.accessCache && client.accessCache.expires > now) return client.accessCache.value
-    const isCurrent = this.accessReads.start()
+    const isCurrent = client.accessReads.start()
     const value = await getAccessibleSquadIds(client.identity)
-    if (isCurrent()) client.accessCache = { value, expires: now + ACCESS_CACHE_TTL_MS }
+    // A dormant agent has no access until it wakes up, which no agent event announces: ask again each time.
+    const mayWake = client.identity.type === 'agent' && value.length === 0
+    if (isCurrent() && !mayWake) client.accessCache = { value, expires: now + ACCESS_CACHE_TTL_MS }
     return value
   }
 
@@ -777,6 +820,42 @@ export class WebSocketManager {
     while (this.pendingFarm.size) await Promise.allSettled([...this.pendingFarm])
   }
 
+  /** Whether this connection may see the farm (who's on it, and farm chat): a person holding farm:read. */
+  private async maySeeFarm(client: Client): Promise<boolean> {
+    return client.identity.type === 'user' && hasPermission(client.identity, 'farm:read')
+  }
+
+  /**
+   * Sends one connection a farm event, if it may see the farm at that moment. Events are checked and sent one
+   * after another, in the order they happened: an edit never overtakes its message. `read` gives the message
+   * as this person may see it; `holds` says, right before sending, whether it's still true.
+   */
+  private queueFarmEvent(
+    client: Client,
+    topic: 'presence' | 'farmChat',
+    read: () => string | Promise<string>,
+    holds: () => boolean = () => true
+  ): Promise<void> {
+    client.farmChain = (client.farmChain ?? Promise.resolve())
+      .then(async () => {
+        if (!this.isActiveSubscriber(client, topic)) return
+        await this.withCurrentAccess(
+          client,
+          async () => ((await this.maySeeFarm(client)) ? read() : null),
+          (json) => {
+            if (json === null || !this.isActiveSubscriber(client, topic) || !holds()) return
+            try {
+              client.ws.send(json)
+            } catch {
+              this.forget(client, 'send-failed')
+            }
+          }
+        )
+      })
+      .catch((error) => this.closeUnchecked(client, error))
+    return this.track(client.farmChain)
+  }
+
   /**
    * Whether this connection may act on the farm (appear, wave, type): a person
    * holding farm:chat. Checked per message (permissions are cached).
@@ -810,6 +889,7 @@ export class WebSocketManager {
     client.presenceChain = (client.presenceChain ?? Promise.resolve())
       .then(() =>
         this.withCurrentAccess(
+          client,
           () => this.mayTalk(client),
           async (allowed) => {
             if (!allowed) {
@@ -858,26 +938,27 @@ export class WebSocketManager {
   /** Everyone else on the farm, for a person who just subscribed to presence. */
   private async sendPresenceSnapshot(client: Client): Promise<void> {
     const self = client.identity.type === 'user' ? client.identity.userId : null
-    await this.withCurrentAccess(
-      () =>
-        Promise.all(
-          this.presence
-            .people()
-            .filter((person) => person.userId !== self)
-            .map(async (person) =>
-              this.personFor(
-                client,
-                person,
-                await presenceProfile(person.userId),
-                person.focus ? await this.focusScope(person.focus) : null
-              )
+    await this.queueFarmEvent(client, 'presence', async () => {
+      const people = await Promise.all(
+        this.presence
+          .people()
+          .filter((person) => person.userId !== self)
+          .map(async (person) =>
+            this.personFor(
+              client,
+              person,
+              await presenceProfile(person.userId),
+              person.focus ? await this.focusScope(person.focus) : null
             )
-        ),
-      (people) => {
-        if (this.isActiveSubscriber(client, 'presence'))
-          this.send(client.ws, { type: 'event', topic: 'presence', event: 'presence.snapshot', data: { people } })
-      }
-    )
+          )
+      )
+      return JSON.stringify({
+        type: 'event',
+        topic: 'presence',
+        event: 'presence.snapshot',
+        data: { people },
+      } satisfies ServerMessage)
+    })
   }
 
   /** Tells everyone else subscribed to presence that someone moved, arrived or left. */
@@ -897,7 +978,7 @@ export class WebSocketManager {
         event: 'presence.left',
         data: { userId },
       } satisfies ServerMessage)
-      for (const client of audience) client.ws.send(json)
+      await Promise.all(audience.map((client) => this.queueFarmEvent(client, 'presence', () => json)))
       return
     }
     const { person } = change
@@ -907,17 +988,18 @@ export class WebSocketManager {
     ])
     await Promise.all(
       audience.map((client) =>
-        this.withCurrentAccess(
-          () => this.personFor(client, person, profile, scope),
-          (visible) => {
-            if (this.isActiveSubscriber(client, 'presence'))
-              this.send(client.ws, {
-                type: 'event',
-                topic: 'presence',
-                event: 'presence.updated',
-                data: { person: visible },
-              })
-          }
+        this.queueFarmEvent(
+          client,
+          'presence',
+          async () =>
+            JSON.stringify({
+              type: 'event',
+              topic: 'presence',
+              event: 'presence.updated',
+              data: { person: await this.personFor(client, person, profile, scope) },
+            } satisfies ServerMessage),
+          // They may have left or moved on while this was read. That has been, or will be, told on its own.
+          () => this.presence.isCurrent(person)
         )
       )
     )
@@ -928,7 +1010,9 @@ export class WebSocketManager {
     forgetPresenceProfile(userId)
     const person = this.presence.person(userId)
     if (person)
-      void this.deliverPresence({ person }).catch((error) => console.error('[ws] presence delivery failed:', error))
+      void this.track(this.deliverPresence({ person })).catch((error) =>
+        console.error('[ws] presence delivery failed:', error)
+      )
   }
 
   /**
@@ -944,20 +1028,26 @@ export class WebSocketManager {
     const now = Date.now()
     if (now - (client.wavedAt ?? 0) < WAVE_MIN_GAP_MS) return
     client.wavedAt = now
-    if (!(await this.mayTalk(client))) return
-    const json = JSON.stringify({
-      type: 'event',
-      topic: 'presence',
-      event: 'presence.waved',
-      data: { fromUserId, toUserId },
-    } satisfies ServerMessage)
-    for (const other of this.clients.values())
-      if (
-        other.identity.type === 'user' &&
-        other.identity.userId !== fromUserId &&
-        this.isActiveSubscriber(other, 'presence')
-      )
-        other.ws.send(json)
+    await this.withCurrentAccess(
+      client,
+      () => this.mayTalk(client),
+      (allowed) => {
+        if (!allowed || this.clients.get(client.id) !== client) return
+        const json = JSON.stringify({
+          type: 'event',
+          topic: 'presence',
+          event: 'presence.waved',
+          data: { fromUserId, toUserId },
+        } satisfies ServerMessage)
+        for (const other of this.clients.values())
+          if (
+            other.identity.type === 'user' &&
+            other.identity.userId !== fromUserId &&
+            this.isActiveSubscriber(other, 'presence')
+          )
+            void this.queueFarmEvent(other, 'presence', () => json)
+      }
+    )
   }
 
   /** Passes on that someone is typing in a room they can use, at most every couple of seconds per room. */
@@ -972,16 +1062,23 @@ export class WebSocketManager {
     client.typingAt.set(roomId, now)
     // Only the most recent rooms are remembered (Maps keep insertion order).
     while (client.typingAt.size > FARM_CHAT_TYPING_ROOMS) client.typingAt.delete(client.typingAt.keys().next().value!)
-    if (!(await this.mayTalk(client))) return
     const userId = client.identity.userId
-    let room
-    try {
-      room = await roomFor(roomId, userId)
-    } catch (error) {
-      if (error instanceof FarmChatError) return
-      throw error
-    }
-    this.sendFarmChat('farmChat.typing', { roomId, userId }, audienceOf(room) ?? undefined, userId)
+    await this.withCurrentAccess(
+      client,
+      async () => {
+        if (!(await this.mayTalk(client))) return null
+        try {
+          return await roomFor(roomId, userId)
+        } catch (error) {
+          if (error instanceof FarmChatError) return null
+          throw error
+        }
+      },
+      (room) => {
+        if (room && this.clients.get(client.id) === client)
+          this.sendFarmChat('farmChat.typing', { roomId, userId }, audienceOf(room) ?? undefined, userId)
+      }
+    )
   }
 
   /* ---- Typing in agent chats (see agent-chat-typing.ts) ---- */
@@ -1006,20 +1103,27 @@ export class WebSocketManager {
     const userId = client.identity.userId
     const entry = this.agentChatTyping.typing(client.id, userId, agentId)
     if (!entry) return
-    this.queueAgentChatTyping(client, async () => {
-      const scope = await agentChatTypingScope(agentId)
-      const allowed = scope !== null && (await this.canAccessTopicScope(client, scope))
-      // Stopped (or closed) while the check ran: its stop is already queued, or nothing was shown.
-      if (!this.agentChatTyping.isCurrent(client.id, entry)) return
-      if (!allowed) {
-        // No access (any more): stop, and take back anything shown before access was lost.
-        const stop = this.agentChatTyping.stop(client.id, agentId)
-        if (stop) await this.deliverAgentChatTyping(stop.agentId, stop.userId, false)
-        return
-      }
-      this.agentChatTyping.delivered(entry)
-      await this.deliverAgentChatTyping(agentId, userId, true, scope)
-    })
+    this.queueAgentChatTyping(client, () =>
+      this.withCurrentAccess(
+        client,
+        async () => {
+          const scope = await agentChatTypingScope(agentId)
+          return scope !== null && (await this.canAccessTopicScope(client, scope)) ? scope : null
+        },
+        async (scope) => {
+          // Stopped (or closed) while the check ran: its stop is already queued, or nothing was shown.
+          if (!this.agentChatTyping.isCurrent(client.id, entry)) return
+          if (!scope) {
+            // No access (any more): stop, and take back anything shown before access was lost.
+            const stop = this.agentChatTyping.stop(client.id, agentId)
+            if (stop) await this.deliverAgentChatTyping(stop.agentId, stop.userId, false)
+            return
+          }
+          this.agentChatTyping.delivered(entry)
+          await this.deliverAgentChatTyping(agentId, userId, true, scope)
+        }
+      )
+    )
   }
 
   /** Runs a connection's typing work in the order its messages arrived (the access checks are async). */
@@ -1053,6 +1157,7 @@ export class WebSocketManager {
     await Promise.all(
       audience.map((client) =>
         this.withCurrentAccess(
+          client,
           async (): Promise<AgentChatTypingEventData | null> => {
             if (!(await this.canAccessTopicScope(client, scope))) return null
             if (!profile) return { agentId, userId, typing: false }
@@ -1069,9 +1174,9 @@ export class WebSocketManager {
   }
 
   /**
-   * Sends a farm chat event to the people subscribed to farmChat: everyone for
-   * the general room and public rooms, only the given people for a DM; never
-   * back to `except` (someone's own typing).
+   * Sends a farm chat event to the people subscribed to farmChat who may see the
+   * farm now: everyone for the general room and public rooms, only the given
+   * people for a DM; never back to `except` (someone's own typing).
    */
   sendFarmChat(
     event:
@@ -1090,11 +1195,7 @@ export class WebSocketManager {
       if (client.identity.type !== 'user' || !this.isActiveSubscriber(client, 'farmChat')) continue
       if (audience && !audience.has(client.identity.userId)) continue
       if (except && client.identity.userId === except) continue
-      try {
-        client.ws.send(json)
-      } catch {
-        this.forget(client, 'send-failed')
-      }
+      void this.queueFarmEvent(client, 'farmChat', () => json)
     }
   }
 

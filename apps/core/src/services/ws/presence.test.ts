@@ -1,9 +1,10 @@
-import { afterAll, beforeAll, describe, expect, mock, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, mock, spyOn, test } from 'bun:test'
 import { and, eq } from 'drizzle-orm'
 import { UNNAMED_PERSON, type FarmLook } from '@ficus/shared'
 import { db, farmPreferences, roleAssignments, squads } from '../../db'
 import { assignRole, cleanupTestRbac, createTestRole, createTestUser, type TestUser } from '../../test-utils'
 import { holdNextSelects } from '../../test-utils/held-select'
+import { invalidatePermissionCache } from '../rbac/permissions'
 import { WebSocketManager } from './manager'
 import { PresenceRegistry } from './presence'
 import { directRoom, ensureGeneralRoom } from '../farm-chat'
@@ -23,6 +24,17 @@ describe('PresenceRegistry', () => {
     expect(registry.withdraw('c1')).toEqual({ left: 'u1' })
     expect(registry.withdraw('c1')).toBeNull()
     expect(registry.people()).toEqual([])
+  })
+
+  test('tells whether someone is still just as they were', () => {
+    const registry = new PresenceRegistry()
+    const arrived = registry.announce('c1', 'u1', null, 1)!
+    expect(registry.isCurrent(arrived)).toBe(true)
+    const moved = registry.announce('c1', 'u1', SQUAD, 2)!
+    expect(registry.isCurrent(arrived)).toBe(false)
+    expect(registry.isCurrent(moved)).toBe(true)
+    registry.withdraw('c1')
+    expect(registry.isCurrent(moved)).toBe(false)
   })
 
   test('lists everyone present', () => {
@@ -47,7 +59,11 @@ let viewer: TestUser
 let outsider: TestUser
 
 function socket() {
-  return { readyState: WebSocket.OPEN, send: mock((_data: string) => 0) } as any
+  return {
+    readyState: WebSocket.OPEN,
+    send: mock((_data: string) => 0),
+    close: mock((_code?: number, _reason?: string) => {}),
+  } as any
 }
 
 type Frame = { type: string; topic?: string; event?: string; data?: any; code?: string; message?: string }
@@ -301,9 +317,11 @@ describe('farm presence over the WebSocket', () => {
     await manager.subscribe(manager.addClient(aliceWs, { type: 'user', userId: alice.id }), 'farmChat')
     await manager.subscribe(manager.addClient(bobWs, { type: 'user', userId: bob.id }), 'farmChat')
     manager.sendFarmChat('farmChat.roomsChanged', {})
+    await manager.settled()
     expect(events(aliceWs, 'farmChat.roomsChanged')).toHaveLength(1)
     expect(events(bobWs, 'farmChat.roomsChanged')).toHaveLength(1)
     manager.sendFarmChat('farmChat.messageCreated', { message: { id: 'm' } }, [alice.id])
+    await manager.settled()
     expect(events(aliceWs, 'farmChat.messageCreated')).toHaveLength(1)
     expect(events(bobWs, 'farmChat.messageCreated')).toHaveLength(0)
   })
@@ -363,6 +381,7 @@ describe('farm presence over the WebSocket', () => {
     ])
     expect(events(aliceWs, 'presence.left').map((frame) => frame.data)).toEqual([{ userId: carol.id }])
     manager.sendFarmChat('farmChat.roomsChanged', {})
+    await manager.settled()
     expect(events(carolWs, 'farmChat.roomsChanged')).toHaveLength(0)
     manager.handleMessage(aliceWs, JSON.stringify({ type: 'presence', focus: SQUAD }))
     await manager.settled()
@@ -385,7 +404,28 @@ describe('farm presence over the WebSocket', () => {
       }
       await set(hasAccess)
       const ws = socket()
-      return { manager, set, ws, client: manager.addClient(ws, { type: 'user', userId: carol.id }) }
+      return { manager, set, ws, carol, farm, client: manager.addClient(ws, { type: 'user', userId: carol.id }) }
+    }
+
+    /** Someone else on the farm, subscribed to everything on it. */
+    async function neighbour(manager: WebSocketManager, user: TestUser) {
+      const ws = socket()
+      const client = manager.addClient(ws, { type: 'user', userId: user.id })
+      await manager.subscribe(client, 'presence')
+      await manager.subscribe(client, 'farmChat')
+      manager.handleMessage(ws, JSON.stringify({ type: 'presence', focus: null }))
+      await manager.settled()
+      return ws
+    }
+
+    /** The next `count` database reads fail. */
+    function failNextSelects(count: number) {
+      const spy = spyOn(db, 'select')
+      for (let i = 0; i < count; i++)
+        spy.mockImplementationOnce((() => {
+          throw new Error('database unavailable')
+        }) as unknown as typeof db.select)
+      return spy
     }
 
     test.each([
@@ -405,6 +445,7 @@ describe('farm presence over the WebSocket', () => {
       }
       expect(frames(ws)).toEqual([expect.objectContaining({ type: access ? 'subscribed' : 'error' })])
       manager.sendFarmChat('farmChat.roomsChanged', {})
+      await manager.settled()
       expect(events(ws, 'farmChat.roomsChanged')).toHaveLength(access ? 1 : 0)
     })
 
@@ -441,7 +482,141 @@ describe('farm presence over the WebSocket', () => {
       }
       expect(frames(ws)).toEqual([{ type: 'subscribed', topic: 'farmChat' }])
       manager.sendFarmChat('farmChat.roomsChanged', {})
+      await manager.settled()
       expect(events(ws, 'farmChat.roomsChanged')).toHaveLength(1)
+    })
+
+    test('nothing on the farm reaches someone who lost it, even before they are unsubscribed', async () => {
+      const { manager, ws, carol, farm, client } = await person(true)
+      const aliceWs = await neighbour(manager, alice)
+      const bobWs = await neighbour(manager, bob)
+      await manager.subscribe(client, 'presence')
+      await manager.subscribe(client, 'farmChat')
+      ws.send.mockClear()
+
+      // Without telling the manager: Carol stays subscribed, so only the check of each recipient stops these.
+      await db
+        .delete(roleAssignments)
+        .where(and(eq(roleAssignments.subjectId, carol.id), eq(roleAssignments.roleId, farm.id)))
+      invalidatePermissionCache()
+      manager.sendFarmChat('farmChat.messageCreated', { message: { id: 'm' } })
+      manager.handleMessage(aliceWs, JSON.stringify({ type: 'presence.wave', toUserId: bob.id }))
+      manager.handleMessage(aliceWs, JSON.stringify({ type: 'presence', focus: SQUAD }))
+      await manager.settled()
+      manager.removeByWs(aliceWs)
+      await manager.settled()
+
+      expect(frames(ws)).toEqual([])
+      for (const event of ['farmChat.messageCreated', 'presence.waved', 'presence.updated', 'presence.left'])
+        expect(events(bobWs, event)).toHaveLength(1)
+    })
+
+    test.each(['delivering a message', 'access changes'])(
+      'a check that fails while %s ends the connection instead of keeping it subscribed',
+      async (when) => {
+        const { manager, ws, client } = await person(true)
+        await manager.subscribe(client, 'farmChat')
+        manager.handleMessage(ws, JSON.stringify({ type: 'presence', focus: null }))
+        await manager.settled()
+        ws.send.mockClear()
+        invalidatePermissionCache()
+        const logged = spyOn(console, 'error').mockImplementation(() => {})
+        // A delivery reads farm:read; a change of access reads farm:read and farm:chat.
+        const failing = failNextSelects(when === 'access changes' ? 2 : 1)
+        try {
+          if (when === 'access changes') manager.invalidateAccessCache()
+          else manager.sendFarmChat('farmChat.roomsChanged', {})
+          await manager.settled()
+        } finally {
+          failing.mockRestore()
+          logged.mockRestore()
+        }
+        // Closed, so the page reconnects and is checked again.
+        expect(ws.close).toHaveBeenCalledTimes(1)
+        expect(manager.getDiagnostics()).toMatchObject({ clients: 0, subscriptions: 0 })
+
+        manager.sendFarmChat('farmChat.roomsChanged', {})
+        await manager.settled()
+        expect(frames(ws)).toEqual([])
+        // And they no longer stand on the farm.
+        const aliceWs = await neighbour(manager, alice)
+        expect(events(aliceWs, 'presence.snapshot')[0]!.data.people).toEqual([])
+      }
+    )
+
+    test('farm chat arrives in the order it was sent, however long a check takes', async () => {
+      const { manager, ws, client } = await person(true)
+      await manager.subscribe(client, 'farmChat')
+      invalidatePermissionCache()
+      const held = holdNextSelects()
+      try {
+        manager.sendFarmChat('farmChat.messageCreated', { message: { id: 'm' } })
+        await held.read
+        manager.sendFarmChat('farmChat.messageUpdated', { message: { id: 'm' } })
+        manager.sendFarmChat('farmChat.messageDeleted', { roomId: 'r', messageId: 'm' })
+        held.release()
+        await manager.settled()
+      } finally {
+        held.release()
+      }
+      expect(frames(ws).map((frame) => frame.event ?? frame.type)).toEqual([
+        'subscribed',
+        'farmChat.messageCreated',
+        'farmChat.messageUpdated',
+        'farmChat.messageDeleted',
+      ])
+    })
+
+    test.each(['closes the page', 'loses the farm'])(
+      'someone who moves and then %s is not shown again after leaving',
+      async (how) => {
+        const { manager, set, ws, carol } = await person(true)
+        const bobWs = await neighbour(manager, bob)
+        manager.handleMessage(ws, JSON.stringify({ type: 'presence', focus: null }))
+        await manager.settled()
+        bobWs.send.mockClear()
+
+        // Whether Bob may see the squad she moves to is read, and held.
+        const held = holdNextSelects()
+        try {
+          manager.handleMessage(ws, JSON.stringify({ type: 'presence', focus: SQUAD }))
+          await held.read
+          if (how === 'closes the page') manager.removeByWs(ws)
+          else await set(false)
+          held.release()
+          await manager.settled()
+        } finally {
+          held.release()
+        }
+        expect(frames(bobWs).map(({ event, data }) => ({ event, data }))).toEqual([
+          { event: 'presence.left', data: { userId: carol.id } },
+        ])
+      }
+    )
+
+    test.each(['waving', 'typing'])('someone who loses the farm while %s is not heard', async (what) => {
+      const { manager, set, ws } = await person(true)
+      const bobWs = await neighbour(manager, bob)
+      manager.handleMessage(ws, JSON.stringify({ type: 'presence', focus: null }))
+      await manager.settled()
+      const { id: roomId } = await ensureGeneralRoom()
+      invalidatePermissionCache()
+      const held = holdNextSelects()
+      try {
+        manager.handleMessage(
+          ws,
+          JSON.stringify(
+            what === 'waving' ? { type: 'presence.wave', toUserId: bob.id } : { type: 'farmChat.typing', roomId }
+          )
+        )
+        await held.read
+        await set(false)
+        held.release()
+        await manager.settled()
+      } finally {
+        held.release()
+      }
+      expect(events(bobWs, what === 'waving' ? 'presence.waved' : 'farmChat.typing')).toEqual([])
     })
   })
 })
