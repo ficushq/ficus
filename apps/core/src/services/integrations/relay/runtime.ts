@@ -1,17 +1,17 @@
 import { nudgeGitHubChecks } from '../github/checks-nudge'
-import { canObserveGitHubDependabot } from '../github/ingress'
+import { logReviewIgnored, logReviewReceived } from '../github/review-trace'
+import { canObserveGitHubDependabot, publishDeliveredGitHubEvent } from '../github/ingress'
 import { isLateGitHubEvent } from '../github/late'
 import { isPlatformManaged } from '../../secrets/managed'
 import { platformRequest, PlatformRequestError } from '../../platform/instance-client'
 import { relayPullResponse } from '@ficus/shared/integration-relay'
 import {
   resolveGitHubConnection,
-  resolveGitHubRelayAssignment,
+  resolveGitHubRelayInterest,
   resolveInstanceGitHubConnection,
 } from '../github/resolve-connection'
 import { listGitHubPrWorkStreamCandidates, listGitHubTriggerSquads } from '../github/database-watch-source'
 import { expandGitHubRepositories } from '../github/repository-enumeration-runtime'
-import { publishIntegrationOutputs } from '../outputs/runtime'
 import { DbEventPollingDispatchStore } from '../db-event-polling-dispatch-store'
 import { extractGitHubPrDispatchFact } from '../../squad-activity/github-pr-fact'
 import { materializeGitHubDispatch } from '../../squad-activity/materialize'
@@ -20,6 +20,7 @@ import { discoverGitHubRelayInterests } from './github-interests'
 import { githubRelayLivenessRepository, recordGitHubRelayDelivery } from '../github/relay-deliveries'
 import { HostedIntegrationRelayRunner, type HostedRelayProvider } from './runner'
 import type { RelayDelivery } from '@ficus/shared/integration-relay'
+import type { VerifiedIngressEvent } from '../types'
 import type { RepositoryInterest } from './github-interests'
 
 const log = createLogger('hosted-integration-relay')
@@ -45,7 +46,7 @@ export const hostedIntegrationRelayRuntime = new HostedIntegrationRelayRunner(gi
     discoverGitHubRelayInterests({
       listWorkStreams: listGitHubPrWorkStreamCandidates,
       listSquads: listGitHubTriggerSquads,
-      resolveConnection: resolveGitHubRelayAssignment,
+      resolveConnection: resolveGitHubRelayInterest,
       expandRepositories: expandGitHubRepositories,
     }),
   resolve: async (id) => {
@@ -56,21 +57,28 @@ export const hostedIntegrationRelayRuntime = new HostedIntegrationRelayRunner(gi
   },
   request: platformRequest,
   dispatch: dispatchHostedGitHubDelivery,
+  onIgnored: (delivery) =>
+    logReviewIgnored(relayedEvent(delivery), 'no squad follows the repository through this GitHub account'),
   onError: (code) => log.warn(`Hosted GitHub delivery deferred: ${code}`),
 })
 
-export async function dispatchHostedGitHubDelivery(delivery: RelayDelivery, interests: RepositoryInterest[]) {
+function relayedEvent(delivery: RelayDelivery): VerifiedIngressEvent {
   const native = { type: delivery.eventType, payload: delivery.payload }
-  const event = {
+  return {
     ...native,
     metadata: { providerDeliveryId: delivery.deliveryId },
     githubObservation: {
-      kind: 'webhook' as const,
+      kind: 'webhook',
       deliveryId: delivery.deliveryId,
       // Platform keeps deliveries while this instance is away; the envelope does not say for how long.
       ...(isLateGitHubEvent(native) ? { late: true } : {}),
     },
   }
+}
+
+export async function dispatchHostedGitHubDelivery(delivery: RelayDelivery, interests: RepositoryInterest[]) {
+  const event = relayedEvent(delivery)
+  logReviewReceived(event, 'received from the hosted relay')
   await nudgeGitHubChecks(event)
   // Live webhook evidence for poll suppression: recorded once, only for a delivery a live
   // connection at the delivered revision accepted.
@@ -81,7 +89,10 @@ export async function dispatchHostedGitHubDelivery(delivery: RelayDelivery, inte
     const live = await resolveGitHubConnection(squadId, delivery.connectionId)
     // Expiry may race a successful pull. Leave the lease unacknowledged so fresh authorization can retry.
     if (!live) throw new Error('relay_authorization_unavailable')
-    if (live.connection.materialRevision !== delivery.connectionRevision) continue
+    if (live.connection.materialRevision !== delivery.connectionRevision) {
+      logReviewIgnored(event, 'the GitHub account was reconnected after the delivery was queued', squadId)
+      continue
+    }
     if (delivery.eventType === 'dependabot_alert') {
       const repository = delivery.payload.repository as { id?: number; full_name?: string } | undefined
       if (
@@ -91,7 +102,7 @@ export async function dispatchHostedGitHubDelivery(delivery: RelayDelivery, inte
       )
         continue
     }
-    await publishIntegrationOutputs('github', event, {
+    await publishDeliveredGitHubEvent(event, {
       kind: 'connection',
       connectionId: delivery.connectionId,
       connectionRevision: delivery.connectionRevision,

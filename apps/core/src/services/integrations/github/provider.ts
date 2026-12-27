@@ -60,7 +60,7 @@ export class GitHubPollingProvider implements IntegrationProvider<GitHubPollingC
     }
     const checks = value as Partial<GitHubPrChecksConfig> | null
     if (checks?.kind === 'pr-checks') {
-      const { owner, repo, number, connectionRevision } = checks
+      const { owner, repo, number, connectionRevision, delivery } = checks
       if (
         typeof owner !== 'string' ||
         !/^[\w.-]+$/.test(owner) ||
@@ -73,7 +73,14 @@ export class GitHubPollingProvider implements IntegrationProvider<GitHubPollingC
         !connectionRevision
       )
         throw new Error('Invalid GitHub polling configuration')
-      return { kind: 'pr-checks', owner, repo, number, connectionRevision }
+      return {
+        kind: 'pr-checks',
+        owner,
+        repo,
+        number,
+        connectionRevision,
+        ...(delivery === true ? { delivery } : {}),
+      }
     }
     const catchUp = value as Partial<GitHubCatchUpConfig> | null
     if (catchUp?.kind === 'webhook-catch-up') {

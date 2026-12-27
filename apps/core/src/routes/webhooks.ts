@@ -24,6 +24,7 @@ import {
   runWebhookAttempt,
   webhookDeliveryHealth,
 } from '../services/webhooks'
+import { logReviewIgnored } from '../services/integrations/github/review-trace'
 import { githubWebhookGap } from '../services/integrations/github/webhook-gap'
 import { getProvider, hasProvider, InteractionResponseType } from '../channels'
 import { handleDiscordInteraction } from '../channels/discord/interactions'
@@ -370,8 +371,18 @@ webhooksRouter.post('/:provider', async (c) => {
   const integration = processor.integration ?? provider
   let eventId: string
   try {
-    if (firstPartyIntegrationPlugin(integration) && !(await isIntegrationEnabled(integration)))
+    if (firstPartyIntegrationPlugin(integration) && !(await isIntegrationEnabled(integration))) {
+      if (provider === 'github')
+        logReviewIgnored(
+          {
+            type: eventType,
+            payload,
+            githubObservation: { kind: 'webhook', deliveryId: headers['x-github-delivery'] },
+          },
+          'the GitHub integration is turned off'
+        )
       return c.json({ received: true, ignored: 'integration_disabled' })
+    }
     eventId = await storeWebhookEvent({
       provider,
       eventType,

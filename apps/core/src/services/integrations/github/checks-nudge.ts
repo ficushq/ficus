@@ -38,6 +38,19 @@ export function checksChangedBy(
   }
 }
 
+/** Bring forward the next observation of one watch, by its resource key. Best effort, like the nudge below. */
+export async function nudgeChecksWatch(watchKey: string): Promise<void> {
+  const { providerKey, resourceKey, nextPollAt } = integrationEventPollingCursors
+  try {
+    await db
+      .update(integrationEventPollingCursors)
+      .set({ nextPollAt: sql`clock_timestamp()` })
+      .where(and(eq(providerKey, 'github'), eq(resourceKey, watchKey), gt(nextPollAt, sql`clock_timestamp()`)))
+  } catch (error) {
+    log.warn('Could not bring a checks observation forward:', error)
+  }
+}
+
 /**
  * Bring forward the next observation of the checks an event concerns. A webhook only makes the poll
  * run sooner: the poll reads every check on the commit and is the one place that decides on a notice,

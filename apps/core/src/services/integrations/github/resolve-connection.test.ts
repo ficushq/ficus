@@ -8,6 +8,7 @@ import {
   hasGitHubAssignment,
   resolveGitHubConnection,
   resolveGitHubRelayAssignment,
+  resolveGitHubRelayInterest,
   resolveInstanceGitHubConnection,
 } from './resolve-connection'
 import { DbIntegrationConnectionRepository } from '../db-connection-repository'
@@ -126,7 +127,7 @@ test('relay retains its queued delivery across validation expiry without using s
         discoverGitHubRelayInterests({
           listWorkStreams: async () => [],
           listSquads: async () => [{ id: squadId, metadata: { github: [{ repo: 'org/repo' }] } }],
-          resolveConnection: resolveGitHubRelayAssignment,
+          resolveConnection: resolveGitHubRelayInterest,
         }),
       resolve: async (id) => {
         const live = await resolveInstanceGitHubConnection(id)
@@ -165,12 +166,28 @@ test('relay retains its queued delivery across validation expiry without using s
     now += 300_000
     await runner.tick()
     expect(calls).toEqual(['status', 'status'])
+    // A token refresh takes the account out of use until the new token is validated.
+    const connections = new DbIntegrationConnectionRepository()
+    await connections.recordRefreshFailure({
+      id: fixture.id,
+      materialRevision: revision,
+      code: 'refresh_validation_pending',
+      invalidateAuthentication: true,
+    })
+    expect(await resolveInstanceGitHubConnection(fixture.id)).toBeUndefined()
+    now += 300_000
+    await runner.tick()
+    expect(calls).toEqual(['status', 'status', 'status'])
     expect(queued).toBe(true)
     expect(dispatched).toEqual([])
-    await db
-      .update(integrationConnections)
-      .set({ validationExpiresAt: new Date(Date.now() + 900_000) })
-      .where(eq(integrationConnections.id, fixture.id))
+    const validatedAt = new Date()
+    await connections.recordValidation({
+      id: fixture.id,
+      materialRevision: revision,
+      validation: { ok: true, grantedScopes: [] },
+      now: validatedAt,
+      expiresAt: new Date(validatedAt.getTime() + 900_000),
+    })
     await runner.tick()
     expect(calls.slice(-3)).toEqual(['subscribe', 'pull', 'ack'])
     expect(dispatched).toEqual([event.id])
@@ -212,6 +229,32 @@ test('relay assignment identity still rejects disabled, invalid, mismatched and 
     expect(await resolveGitHubRelayAssignment(squadId, crypto.randomUUID())).toBeUndefined()
     await new DbIntegrationConnectionRepository().unassign(squadId, 'github', undefined, fixture.id)
     expect(await resolveGitHubRelayAssignment(squadId, fixture.id)).toBeUndefined()
+  } finally {
+    await fixture.dispose()
+    await db.delete(squads).where(eq(squads.id, squadId))
+  }
+})
+
+test('relay interest ends when the account is disabled, rejected or detached', async () => {
+  const squadId = crypto.randomUUID()
+  await db.insert(squads).values({ id: squadId, name: 'Relay interest', purpose: 'test' })
+  const fixture = await createTestGitHubConnection({ squadId })
+  try {
+    const set = (patch: Partial<typeof integrationConnections.$inferInsert>) =>
+      db.update(integrationConnections).set(patch).where(eq(integrationConnections.id, fixture.id))
+    expect(await resolveGitHubRelayInterest(squadId)).toEqual({ id: fixture.id })
+    for (const patch of [
+      { enabled: false },
+      { authState: 'reauthorization_required' as const },
+      { healthState: 'unreachable' as const },
+    ]) {
+      await set(patch)
+      expect(await resolveGitHubRelayInterest(squadId, fixture.id)).toBeUndefined()
+      await set({ enabled: true, authState: 'authenticated', healthState: 'healthy' })
+    }
+    expect(await resolveGitHubRelayInterest(crypto.randomUUID(), fixture.id)).toBeUndefined()
+    await new DbIntegrationConnectionRepository().unassign(squadId, 'github', undefined, fixture.id)
+    expect(await resolveGitHubRelayInterest(squadId, fixture.id)).toBeUndefined()
   } finally {
     await fixture.dispose()
     await db.delete(squads).where(eq(squads.id, squadId))

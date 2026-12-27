@@ -178,6 +178,15 @@ export class GitHubPrWatchPolicy {
 
     for (const stream of candidates) {
       if (stream.status === 'done' || stream.status === 'canceled') continue
+      /** The stream is completion-ready and waits for this pull request. */
+      const waitsFor = (repository: string, number: number) =>
+        stream.deliveryPresentation === true &&
+        deliveryPullRequests(stream.metadata).some(
+          (resource) =>
+            resource.integration === 'github' &&
+            resource.repository.toLowerCase() === repository.toLowerCase() &&
+            resource.number === number
+        )
       // Webhooks name one workflow run at a time, so checks are observed even where webhooks are live.
       const watchChecks = async (repository: string, number: number, connectionId?: string) => {
         if (!stream.watchChecks) return
@@ -191,6 +200,11 @@ export class GitHubPrWatchPolicy {
           repo: repo!,
           number,
           connectionRevision: connection.materialRevision,
+          // Several streams can follow one pull request; one that waits for it is enough.
+          ...(waitsFor(repository, number) ||
+          (checksWatches.get(key)?.connection.configuration as GitHubPrChecksConfig | undefined)?.delivery
+            ? { delivery: true as const }
+            : {}),
         }
         checksWatches.set(key, {
           providerKey: 'github',
@@ -257,14 +271,7 @@ export class GitHubPrWatchPolicy {
         if (!connection) continue
         const repoFullName = `${pr.owner}/${pr.repo}`.toLowerCase()
         const key = `${stream.squadId}:${connection.id}:${repoFullName}#${pr.number}`
-        const presentation =
-          stream.deliveryPresentation === true &&
-          deliveryPullRequests(stream.metadata).some(
-            (resource) =>
-              resource.integration === 'github' &&
-              resource.repository.toLowerCase() === repoFullName &&
-              resource.number === pr.number
-          )
+        const presentation = waitsFor(repoFullName, pr.number)
         const existing = drafts.get(key)
         if (existing) {
           if (stream.status === 'active' || presentation) existing.active = true

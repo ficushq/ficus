@@ -1,6 +1,7 @@
 import type { EventPollingResult, EventPollingSignal, RuntimeConnection, VerifiedIngressEvent } from '../types'
 import type { GitHubPollingFetch } from './event-poller'
 import { DELIVERY_SNAPSHOT_MAX_AGE_MS } from './delivery-presentation'
+import { missedDeliveryEvents, type DeliveryReadBack, type ObservedDelivery } from './delivery-read-back'
 import {
   checksReportState,
   checksSettled,
@@ -17,6 +18,8 @@ export interface GitHubPrChecksConfig {
   repo: string
   number: number
   connectionRevision: string
+  /** A completion-ready stream waits for this pull request: also notice its reviews and its end. */
+  delivery?: true
 }
 
 export function prChecksResourceKey(squadId: string, connectionId: string, repository: string, number: number) {
@@ -66,8 +69,7 @@ function hasPositiveCount(counts: StateCounts | undefined, ...states: string[]) 
 }
 
 type Page = { nodes?: unknown[]; pageInfo?: { hasNextPage?: boolean; endCursor?: string } }
-interface ObservedPullRequest {
-  state?: string
+interface ObservedPullRequest extends ObservedDelivery {
   isDraft?: boolean
   isInMergeQueue?: boolean
   headRefOid?: string
@@ -79,7 +81,7 @@ interface ObservedPullRequest {
   }
 }
 interface ObservedBody {
-  errors?: { type?: string }[]
+  errors?: { type?: string; path?: unknown[] }[]
   data?: { repository?: { databaseId?: number; pullRequest?: ObservedPullRequest | null } | null }
 }
 
@@ -97,9 +99,13 @@ const SUITES = `pageInfo { hasNextPage endCursor } nodes { status conclusion cre
 
 // The PR head and the commit used by the rollup must agree in this same observation. The counts cover
 // the whole connection, so "something is running" never depends on paging. One GraphQL point.
-const CHECKS_QUERY = `query FeedPullRequestChecks($owner:String!,$repo:String!,$number:Int!) {
+const CHECKS_QUERY = `query FeedPullRequestChecks($owner:String!,$repo:String!,$number:Int!,$delivery:Boolean!) {
   repository(owner:$owner,name:$repo) { databaseId pullRequest(number:$number) {
     state isDraft isInMergeQueue headRefOid baseRefName createdAt author { login __typename }
+    mergedAt closedAt
+    latestOpinionatedReviews(first:50) @include(if:$delivery) {
+      nodes { fullDatabaseId state submittedAt commit { oid } }
+    }
     commits(last:1) { nodes { commit { oid
       statusCheckRollup { state contexts(first:100) {
         checkRunCountsByState { state count }
@@ -141,14 +147,17 @@ export async function pollGitHubPrChecks(
   cursor?: Readonly<Record<string, unknown>> | null
 ): Promise<EventPollingResult> {
   let requests = 0
+  let missed: VerifiedIngressEvent[] = []
+  let readBack = cursor?.delivery as DeliveryReadBack | undefined
   const stored = cursor?.checks as ChecksReportState | undefined
   const outcome = (
     next: { pending?: unknown; checks?: ChecksReportState },
     events: VerifiedIngressEvent[] = [],
     idle = false
   ): EventPollingResult => ({
-    events,
+    events: [...missed, ...events],
     nextCursor: {
+      ...(readBack ? { delivery: readBack } : {}),
       ...(next.pending ? { pendingPrChecks: next.pending } : {}),
       ...(next.checks ? { checks: next.checks } : {}),
     },
@@ -158,7 +167,7 @@ export async function pollGitHubPrChecks(
   })
   const unchanged = () => outcome({ checks: stored })
   if (!credential) return unchanged()
-  const { owner, repo, number, connectionRevision } = connection.configuration
+  const { owner, repo, number, connectionRevision, delivery } = connection.configuration
   const request = (path: string, init: RequestInit = {}) => {
     requests++
     signal?.reserveRequest()
@@ -178,12 +187,26 @@ export async function pollGitHubPrChecks(
 
   const now = Date.now()
   const observedAt = new Date(now).toISOString()
-  const body = await graphql<ObservedBody>(CHECKS_QUERY, { owner, repo, number })
+  const body = await graphql<ObservedBody>(CHECKS_QUERY, {
+    owner,
+    repo,
+    number,
+    delivery: delivery === true,
+  })
   const repository = body?.data?.repository
   const pr = repository?.pullRequest
   if (!body || !pr) return unchanged()
+  const awaited = await missedDeliveryEvents(
+    readBack,
+    pr,
+    { owner, repo, number, now, wanted: delivery === true },
+    request,
+    signal
+  )
+  readBack = awaited.state
+  missed = awaited.events
   // A merged or closed pull request has nothing left to report; an unknown state is no evidence.
-  if (pr.state === 'MERGED' || pr.state === 'CLOSED') return outcome({}, [], true)
+  if (pr.state === 'MERGED' || pr.state === 'CLOSED') return outcome({}, [], !awaited.pending)
   if (pr.state !== 'OPEN') return unchanged()
   const headSha = pr.headRefOid
   if (typeof headSha !== 'string' || !sha.test(headSha)) return unchanged()
@@ -212,12 +235,18 @@ export async function pollGitHubPrChecks(
     },
   })
   const report = (decision: ReturnType<typeof reportChecks>, pending?: unknown) =>
-    outcome({ pending, checks: decision.state }, decision.notice ? [event(decision.notice)] : [], decision.idle)
+    outcome(
+      { pending, checks: decision.state },
+      decision.notice ? [event(decision.notice)] : [],
+      decision.idle && !awaited.pending
+    )
 
-  if (body.errors) {
+  // Unreadable reviews say nothing about the checks.
+  const errors = body.errors?.filter((error) => !error?.path?.includes('latestOpinionatedReviews'))
+  if (errors && (errors.length || !body.errors?.length)) {
     // GitHub answers a missing permission with the readable part and a typed error. Anything else is
     // a passing failure.
-    const refused = body.errors.length > 0 && body.errors.every((error) => error?.type === 'FORBIDDEN')
+    const refused = errors.length > 0 && errors.every((error) => error?.type === 'FORBIDDEN')
     return refused ? report(reportUnreadableChecks(resource, state, now)) : unchanged()
   }
   const commit = pr.commits?.nodes?.[0]?.commit

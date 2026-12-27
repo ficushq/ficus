@@ -3,7 +3,7 @@ import { listGitHubPrWorkStreamCandidates } from './database-watch-source'
 import { notifyDeliverySnapshotChanged } from './delivery-presentation-store'
 import { eventEmitter } from '../../../lib/infra/event-emitter'
 import { afterEach, expect, spyOn, test } from 'bun:test'
-import { eq, sql } from 'drizzle-orm'
+import { eq, inArray, sql } from 'drizzle-orm'
 import {
   createBlankWorkflow,
   createWorkflowRun,
@@ -41,7 +41,9 @@ afterEach(async () => {
   restoreFetch?.()
   restoreFetch = undefined
   await db.delete(integrationOutputEvents).where(eq(integrationOutputEvents.sourceKey, key))
-  await db.delete(integrationEventPollingCursors).where(eq(integrationEventPollingCursors.resourceKey, key))
+  await db
+    .delete(integrationEventPollingCursors)
+    .where(inArray(integrationEventPollingCursors.resourceKey, [key, `${key}:pr-checks`]))
   await db.delete(workStreams).where(eq(workStreams.squadId, squadId))
   await db.delete(squads).where(eq(squads.id, squadId))
 })
@@ -172,6 +174,25 @@ test('database delivery watch -> plugin parser -> durable cursor -> serialized a
     },
   })
   const store = new DbEventPollingCursorStore()
+  // The checks poll of the same pull request finds out whether the event of a changed review arrived.
+  const checksKey = `${key}:pr-checks`
+  const later = new Date(Date.now() + 600_000)
+  await db
+    .insert(integrationEventPollingCursors)
+    .values({ providerKey: 'github', resourceKey: checksKey, cursor: {}, nextPollAt: later })
+  const checksDue = async () => {
+    const [cursor] = await db
+      .update(integrationEventPollingCursors)
+      .set({ updatedAt: new Date() })
+      .where(eq(integrationEventPollingCursors.resourceKey, checksKey))
+      .returning({ at: integrationEventPollingCursors.nextPollAt })
+    await db
+      .update(integrationEventPollingCursors)
+      .set({ nextPollAt: later })
+      .where(eq(integrationEventPollingCursors.resourceKey, checksKey))
+    return cursor!.at!.getTime() < later.getTime()
+  }
+  let previousReview: string | undefined
   let notifications = 0
   const stop = eventEmitter.on('workStream.updated', (event) => {
     if (event.workStreamId === row!.id) notifications++
@@ -214,6 +235,8 @@ test('database delivery watch -> plugin parser -> durable cursor -> serialized a
         polled.nextCursor
       )
       expect(notifications).toBe(before + 1)
+      expect(await checksDue()).toBe(review !== previousReview)
+      previousReview = review
       await notifyDeliverySnapshotChanged(
         { providerKey: 'github', resourceKey: key, active: true, connection: watch },
         polled.nextCursor,

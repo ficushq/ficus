@@ -21,6 +21,7 @@ function fixture(options: { prepare?: (deliveries: RelayDelivery[]) => Promise<v
     deliveries: [] as RelayDelivery[],
     calls: [] as { path: string; body: any }[],
     dispatched: [] as string[],
+    ignored: [] as string[],
     errors: [] as string[],
     failAck: false,
     failDispatch: false,
@@ -60,6 +61,7 @@ function fixture(options: { prepare?: (deliveries: RelayDelivery[]) => Promise<v
     },
     ...(options.prepare ? { prepare: options.prepare } : {}),
     now: () => state.now,
+    onIgnored: (event) => state.ignored.push(event.deliveryId),
     onError: (code) => state.errors.push(code),
   })
   return { state, runner, delivery, id }
@@ -202,6 +204,9 @@ describe('managed relay consumer', () => {
       }
       await runner.tick()
       expect(state.dispatched).toEqual([])
+      // Only the last one is acknowledged, and so gone for good: it is reported.
+      expect(state.ignored).toEqual(mode === 'interest' ? [delivery.deliveryId] : [])
+      expect(state.calls.some((call) => call.path === 'ack')).toBe(mode === 'interest')
     }
   })
   test('lost acknowledgments remain retryable and stale response authority is rejected', async () => {

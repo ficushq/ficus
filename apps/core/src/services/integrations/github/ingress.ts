@@ -9,17 +9,25 @@ import { db, integrationConnectionAssignments, integrationConnections } from '..
 import { githubApiGet } from '../../github/api-client'
 import { githubOutputAdapter } from '../outputs/github'
 import { isMissedGitHubEvent, oneAtATime, wasReadBack } from './webhook-catch-up'
+import { logReviewIgnored, logReviewReceived } from './review-trace'
 import { publishIntegrationOutputs } from '../outputs/runtime'
+import type { IntegrationOutputAuthority } from '../outputs/types'
 import type { VerifiedIngressEvent } from '../types'
 
 /** A signed tenant webhook proves origin, not which connected account can read its repository. */
 export async function publishGitHubWebhookOutputs(event: VerifiedIngressEvent): Promise<string[]> {
   const repository = (event.payload as { repository?: { full_name?: unknown } } | null)?.repository?.full_name
-  if (typeof repository !== 'string' || !/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository)) return []
+  if (typeof repository !== 'string' || !/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository)) {
+    logReviewIgnored(event, 'the delivery names no valid repository')
+    return []
+  }
   // First: a run that names no pull request publishes nothing, but its commit still has a checks watch.
   await nudgeGitHubChecks(event)
   // Nothing to publish (a push, a ping): do not make its handlers depend on reading GitHub.
-  if (!githubOutputAdapter.normalize(event).length) return []
+  if (!githubOutputAdapter.normalize(event).length) {
+    logReviewIgnored(event, 'the payload or its action has nothing to publish')
+    return []
+  }
   const assignments = await db
     .select({
       squadId: integrationConnectionAssignments.squadId,
@@ -36,6 +44,7 @@ export async function publishGitHubWebhookOutputs(event: VerifiedIngressEvent): 
         integrationEnabledPredicate()
       )
     )
+  if (!assignments.length) logReviewIgnored(event, 'no squad has an enabled GitHub account')
   const fact = event.type === 'dependabot_alert' ? normalizeDependabot(event)[0] : undefined
   if (event.type === 'dependabot_alert' && !fact) return []
   const scopedSquads = fact ? await listGitHubTriggerSquads() : []
@@ -55,7 +64,10 @@ export async function publishGitHubWebhookOutputs(event: VerifiedIngressEvent): 
         // An account GitHub rejected cannot come back by itself, so it is skipped as before.
         { distinguishUnavailable: authState === 'authenticated' && healthState !== 'unreachable' }
       )
-      if (!access || access.full_name.toLowerCase() !== repository.toLowerCase()) return
+      if (!access || access.full_name.toLowerCase() !== repository.toLowerCase()) {
+        logReviewIgnored(event, "the squad's GitHub account cannot read the repository", assignment.squadId)
+        return
+      }
       const payload = event.payload as Record<string, unknown>
       // Never transplant a terminal deletion onto a new repository that reused the old name.
       // Unlike ordinary content quarantine, a tombstone must retain the signed numeric identity.
@@ -70,11 +82,7 @@ export async function publishGitHubWebhookOutputs(event: VerifiedIngressEvent): 
         payload: { ...payload, repository: { ...(payload.repository as object), id: access.id } },
       }
     }
-    const published = await oneAtATime(assignment.squadId, observation, async () =>
-      (await wasReadBack(observation, assignment.squadId))
-        ? []
-        : publishIntegrationOutputs('github', observation, { kind: 'connection', ...assignment })
-    )
+    const published = await publishDeliveredGitHubEvent(observation, { kind: 'connection', ...assignment })
     for (const squadId of published) handled.add(squadId)
   }
   // One squad's failure does not hold back the others; repeating the ones that worked changes nothing.
@@ -90,19 +98,47 @@ export async function publishGitHubWebhookOutputs(event: VerifiedIngressEvent): 
   return [...handled]
 }
 
-/** Publish an event read back after a gap in webhook deliveries, unless a delivery had brought it. */
+/** Publish an event a delivery brought, direct or relayed, unless it had been read back before. */
+export async function publishDeliveredGitHubEvent(
+  event: VerifiedIngressEvent,
+  authority: Extract<IntegrationOutputAuthority, { kind: 'connection' }>
+): Promise<string[]> {
+  return oneAtATime(authority.squadId, event, async () => {
+    if (await wasReadBack(event, authority.squadId)) {
+      logReviewIgnored(event, 'it was read back from GitHub before this delivery', authority.squadId)
+      return []
+    }
+    return publishIntegrationOutputs('github', event, authority)
+  })
+}
+
+/** Publish an event read back from GitHub, unless a delivery had brought it. */
 export async function publishReadBackGitHubEvent(
   event: VerifiedIngressEvent,
   assignment: { squadId: string; connectionId: string }
 ): Promise<string[]> {
-  return oneAtATime(assignment.squadId, event, async () =>
-    (await isMissedGitHubEvent(event, assignment.squadId))
-      ? publishIntegrationOutputs(
-          'github',
-          { ...event, githubObservation: { kind: 'poll', late: true } },
-          { kind: 'connection', ...assignment }
-        )
-      : []
+  return oneAtATime(assignment.squadId, event, async () => {
+    if (!(await isMissedGitHubEvent(event, assignment.squadId))) return []
+    const observation: VerifiedIngressEvent = { ...event, githubObservation: { kind: 'poll', late: true } }
+    logReviewReceived(observation, `was not delivered to squad ${assignment.squadId}; it was read back from GitHub`)
+    return publishIntegrationOutputs('github', observation, { kind: 'connection', ...assignment })
+  })
+}
+
+/**
+ * Publish an event a poll found. One that a delivery may have brought already, because it is read back
+ * (the poll marks it late, or reads a whole gap), is checked against what was received.
+ */
+export async function publishPolledGitHubEvent(
+  event: VerifiedIngressEvent,
+  assignment: { squadId: string; connectionId: string },
+  readsGap: boolean
+): Promise<string[]> {
+  if (readsGap || event.githubObservation?.late) return publishReadBackGitHubEvent(event, assignment)
+  return publishIntegrationOutputs(
+    'github',
+    { ...event, githubObservation: { kind: 'poll' } },
+    { kind: 'connection', ...assignment }
   )
 }
 
