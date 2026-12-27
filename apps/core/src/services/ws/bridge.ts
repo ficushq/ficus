@@ -315,6 +315,9 @@ export function setupEventBridge(
     })()
   }
   return eventEmitter.onAny((event, data) => {
+    // Before this event is broadcast, so its own delivery already follows the agent's new access.
+    if (event === 'agent.updated' || event === 'agent.terminated' || event === 'agent.deleted')
+      manager.invalidateAgentAccess((data as EventMap['agent.updated']).squadId)
     const agentChanged = event === 'agent.deleted' || event === 'agent.updated'
     if (agentChanged || event === 'squad.archived') {
       // An agent's row decides only what agents may see. What people and system tokens may see comes

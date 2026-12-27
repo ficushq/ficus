@@ -1,7 +1,7 @@
-import { afterAll, beforeAll, describe, expect, mock, test } from 'bun:test'
-import { inArray } from 'drizzle-orm'
+import { afterAll, beforeAll, describe, expect, mock, spyOn, test } from 'bun:test'
+import { eq, inArray } from 'drizzle-orm'
 import { UNNAMED_PERSON } from '@ficus/shared'
-import { agents, db, squads } from '../../db'
+import { agents, db, roleAssignments, squads } from '../../db'
 import { assignRole, cleanupTestRbac, createTestRole, createTestUser, type TestUser } from '../../test-utils'
 import {
   AgentChatTypingRegistry,
@@ -239,6 +239,39 @@ describe('typing in agent chats over the WebSocket', () => {
     } as any)
     typing(manager, agentWs, true)
     await manager.settled()
+    expect(typingEvents(bobWs)).toEqual([])
+  })
+
+  test('someone who loses the chat while their typing is checked is not shown typing', async () => {
+    const manager = new WebSocketManager()
+    const bobWs = await reader(manager, bob)
+    const erin = await createTestUser({ prefix, displayName: 'Erin' })
+    const member = await createTestRole({ prefix, permissions: ['squads:read', 'agents:read'] })
+    await assignRole({ userId: erin.id, roleId: member.id, scope: 'squad', squadId: SQUAD_ID })
+    const erinWs = await reader(manager, erin)
+
+    // The first check, of Erin herself, answers from before the change.
+    const checks = manager as unknown as { canAccessTopicScope: (...args: unknown[]) => Promise<boolean> }
+    const check = checks.canAccessTopicScope.bind(manager)
+    const answered = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    const held = spyOn(checks, 'canAccessTopicScope').mockImplementationOnce(async (...args) => {
+      const allowed = await check(...args)
+      answered.resolve()
+      await gate.promise
+      return allowed
+    })
+    try {
+      typing(manager, erinWs, true)
+      await answered.promise
+      await db.delete(roleAssignments).where(eq(roleAssignments.subjectId, erin.id))
+      manager.invalidateAccessCache()
+      gate.resolve()
+      await manager.settled()
+    } finally {
+      gate.resolve()
+      held.mockRestore()
+    }
     expect(typingEvents(bobWs)).toEqual([])
   })
 

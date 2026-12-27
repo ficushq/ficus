@@ -104,7 +104,9 @@ The shared demo-reviewer account never gets it: it's created without it, left
 out of the first-arrival grant, and re-seeding takes it back. Operators also
 hold `farm:*` and Viewers `farm:read`. Losing `farm:read` stops farm chat and
 presence on open connections straight away; losing `farm:chat` takes the person
-off the farm.
+off the farm. Every live event is checked against each recipient's `farm:read`
+as it is sent; if that can't be read, Core closes the connection, and the page
+reconnects, is checked again and catches up.
 Without `farm:chat` the farm is read-only for that person. People's emails only
 reach viewers with `users:read` (as the user directory needs); everyone else sees
 display names, or "Unnamed teammate".

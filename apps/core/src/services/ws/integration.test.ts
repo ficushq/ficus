@@ -1,4 +1,4 @@
-import { afterEach, describe, test, expect, beforeEach, mock } from 'bun:test'
+import { afterEach, describe, test, expect, beforeEach, mock, spyOn } from 'bun:test'
 import { WebSocketManager } from './manager'
 import { setupEventBridge } from './bridge'
 import { eventEmitter } from '../../lib/infra/event-emitter'
@@ -10,8 +10,9 @@ import { app } from '../../index'
 import { websocket } from '@hono/bun'
 import { withConnectionAccess } from './connection-access'
 import { db } from '../../db'
-import { agents, users } from '../../db/schema'
+import { agents, squads, users } from '../../db/schema'
 import { eq } from 'drizzle-orm'
+import { holdNextSelects } from '../../test-utils/held-select'
 
 const REVOCATION_PREFIX = 'ws-revocation-integration'
 const privateAgentId = '11111111-1111-4111-8111-111111111111'
@@ -180,5 +181,102 @@ describe('WebSocket Integration', () => {
       })
     ).toBe(true)
     expect(foreignMessages).toHaveLength(0)
+  })
+
+  describe("an agent's access follows the agent", () => {
+    const squadId = crypto.randomUUID()
+    const parentId = crypto.randomUUID()
+    const childId = crypto.randomUUID()
+    const topic = `squads:${squadId}` as const
+
+    beforeEach(async () => {
+      await db.insert(squads).values({ id: squadId, name: `Agent access ${squadId}`, purpose: 'test' })
+      await db.insert(agents).values([
+        { id: parentId, agentTypeId: 'worker', squadId },
+        { id: childId, agentTypeId: 'worker', squadId, parentAgentId: parentId },
+      ])
+    })
+    afterEach(async () => {
+      await db.delete(agents).where(eq(agents.id, parentId)) // and its child
+      await db.delete(squads).where(eq(squads.id, squadId))
+    })
+
+    async function connect(agentId: string) {
+      await manager.subscribe(manager.addClient(mockWs, { type: 'agent', agentId, squadId }), topic)
+      expect(receivedMessages.splice(0).map((message) => JSON.parse(message).type)).toEqual(['subscribed'])
+    }
+    const deliver = () => manager.broadcast(topic, 'squad.updated', { squadId })
+    const setStatus = (id: string, status: 'idle' | 'dormant' | 'terminated') =>
+      db.update(agents).set({ status }).where(eq(agents.id, id))
+
+    /** Announces that an agent changed, as this process does or as the worker process does. */
+    async function announce(by: 'this process' | 'the worker', event: 'agent.updated' | 'agent.terminated') {
+      const data = { agentId: parentId, squadId }
+      if (by === 'this process') return eventEmitter.emit(event, data)
+      let receive!: (payload: string) => void
+      const stop = await eventEmitter.startListening(async (_channel, callback) => {
+        receive = callback
+        return async () => {}
+      })
+      receive(JSON.stringify({ event, data, source: 'worker' }))
+      await stop()
+    }
+
+    test.each([
+      { by: 'this process', event: 'agent.updated', agentId: parentId },
+      { by: 'the worker', event: 'agent.updated', agentId: parentId },
+      { by: 'the worker', event: 'agent.terminated', agentId: parentId },
+      { by: 'the worker', event: 'agent.updated', agentId: childId },
+    ] as const)('terminated by $by ($event)', async ({ by, event, agentId }) => {
+      await connect(agentId)
+      await deliver() // its access is cached now
+      expect(receivedMessages).toHaveLength(1)
+      await setStatus(parentId, 'terminated')
+      await announce(by, event)
+      await deliver()
+      expect(receivedMessages).toHaveLength(1)
+    })
+
+    test('terminated while its access is being read', async () => {
+      await connect(parentId)
+      await announce('the worker', 'agent.updated') // nothing cached: the next delivery reads
+      const held = holdNextSelects()
+      try {
+        const delivery = deliver()
+        await held.read
+        await setStatus(parentId, 'terminated')
+        await announce('the worker', 'agent.updated')
+        held.release()
+        await delivery
+      } finally {
+        held.release()
+      }
+      await deliver()
+      expect(receivedMessages).toEqual([])
+    })
+
+    test('an agent that wakes up hears again, though no event says it woke', async () => {
+      await connect(parentId)
+      await setStatus(parentId, 'dormant')
+      await announce('the worker', 'agent.updated')
+      await deliver()
+      expect(receivedMessages).toEqual([])
+      await setStatus(parentId, 'idle')
+      await deliver()
+      expect(receivedMessages).toHaveLength(1)
+    })
+
+    test('agents of another squad keep their cached access', async () => {
+      await connect(parentId)
+      const reads = spyOn(db, 'select')
+      try {
+        eventEmitter.emit('agent.updated', { agentId: crypto.randomUUID(), squadId: crypto.randomUUID() })
+        await deliver()
+        expect(reads).not.toHaveBeenCalled()
+      } finally {
+        reads.mockRestore()
+      }
+      expect(receivedMessages).toHaveLength(1)
+    })
   })
 })
