@@ -151,6 +151,7 @@ import { DbIntegrationRevocationRepository, IntegrationRevocationWorker } from '
 import { createLocalTransport } from './authorization/transport'
 import { createBrokerTransport } from './authorization/broker-transport'
 import { createRuntimeOAuthTransport } from './authorization/runtime-transport'
+import { findSharedAccess } from './authorization/credential-use'
 import { RevocationArtifactStager } from './authorization/revocation-artifact-stager'
 import {
   createBrokerRevocationTransport,
@@ -382,6 +383,10 @@ export const integrationRevocationWorker = new IntegrationRevocationWorker({
     return oauthPluginView(plugin, clientAuthority)
   },
   revocationTransports: oauthRevocationTransports,
+  connections: { list: (providerKey) => integrationConnectionRepository.list(providerKey) },
+  hasOpenBrokerAuthorization: (providerKey) => oauthStates.hasOpenBrokerAuthorization(providerKey),
+  // Shorter than an install waits, so that the worker is the one that yields.
+  lease: new ConnectionAuthorizationLease({ acquireTimeoutMs: 5_000 }),
   audit: integrationAuditRecorder,
 })
 const authorizationFlowReceipts = new DbAuthorizationFlowReceiptRepository()
@@ -625,6 +630,19 @@ export const integrationConnectionService = new IntegrationConnectionService({
   },
   requiresRemoteRevocation: (connection) =>
     connectionRequiresRemoteRevocation(integrationRegistry.plugin(connection.providerKey), connection),
+  sharedAccess: async (connection, credential) => {
+    const source = integrationRegistry.plugin(connection.providerKey)
+    const plugin = source && connectionOAuthView(source, connection)
+    if (!plugin) return undefined
+    return findSharedAccess({
+      connection,
+      credential,
+      connections: await integrationConnectionRepository.list(connection.providerKey),
+      credentials: getSecretStore(),
+      installation: (configuration) =>
+        plugin.authorization.installation?.(plugin.connection.parseConfiguration(configuration)) ?? null,
+    })
+  },
   deproject: async ({ squadIds, providerKey }) => {
     for (const squadId of squadIds) {
       await regenerateEnvFileForSquad(squadId)

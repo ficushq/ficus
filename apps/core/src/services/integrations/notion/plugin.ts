@@ -90,6 +90,7 @@ export function createNotionPlugin(client: NotionClientContract): NotionPlugin {
       kind: 'oauth2',
       adapter: 'notion',
       identity: (configuration) => ({ workspaceId: configuration.workspaceId }),
+      installation: (configuration) => ({ botId: configuration.botId }),
       validate,
     },
     runtime: {

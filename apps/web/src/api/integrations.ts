@@ -417,10 +417,17 @@ export const refreshIntegration = (id: string, fetcher: ApiFetcher = apiFetch) =
     { method: 'POST' }
   )
 
+/** Core answers with a body only when there is something to say about the removal. */
+export interface IntegrationRemoval {
+  /** The account that still uses the same access at the provider, which is why it was not revoked there. */
+  accessKeptFor?: string
+}
+
 export const removeIntegration = (id: string, confirmAssigned = false, fetcher: ApiFetcher = apiFetch) =>
-  fetcher<void>(`/integrations/connections/${id}${confirmAssigned ? '?confirmAssigned=true' : ''}`, {
-    method: 'DELETE',
-  })
+  fetcher<IntegrationRemoval | undefined>(
+    `/integrations/connections/${id}${confirmAssigned ? '?confirmAssigned=true' : ''}`,
+    { method: 'DELETE' }
+  )
 
 export const replaceIntegrationCredential = (
   id: string,

@@ -224,7 +224,7 @@ test('app connections reconnect through Linear; API-key connections keep key rep
 
 test('removing a connection asks first and names the squads that lose access', async () => {
   const requests = recordRequests((url, init) =>
-    init?.method === 'DELETE' ? new Response(null, { status: 204 }) : undefined
+    init?.method === 'DELETE' ? Response.json({ accessKeptFor: 'Acme (Ficus app) (2)' }) : undefined
   )
   await render(hostedApp, [
     appConnection({
@@ -245,6 +245,9 @@ test('removing a connection asks first and names the squads that lose access', a
   expect(requests.filter((request) => request.method === 'DELETE').map((request) => request.url)).toEqual([
     'http://localhost/api/integrations/connections/app-connection?confirmAssigned=true',
   ])
+  expect(container.textContent).toContain(
+    'Its access was not revoked in Linear, because “Acme (Ficus app) (2)” still uses it.'
+  )
 })
 
 test('a disabled connection offers Enable in the row', async () => {

@@ -253,6 +253,7 @@ export function createChannelPlugins(options: ChannelPluginOptions = {}) {
     adapter: 'slack',
     authorities: ['platform_broker'],
     identity: (configuration) => ({ teamId: configuration.teamId ?? '' }),
+    installation: ({ teamId, botUserId }) => (teamId && botUserId ? { teamId, botUserId } : null),
     validate: async ({ configuration, credential, signal }) => {
       try {
         const me = await slackAuthTest(credential.accessToken, signal)

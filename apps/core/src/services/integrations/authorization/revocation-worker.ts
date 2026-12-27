@@ -9,8 +9,20 @@ import {
 } from '../../../db'
 import { createPeriodicRunner, type PeriodicRunner } from '../../../lib/infra/PeriodicRunner'
 import type { IntegrationAuditRecorder } from '../audit'
-import { connectionAuthorizationLeaseKey, revocationArtifactLeaseResource } from './connection-lease'
-import { parseOAuthCredential } from './credential-bundle'
+import {
+  connectionAuthorizationLeaseKey,
+  ConnectionLeaseUnavailableError,
+  providerRevocationLeaseResource,
+  revocationArtifactLeaseResource,
+} from './connection-lease'
+import { parseOAuthCredential, type OAuthCredentialBundleV1 } from './credential-bundle'
+import {
+  findTokenHolder,
+  type CredentialHolder,
+  type InstallationIds,
+  type WaitingRevocationCode,
+} from './credential-use'
+import type { ProviderValidation } from '../types'
 import { OAuthTransportError } from './transport'
 import type { OAuthRevocationTransportResolver } from './revocation-transport'
 import { PlatformRequestError } from '../../platform/instance-client'
@@ -18,6 +30,18 @@ import { BrokerUnconfiguredError } from './authority'
 
 const LEASE_MS = 60_000
 const MAX_BACKOFF_MS = 15 * 60_000
+/** How often a grant that must wait for a live connection is looked at again. */
+const IN_USE_RECHECK_MS = 24 * 60 * 60_000
+/** An open authorization ends within minutes, so a grant that waits for one is looked at soon. */
+const AUTHORIZATION_RECHECK_MS = 60_000
+/** Answers to a token check that can be different on the next try. */
+const TRANSIENT_VALIDATION_CODES = new Set([
+  'provider_error',
+  'provider_timeout',
+  'provider_unavailable',
+  'provider_unreachable',
+  'rate_limited',
+])
 const TERMINAL_ALREADY_INVALID = new Set(['invalid_grant', 'invalid_auth', 'already_revoked'])
 const RETRYABLE_BROKER_ACCESS_FAILURES = new Set(['broker_unauthorized', 'insufficient_scope'])
 
@@ -29,11 +53,14 @@ export interface RevocationJob {
   credentialRef: string
   authorizationFlowId: string | null
   attempts: number
+  lastErrorCode: string | null
   leaseToken: string
 }
 
 export interface IntegrationRevocationRepository {
   claim(now: Date, leaseExpiresAt: Date, leaseToken: string): Promise<RevocationJob | null>
+  /** Restart the job's lease. False when it expired, so another worker may own the job. */
+  renew(job: RevocationJob): Promise<boolean>
   complete(job: RevocationJob): Promise<void>
   fail(input: {
     id: string
@@ -113,9 +140,25 @@ export class DbIntegrationRevocationRepository implements IntegrationRevocationR
         credentialRef: job.credentialRef,
         authorizationFlowId: job.authorizationFlowId,
         attempts: job.attempts,
+        lastErrorCode: job.lastErrorCode,
         leaseToken,
       }
     })
+  }
+
+  async renew(job: RevocationJob): Promise<boolean> {
+    const rows = await db
+      .update(integrationRevocationJobs)
+      .set({ leaseExpiresAt: sql`clock_timestamp() + interval '60 seconds'`, updatedAt: sql`clock_timestamp()` })
+      .where(
+        and(
+          eq(integrationRevocationJobs.id, job.id),
+          eq(integrationRevocationJobs.leaseToken, job.leaseToken),
+          gt(integrationRevocationJobs.leaseExpiresAt, sql`clock_timestamp()`)
+        )
+      )
+      .returning({ id: integrationRevocationJobs.id })
+    return rows.length === 1
   }
 
   async complete(job: RevocationJob): Promise<void> {
@@ -234,9 +277,27 @@ export class DbIntegrationRevocationRepository implements IntegrationRevocationR
 }
 
 interface RevocationPlugin {
-  authorization: { kind: 'manual' } | { kind: 'oauth2'; adapter: string }
+  authorization:
+    | { kind: 'manual' }
+    | {
+        kind: 'oauth2'
+        adapter: string
+        installation?(configuration: unknown): InstallationIds | null
+        validate?(input: { configuration: unknown; credential: OAuthCredentialBundleV1 }): Promise<ProviderValidation>
+      }
+  connection?: { parseConfiguration(value: unknown): unknown }
   classifyError(error: unknown): { code: string; retryable: boolean }
 }
+
+/** What stands between a retired grant and its remote revocation. */
+type GrantUse =
+  | { kind: 'unused' }
+  | { kind: 'token'; connection: CredentialHolder }
+  | { kind: 'waiting'; code: WaitingRevocationCode; connection: CredentialHolder }
+  | { kind: 'being_authorized' }
+  | { kind: 'already_invalid' }
+  | { kind: 'unchecked'; code: string }
+  | { kind: 'lease_lost' }
 
 export interface IntegrationRevocationDependencies {
   repository: IntegrationRevocationRepository
@@ -247,6 +308,10 @@ export interface IntegrationRevocationDependencies {
     clientAuthority: RevocationJob['clientAuthority']
   ): RevocationPlugin | undefined
   revocationTransports: OAuthRevocationTransportResolver
+  connections: { list(providerKey: string): Promise<readonly CredentialHolder[]> }
+  /** Whether a hosted authorization of this provider may already have a token that Core has not seen. */
+  hasOpenBrokerAuthorization(providerKey: string): Promise<boolean>
+  lease: { runExclusive<T>(resource: string, operation: () => Promise<T>): Promise<T> }
   audit?: IntegrationAuditRecorder
   now?: () => Date
   uuid?: () => string
@@ -301,10 +366,96 @@ export class IntegrationRevocationWorker {
       return this.#finish(job, 'credential_invalid')
     }
     if (!plugin || plugin.authorization.kind !== 'oauth2') return this.#retry(job, 'provider_unavailable')
+    const { adapter } = plugin.authorization
 
     try {
+      // An install of this provider holds the same lease, so no connection can be stored between the
+      // check and the call. A hosted token exists before its install; hasOpenBrokerAuthorization covers that.
+      return await this.#dependencies.lease.runExclusive(providerRevocationLeaseResource(job.providerKey), async () => {
+        if (!(await this.#dependencies.repository.renew(job))) return true
+        const use = await this.#grantUse(job, credential, plugin)
+        switch (use.kind) {
+          case 'token':
+            // The connection that holds the token now owns ending it.
+            return this.#skip(job, 'token_in_use', use.connection.id)
+          case 'waiting':
+            return this.#wait(job, use.code, IN_USE_RECHECK_MS, use.connection.id)
+          case 'being_authorized':
+            return this.#wait(job, 'authorization_in_progress', AUTHORIZATION_RECHECK_MS)
+          case 'already_invalid':
+            return this.#finish(job, 'invalid_auth')
+          case 'unchecked':
+            return this.#retry(job, use.code)
+          case 'lease_lost':
+            return true
+          case 'unused':
+            return this.#revoke(job, credential, plugin, adapter)
+        }
+      })
+    } catch (error) {
+      if (error instanceof ConnectionLeaseUnavailableError) return this.#retry(job, 'revocation_lease_unavailable')
+      throw error
+    }
+  }
+
+  async #grantUse(
+    job: RevocationJob,
+    credential: OAuthCredentialBundleV1,
+    plugin: RevocationPlugin
+  ): Promise<GrantUse> {
+    try {
+      const connections = await this.#dependencies.connections.list(job.providerKey)
+      const own = connections.find((connection) => connection.credentialRef === job.credentialRef)
+      if (own) return { kind: 'waiting', code: 'credential_in_use', connection: own }
+      const holder = await findTokenHolder(credential, connections, this.#dependencies.credentials)
+      if (holder) return { kind: 'token', connection: holder }
+      if (plugin.authorization.kind !== 'oauth2' || !plugin.authorization.installation) return { kind: 'unused' }
+      const { validate } = plugin.authorization
+      for (const connection of connections) {
+        if (connection.authorizationKind !== 'oauth2') continue
+        const configuration = plugin.connection?.parseConfiguration(connection.configuration)
+        if (!validate || !plugin.authorization.installation(configuration))
+          return { kind: 'waiting', code: 'installation_unknown', connection }
+        // Ask the provider whose token this is: a grant can be retired before Ficus learned that.
+        const validation = await validate({ configuration, credential })
+        // Each answer can take seconds. Keep the job, or leave it to the worker that owns it now.
+        if (!(await this.#dependencies.repository.renew(job))) return { kind: 'lease_lost' }
+        if (validation.ok) return { kind: 'waiting', code: 'installation_in_use', connection }
+        if (validation.code === 'workspace_identity_mismatch') continue
+        if (TRANSIENT_VALIDATION_CODES.has(validation.code)) return { kind: 'unchecked', code: validation.code }
+        if (validation.code !== 'invalid_auth') return { kind: 'waiting', code: 'installation_unknown', connection }
+        // Only the access token ran out. Its refresh token may still belong to this installation.
+        if (
+          credential.refreshToken !== null &&
+          credential.expiresAt !== null &&
+          isPast(credential.expiresAt, this.#now())
+        )
+          return { kind: 'waiting', code: 'installation_unknown', connection }
+        return { kind: 'already_invalid' }
+      }
+      // Only grants of the hosted app can share a token with a hosted authorization. Asked last, so
+      // that it is as close to the call as possible.
+      if (
+        job.clientAuthority === 'platform_broker' &&
+        (await this.#dependencies.hasOpenBrokerAuthorization(job.providerKey))
+      )
+        return { kind: 'being_authorized' }
+      return { kind: 'unused' }
+    } catch {
+      // Uncertain use must never authorize a remote revoke.
+      return { kind: 'unchecked', code: 'usage_check_failed' }
+    }
+  }
+
+  async #revoke(
+    job: RevocationJob,
+    credential: OAuthCredentialBundleV1,
+    plugin: RevocationPlugin,
+    adapter: string
+  ): Promise<true> {
+    try {
       await this.#dependencies.revocationTransports.resolve(job.clientAuthority).revoke({
-        providerKey: plugin.authorization.adapter,
+        providerKey: adapter,
         credentialRef: job.credentialRef,
         token: credential.accessToken,
         ...(credential.clientBinding ? { clientBinding: credential.clientBinding } : {}),
@@ -364,6 +515,42 @@ export class IntegrationRevocationWorker {
     return true
   }
 
+  /** The grant's token stays valid because a live connection holds it; only this copy is deleted. */
+  async #skip(job: RevocationJob, code: string, connectionId: string): Promise<true> {
+    await this.#dependencies.repository.complete(job)
+    await this.#auditSkip(code, connectionId)
+    return true
+  }
+
+  /** Keep the grant, and look again later: it is revoked once nothing can depend on it. */
+  async #wait(
+    job: RevocationJob,
+    code: WaitingRevocationCode | 'authorization_in_progress',
+    recheckMs: number,
+    connectionId?: string
+  ): Promise<true> {
+    await this.#dependencies.repository.fail({
+      id: job.id,
+      leaseToken: job.leaseToken,
+      attempts: job.attempts,
+      nextAttemptAt: new Date(this.#now().getTime() + recheckMs),
+      backoffMs: recheckMs,
+      code,
+    })
+    if (job.lastErrorCode !== code) await this.#auditSkip(code, connectionId)
+    return true
+  }
+
+  async #auditSkip(code: string, connectionId?: string): Promise<void> {
+    await this.#dependencies.audit?.record({
+      ...(connectionId ? { connectionId } : {}),
+      action: 'oauth_revoke_skipped',
+      outcome: 'succeeded',
+      code,
+      at: this.#now(),
+    })
+  }
+
   async #failTerminal(job: RevocationJob, code: string): Promise<true> {
     await this.#dependencies.repository.failTerminal({
       id: job.id,
@@ -399,6 +586,10 @@ export class IntegrationRevocationWorker {
       at: this.#now(),
     })
   }
+}
+
+function isPast(instant: string, now: Date): boolean {
+  return Date.parse(instant) <= now.getTime()
 }
 
 function safeCode(code: string): string {

@@ -870,7 +870,7 @@ describe('IntegrationConnectionService', () => {
     const credentialRef = getRow()!.credentialRef
     failAuditing()
 
-    await expect(service.remove(connection.id)).resolves.toBeUndefined()
+    await expect(service.remove(connection.id)).resolves.toEqual({})
     expect(getRow()).toBeNull()
     expect(secrets.has(credentialRef)).toBe(false)
   })

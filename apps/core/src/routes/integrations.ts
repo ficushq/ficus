@@ -836,7 +836,7 @@ export function createIntegrationsRouter(service: IntegrationRoutesService): Hon
       const bindingId =
         provider === 'bigbrain' ? localBindingId(await service.get(c.req.param('connectionId'))) : undefined
       try {
-        await service.remove(
+        const removal = await service.remove(
           c.req.param('connectionId'),
           identityActor(c.get('identity')),
           c.req.query('confirmAssigned') === 'true'
@@ -846,6 +846,7 @@ export function createIntegrationsRouter(service: IntegrationRoutesService): Hon
           await service.localBigbrainSetup?.release(bindingId).catch(() => {
             log.warn('Local BigBrain binding cleanup failed after removal')
           })
+        if (removal.accessKeptFor !== undefined) return c.json({ accessKeptFor: removal.accessKeptFor })
         return c.body(null, 204)
       } catch (error) {
         return usageConflict(c, error)

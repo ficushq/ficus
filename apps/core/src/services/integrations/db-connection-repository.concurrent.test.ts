@@ -370,6 +370,9 @@ test('public enable rejects an unresolved flow connection and expiry drains its 
         .where(eq(integrationRevocationJobs.credentialRef, credentialRef))
     ).toEqual([{ authorizationFlowId: localFlowId }])
     const revocation = new IntegrationRevocationWorker({
+      connections: { list: async () => [] },
+      hasOpenBrokerAuthorization: async () => false,
+      lease: { runExclusive: (_resource, operation) => operation() },
       repository: new DbIntegrationRevocationRepository(),
       credentials: {
         refreshKey: async () => {},
@@ -502,6 +505,9 @@ test('installed receipt deletion links and drains revocation plus cleanup obliga
     ).toEqual([{ revocationRequiredAt: expect.any(Date) }])
 
     const revocation = new IntegrationRevocationWorker({
+      connections: { list: async () => [] },
+      hasOpenBrokerAuthorization: async () => false,
+      lease: { runExclusive: (_resource, operation) => operation() },
       repository: new DbIntegrationRevocationRepository(),
       credentials: {
         refreshKey: async () => {},
@@ -574,6 +580,9 @@ test('local reconnect clears retired broker ownership and both artifacts drain',
   await db.insert(secrets).values({ key: localCredentialRef, encryptedValue: 'ciphertext', iv: 'iv' })
   const worker = (authority: 'local' | 'platform_broker') =>
     new IntegrationRevocationWorker({
+      connections: { list: async () => [] },
+      hasOpenBrokerAuthorization: async () => false,
+      lease: { runExclusive: (_resource, operation) => operation() },
       repository: new DbIntegrationRevocationRepository(),
       credentials: {
         refreshKey: async () => {},

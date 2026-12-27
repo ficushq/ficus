@@ -8,7 +8,7 @@ import {
 } from '../authorization/flow-repository'
 import type { IntegrationConnectionRecord } from '../connection-repository'
 import { IntegrationConnectionCreateCommittedError } from '../connection-service'
-import { revocationArtifactLeaseResource } from '../authorization/connection-lease'
+import { providerRevocationLeaseResource, revocationArtifactLeaseResource } from '../authorization/connection-lease'
 import {
   firstFreeConnectionName,
   IntegrationConnectionNameTakenError,
@@ -95,7 +95,7 @@ export interface OAuthConnectionAuthorizerDependencies<C> {
     }): Promise<{ id: string }>
     validate(id: string, actor?: string, options?: { allowAuthenticationRefresh?: boolean }): Promise<unknown>
     enable(id: string, actor?: string, authorizationFlowId?: string): Promise<unknown>
-    remove(id: string, actor?: string, confirmAssigned?: boolean): Promise<void>
+    remove(id: string, actor?: string, confirmAssigned?: boolean): Promise<unknown>
     rollbackPendingLocal(id: string, credentialRef: string): Promise<void>
   }
   credentials: {
@@ -167,6 +167,12 @@ export class OAuthConnectionAuthorizer<C> {
       ...(input.intent.localFlowId ? [`flow:${input.intent.localFlowId}`] : []),
       ...(input.intent.intent === 'reconnect' ? [input.intent.connectionId!] : []),
       ...(localArtifact ? [revocationArtifactLeaseResource(localArtifact.credentialRef)] : []),
+      // The token can be one that a pending revocation is about to end. With the hosted broker it was
+      // issued before this point; the revocation worker sees that as an open authorization.
+      ...(this.#dependencies.plugin.authorization.kind === 'oauth2' &&
+      this.#dependencies.plugin.authorization.installation
+        ? [providerRevocationLeaseResource(this.#dependencies.plugin.key)]
+        : []),
     ]
     await this.#dependencies.lease.runExclusiveMany(resources, () => this.#installOnce(input, localArtifact))
   }

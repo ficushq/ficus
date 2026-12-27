@@ -1,4 +1,4 @@
-import type { IntegrationConnection } from '../../api/integrations'
+import type { IntegrationConnection, IntegrationRemoval } from '../../api/integrations'
 import type { BadgeColor } from '../Badge'
 
 export interface ConnectionStatus {
@@ -39,4 +39,11 @@ export function connectionConfirmQuestion(
   providerLabel: string
 ): string {
   return `${kind === 'remove' ? 'Remove' : 'Disable'} the ${title} connection?${connectionImpact(squadCount, providerLabel)}`
+}
+
+/** Says that a removed account's access lives on at the provider, or nothing when it was revoked. */
+export function accessKeptNotice(removal: IntegrationRemoval | undefined, provider: string): string {
+  return removal?.accessKeptFor === undefined
+    ? ''
+    : `Removed from Ficus. Its access was not revoked in ${provider}, because “${removal.accessKeptFor}” still uses it.`
 }

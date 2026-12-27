@@ -5,7 +5,7 @@ import { GitHubCommitSigning } from './GitHubCommitSigning'
 import { GitHubGhcrSettings } from './GitHubGhcrSettings'
 import { ConnectionSquads } from './ConnectionSquads'
 import { ConnectionDisclosure, ConnectionList, ConnectionRow } from './ConnectionRow'
-import { connectionConfirmQuestion, connectionStatus } from './connectionStatus'
+import { accessKeptNotice, connectionConfirmQuestion, connectionStatus } from './connectionStatus'
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { IntegrationAuthorizationStart } from '@ficus/shared'
@@ -202,16 +202,18 @@ export function GitHubIntegrationSettings({
   })
   const lifecycle = useMutation({
     mutationFn: async (input: { id: string; action: 'enable' | 'disable' | 'remove'; assigned: boolean }) => {
-      if (input.action === 'remove') await removeIntegration(input.id, input.assigned)
-      else await integrationAction(input.id, input.action, input.assigned)
+      if (input.action === 'remove') return removeIntegration(input.id, input.assigned)
+      await integrationAction(input.id, input.action, input.assigned)
+      return undefined
     },
     onMutate: clearFailure,
     onError: reportFailure("Couldn't update the GitHub account."),
-    onSuccess: async (_result, input) => {
+    onSuccess: async (removal, input) => {
       setConfirmation(null)
       if (input.action === 'remove')
         setNotice(
-          'Account disconnected from Ficus. To revoke its GitHub authorization too, open GitHub settings → Applications → Authorized GitHub Apps.'
+          accessKeptNotice(removal, 'GitHub') ||
+            'Account disconnected from Ficus. To revoke its GitHub authorization too, open GitHub settings → Applications → Authorized GitHub Apps.'
         )
       await refresh()
     },

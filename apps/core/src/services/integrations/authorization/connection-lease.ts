@@ -14,6 +14,16 @@ export function revocationArtifactLeaseResource(credentialRef: string): string {
   return `credential:${credentialRef}`
 }
 
+/**
+ * Held while a provider's token is checked and revoked, and by every install that could bring that same
+ * token. A self-hosted install holds it from the code exchange until the connection is stored. A hosted
+ * one only takes it to redeem a token that the Platform received earlier, so the revocation worker also
+ * waits for open hosted authorizations.
+ */
+export function providerRevocationLeaseResource(providerKey: string): string {
+  return `revocation:${providerKey}`
+}
+
 export class ConnectionLeaseUnavailableError extends Error {
   constructor() {
     super('Integration connection lease is unavailable')

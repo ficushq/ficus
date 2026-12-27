@@ -1,4 +1,4 @@
-import { and, eq, gt, isNull, lte, or, sql } from 'drizzle-orm'
+import { and, eq, gt, isNotNull, isNull, lte, notExists, or, sql } from 'drizzle-orm'
 import { db, integrationAuthorizationFlowReceipts, integrationOauthStates } from '../../../db'
 import { authorizationCredentialReference, sweepExpiredAuthorizationFlows } from './flow-repository'
 import type { NewOAuthStateRecord, OAuthStateRecord, OAuthStateRepository } from './state-repository'
@@ -167,6 +167,47 @@ export class DbOAuthStateRepository implements OAuthStateRepository {
       .select({ stateHash: integrationOauthStates.stateHash })
       .from(integrationOauthStates)
       .where(eq(integrationOauthStates.localFlowId, localFlowId))
+      .limit(1)
+    return Boolean(row)
+  }
+
+  /**
+   * Whether an account of this provider is being connected through the hosted broker right now. The
+   * Platform exchanges the code there, so a token can exist before Core sees it. A flow that nobody
+   * completes counts until it expires. A claimed one can be retried and counts until its recovery period
+   * ends, unless its receipt already says that it installed or that it never will.
+   */
+  async hasOpenBrokerAuthorization(providerKey: string): Promise<boolean> {
+    const [row] = await db
+      .select({ stateHash: integrationOauthStates.stateHash })
+      .from(integrationOauthStates)
+      .where(
+        and(
+          eq(integrationOauthStates.providerKey, providerKey),
+          eq(integrationOauthStates.authority, 'platform_broker'),
+          eq(integrationOauthStates.purpose, 'integration'),
+          gt(
+            sql`coalesce(${integrationOauthStates.recoveryExpiresAt}, ${integrationOauthStates.expiresAt})`,
+            sql`clock_timestamp()`
+          ),
+          notExists(
+            db
+              .select({ localFlowId: integrationAuthorizationFlowReceipts.localFlowId })
+              .from(integrationAuthorizationFlowReceipts)
+              .where(
+                and(
+                  eq(integrationAuthorizationFlowReceipts.localFlowId, integrationOauthStates.localFlowId),
+                  or(
+                    isNotNull(integrationAuthorizationFlowReceipts.installKind),
+                    isNotNull(integrationAuthorizationFlowReceipts.terminalAt),
+                    isNotNull(integrationAuthorizationFlowReceipts.revocationRequiredAt),
+                    isNotNull(integrationAuthorizationFlowReceipts.cleanupRequiredAt)
+                  )
+                )
+              )
+          )
+        )
+      )
       .limit(1)
     return Boolean(row)
   }

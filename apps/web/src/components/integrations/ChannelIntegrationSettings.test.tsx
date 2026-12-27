@@ -193,7 +193,7 @@ test('hosted with an active managed connection shows workspace, hides the reques
     const url = String(input)
     if (url.includes('/integrations/connections/managed-1')) {
       deleted = url
-      return new Response(null, { status: 204 })
+      return Response.json({ accessKeptFor: 'Acme Corp (2)' })
     }
     if (url.includes('/channel-settings'))
       return Response.json(slackView({ managedApp: { available: true, connection: null, active: false } }))
@@ -225,6 +225,7 @@ test('hosted with an active managed connection shows workspace, hides the reques
     await new Promise((resolve) => setTimeout(resolve, 0))
   })
   expect(deleted).toContain('/integrations/connections/managed-1')
+  expect(container.textContent).toContain('Its access was not revoked in Slack, because “Acme Corp (2)” still uses it.')
 })
 
 test('a freshly connected workspace offers the default squad picker before any routing entry exists', async () => {

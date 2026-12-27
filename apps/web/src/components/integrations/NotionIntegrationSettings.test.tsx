@@ -178,7 +178,7 @@ test('confirms in the row, naming the squads that lose access, before removing a
         callbackUrl: 'https://ficus.example/settings/integrations/oauth/callback',
         requiredCapabilities: [],
       })
-    return new Response(null, { status: 204 })
+    return Response.json({ accessKeptFor: 'Docs (2)' })
   }) as typeof fetch
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
   client.setQueryData(integrationQueryKeys.pool('notion'), [
@@ -241,6 +241,10 @@ test('confirms in the row, naming the squads that lose access, before removing a
   const remove = [...container.querySelectorAll('button')].find((candidate) => candidate.textContent === 'Remove')!
   await harness.act(async () => fireEvent.click(remove))
   expect(requests[0]).toBe('http://localhost/api/integrations/connections/connection-1?confirmAssigned=true')
+  await untilSettled(harness, () => getByRole(container, 'status'))
+  expect(getByRole(container, 'status').textContent).toBe(
+    'Removed from Ficus. Its access was not revoked in Notion, because “Docs (2)” still uses it.'
+  )
 })
 
 test('requires explicit capability acknowledgement and clears the client-secret draft after setup', async () => {

@@ -129,6 +129,12 @@ describe('global connection lifecycle paths', () => {
     await run(['integration', 'remove', 'connection-1', '--confirm-assigned'])
     expect(apiDelete).toHaveBeenCalledWith('/api/integrations/connections/connection-1?confirmAssigned=true')
   })
+
+  test('a removal reports the account that keeps the access alive at the provider', async () => {
+    ;(apiDelete as AnyMock).mockResolvedValue({ accessKeptFor: 'Acme (2)' })
+    await run(['integration', 'remove', 'connection-1'])
+    expect(output).toHaveBeenLastCalledWith({ removed: true, accessKeptFor: 'Acme (2)' })
+  })
 })
 
 test('stdin credential reader enforces a bounded payload and trims only trailing line endings', async () => {
