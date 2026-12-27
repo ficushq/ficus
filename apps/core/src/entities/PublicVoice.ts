@@ -10,6 +10,7 @@ import {
 } from '@ficus/shared'
 import { db, publicVoices, settings, squads } from '../db'
 import { eventEmitter } from '../lib/infra/event-emitter'
+import { ReadGeneration } from '../lib/infra/read-generation'
 
 export type PublicVoiceRow = InferSelectModel<typeof publicVoices>
 
@@ -25,6 +26,15 @@ export interface UpsertPublicVoiceInput {
   description?: string | null
   base: string
   surfaces?: PublicVoiceSurfaces
+}
+
+/** Everything one load reads; cached and replaced as a whole. */
+interface LoadedVoices {
+  all: PublicVoice[]
+  byId: Map<string, PublicVoice>
+  /** The chosen instance default id; null means the shipped `default`. */
+  chosenDefaultId: string | null
+  at: number
 }
 
 /**
@@ -44,20 +54,13 @@ export class PublicVoice implements PublicVoiceRow {
   declare createdAt: Date
   declare updatedAt: Date
 
-  private static cache = new Map<string, PublicVoice>()
-  private static allCached: PublicVoice[] | null = null
-  /** The chosen instance default id, refreshed with the profiles; null means the shipped `default`. */
-  private static chosenDefaultId: string | null = null
-  private static lastCacheRefresh = 0
+  private static cached: LoadedVoices | null = null
   private static cacheTimeout = 60_000
+  private static reads = new ReadGeneration()
 
   constructor(row: PublicVoiceRow) {
     Object.assign(this, row)
     this.surfaces = (row.surfaces as PublicVoiceSurfaces | null) ?? {}
-  }
-
-  private static isCacheValid(): boolean {
-    return Date.now() - this.lastCacheRefresh < this.cacheTimeout
   }
 
   /**
@@ -72,34 +75,40 @@ export class PublicVoice implements PublicVoiceRow {
 
   /** This process only; `publicVoices.changed` from either process calls it. */
   static dropLocalCache(): void {
-    this.cache.clear()
-    this.allCached = null
-    this.chosenDefaultId = null
-    this.lastCacheRefresh = 0
-  }
-
-  static async list(options: { includeDisabled?: boolean } = {}): Promise<PublicVoice[]> {
-    if (!this.isCacheValid() || !this.allCached) {
-      const [rows, [choice]] = await Promise.all([
-        db.select().from(publicVoices).orderBy(publicVoices.id),
-        db.select({ value: settings.value }).from(settings).where(eq(settings.key, INSTANCE_DEFAULT_VOICE_SETTING_KEY)),
-      ])
-      this.allCached = rows.map((row) => new PublicVoice(row))
-      this.cache.clear()
-      for (const item of this.allCached) this.cache.set(item.id, item)
-      this.chosenDefaultId = choice?.value || null
-      this.lastCacheRefresh = Date.now()
-    }
-    return options.includeDisabled ? this.allCached : this.allCached.filter((item) => !item.disabled)
+    this.reads.invalidate()
+    this.cached = null
   }
 
   /**
-   * Profiles are few, so a miss or an expired cache reloads them all through `list`, which also
-   * refreshes the cache timestamp. Runners call this every turn.
+   * Profiles are few, so a missing or expired cache reloads them all. Callers use the returned
+   * voices, not `cached`: a load that a change overtook is not cached.
    */
+  private static async load(): Promise<LoadedVoices> {
+    if (this.cached && Date.now() - this.cached.at < this.cacheTimeout) return this.cached
+    const isCurrent = this.reads.start()
+    const [rows, [choice]] = await Promise.all([
+      db.select().from(publicVoices).orderBy(publicVoices.id),
+      db.select({ value: settings.value }).from(settings).where(eq(settings.key, INSTANCE_DEFAULT_VOICE_SETTING_KEY)),
+    ])
+    const all = rows.map((row) => new PublicVoice(row))
+    const loaded: LoadedVoices = {
+      all,
+      byId: new Map(all.map((item) => [item.id, item])),
+      chosenDefaultId: choice?.value || null,
+      at: Date.now(),
+    }
+    if (isCurrent()) this.cached = loaded
+    return loaded
+  }
+
+  static async list(options: { includeDisabled?: boolean } = {}): Promise<PublicVoice[]> {
+    const { all } = await this.load()
+    return options.includeDisabled ? all : all.filter((item) => !item.disabled)
+  }
+
+  /** Runners call this every turn. */
   static async find(id: string): Promise<PublicVoice | null> {
-    if (!this.isCacheValid() || !this.allCached) await this.list()
-    return this.cache.get(id) ?? null
+    return (await this.load()).byId.get(id) ?? null
   }
 
   /**
@@ -112,8 +121,7 @@ export class PublicVoice implements PublicVoiceRow {
 
   /** The id of the profile chosen as the instance default, whether or not it is usable. */
   static async instanceDefaultId(): Promise<string> {
-    if (!this.isCacheValid() || !this.allCached) await this.list()
-    return this.chosenDefaultId ?? DEFAULT_PUBLIC_VOICE_ID
+    return (await this.load()).chosenDefaultId ?? DEFAULT_PUBLIC_VOICE_ID
   }
 
   /**

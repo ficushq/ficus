@@ -10,7 +10,7 @@ let releaseMaintenanceIsolation: (() => Promise<void>) | undefined
 maintenanceBeforeAll(async () => (releaseMaintenanceIsolation = await acquireMaintenanceTestIsolation()))
 maintenanceAfterAll(() => releaseMaintenanceIsolation?.())
 
-import { describe, it, expect, beforeEach, spyOn } from 'bun:test'
+import { describe, it, expect, beforeAll, beforeEach, spyOn } from 'bun:test'
 import { Agent } from '../../entities/Agent'
 import { Execution } from '../../entities/Execution'
 import { Squad } from '../../entities/Squad'
@@ -18,6 +18,7 @@ import { db } from '../../db'
 import { agents, squads, workStreams, executions, sandboxProvisionRecoveries, chatSendReceipts } from '../../db/schema'
 import { eq, sql } from 'drizzle-orm'
 import { eventEmitter } from '../../lib/infra/event-emitter'
+import { ensureQueryIndex } from '../../test-utils/message-query-indexes'
 import {
   handleWorkStreamTerminal,
   reclaimPersonalSandbox,
@@ -51,6 +52,13 @@ async function seedAgentLifecycleForTest(agent: Agent, updates: Partial<typeof a
 
 describe('agent-cleanup', () => {
   let testSquadId: string
+
+  // The first wipe below removes every agent and message that earlier files left behind, and each
+  // agent's delete looks up its messages and child agents. Schema push omits the indexes for that.
+  beforeAll(async () => {
+    await ensureQueryIndex('idx_messages_agent_id_role_created_at')
+    await ensureQueryIndex('idx_agents_parent_agent_id')
+  })
 
   beforeEach(async () => {
     await db.delete(chatSendReceipts)

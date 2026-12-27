@@ -4,6 +4,7 @@ import type { ProviderHealthRecord } from '@ficus/shared/provider-health'
 import { db } from '../../db'
 import { agents, fleetIncidentNotifications, fleetIncidents, squads, type FleetIncidentKind } from '../../db/schema'
 import {
+  HUMAN_FALLBACK_MS,
   planFleetAlert,
   planSandboxAlert,
   planSandboxOverloadAlert,
@@ -13,6 +14,7 @@ import {
   type FleetIncidentAudience,
 } from './audience-policy'
 import { sanitizeProviderRecord } from './cause'
+import { isSlotLineStill, isSlotPeriodOver, storedDate, type SlotCapacityWaitDetails } from './slot-line'
 import { stalledWorkDetails, type StalledWork, type UnlistedWork } from './stalled-work'
 
 const PROVIDER_ALERT_WINDOW_MS = 15 * 60 * 1000
@@ -853,30 +855,12 @@ export async function listOpenSandboxOverloadSandboxIds(): Promise<string[]> {
   return rows.flatMap((row) => (row.scopeKey.startsWith('sandbox:') ? [row.scopeKey.slice('sandbox:'.length)] : []))
 }
 
-/**
- * Facts of one slot pool's long queue. Counts only: another squad's agents,
- * streams and pools are never named, only how many host units they hold.
- */
-export interface SlotCapacityWaitDetails {
-  poolKey: string
-  queuedCount: number
-  oldestQueuedAt: string
-  claimTimeoutMs: number
-  /** The pool's effective capacity and its live claims. */
-  capacity: number
-  activeCount: number
-  hostShared: boolean
-  /** Host-shared pools with an enforced machine host budget only. */
-  hostCapacity?: number
-  hostActiveCount?: number
-  hostHeldByOtherSquads?: number
-}
-
 export type SlotCapacityWaitObservation =
   | { status: 'waiting'; poolId: string; squadId: string; details: SlotCapacityWaitDetails; now: Date }
-  | { status: 'clear'; poolId: string; now: Date }
+  /** `stillSince` is absent when nobody waits. */
+  | { status: 'moving'; poolId: string; stillSince?: Date; now: Date }
 
-/** Why the queue is not moving, from counts alone, with a suggestion that fits that reason. */
+/** Why the line is not moving, from counts alone, with a suggestion that fits that reason. */
 export function describeSlotCapacityWait(details: SlotCapacityWaitDetails): {
   code: string
   summary: string
@@ -898,7 +882,7 @@ export function describeSlotCapacityWait(details: SlotCapacityWaitDetails): {
     const held = hostFull ? (details.hostActiveCount ?? details.activeCount) : details.activeCount
     return {
       code: 'slot-held-by-squad',
-      summary: `All ${units(held)} ${hostFull ? "of the machine host's budget" : `of ${details.poolKey}`} ${held === 1 ? 'is' : 'are'} held by this squad's agents, and the queue has outlasted the claim timeout.`,
+      summary: `All ${units(held)} ${hostFull ? "of the machine host's budget" : `of ${details.poolKey}`} ${held === 1 ? 'is' : 'are'} held by this squad's agents.`,
       remediation:
         'Check the holders with `ficus slot list`. A holder that has finished its heavy work should release its claim with `ficus slot release <claim-id>`; a claim nobody renews expires after the claim timeout.',
     }
@@ -911,10 +895,25 @@ export function describeSlotCapacityWait(details: SlotCapacityWaitDetails): {
   }
 }
 
+/** While a reported line moves, nobody who has not heard of it needs to: their alert waits for it to stop again. */
+async function holdPendingSlotAlerts(tx: FleetAlertTx, incidentId: string, now: Date): Promise<void> {
+  await tx
+    .update(fleetIncidentNotifications)
+    .set({ nextAttemptAt: new Date(now.getTime() + HUMAN_FALLBACK_MS), updatedAt: now })
+    .where(
+      and(
+        eq(fleetIncidentNotifications.incidentId, incidentId),
+        eq(fleetIncidentNotifications.kind, 'alert'),
+        eq(fleetIncidentNotifications.status, 'pending')
+      )
+    )
+}
+
 /**
- * Persist one long-queue episode per slot pool. The detector reports a pool
- * only while its oldest queued waiter is past the pool's claim timeout plus a
- * margin, so the alert is due at once; it resolves when that no longer holds.
+ * Persist one episode per slot pool whose line is not moving. The detector
+ * reports a pool only once that has lasted (slot-line.ts), so the alert is due
+ * at once. The episode ends after the line has moved for as long as it may
+ * stand still, so a grant in between does not end it and start another.
  * Queued work itself is never a squad stall (see scoped-progress.ts).
  */
 export async function observeSlotCapacityWait(input: SlotCapacityWaitObservation): Promise<string | undefined> {
@@ -932,9 +931,26 @@ export async function observeSlotCapacityWait(input: SlotCapacityWaitObservation
         )
       )
       .limit(1)
-    if (input.status === 'clear') {
+    if (input.status === 'moving') {
       if (!openIncident) return undefined
-      await resolveFleetIncident(tx, openIncident.id, input.now)
+      const previous = openIncident.details as Partial<SlotCapacityWaitDetails>
+      const movingSince = storedDate(previous.movingSince) ?? input.now
+      await tx
+        .update(fleetIncidents)
+        .set({
+          lastObservedAt: input.now,
+          details: { ...previous, movingSince: movingSince.toISOString() },
+          updatedAt: input.now,
+        })
+        .where(eq(fleetIncidents.id, openIncident.id))
+      const over = isSlotPeriodOver({
+        movingSince,
+        stillSince: input.stillSince,
+        claimTimeoutMs: previous.claimTimeoutMs ?? 0,
+        now: input.now,
+      })
+      if (over) await resolveFleetIncident(tx, openIncident.id, input.now)
+      else await holdPendingSlotAlerts(tx, openIncident.id, input.now)
       return openIncident.id
     }
 
@@ -957,8 +973,12 @@ export async function observeSlotCapacityWait(input: SlotCapacityWaitObservation
           kind: 'slot_capacity_wait',
           scopeKey,
           squadId: input.squadId,
-          // The episode is the wait itself, so a recovery reports how long the queue stood still.
-          startedAt: new Date(input.details.oldestQueuedAt),
+          // The episode is the wait itself, so a recovery reports how long it took.
+          startedAt: new Date(
+            isSlotLineStill(input.details, input.now) || !input.details.overlongWait
+              ? input.details.stillSince
+              : input.details.overlongWait.queuedAt
+          ),
           alertAfter: input.now,
           ...values,
         })
@@ -978,7 +998,7 @@ export async function observeSlotCapacityWait(input: SlotCapacityWaitObservation
   })
 }
 
-/** Pools with an open long-queue episode, so the detector can close ones it no longer reports. */
+/** Pools with an open episode, so the detector can follow the ones it no longer reports. */
 export async function listOpenSlotCapacityWaitPoolIds(): Promise<string[]> {
   const rows = await db
     .select({ scopeKey: fleetIncidents.scopeKey })
