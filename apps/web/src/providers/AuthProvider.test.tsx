@@ -95,6 +95,9 @@ describe('AuthProvider first-admin funnel', () => {
     authStatusError: import('../lib/authStatusFetch').AuthStatusError | null
     authStatusLoading: boolean
     retryAuthStatus: () => Promise<void>
+    logout: () => Promise<void>
+    signedOutReason: string | null
+    checkSession: (reason: string) => Promise<void>
   }
   let seenPathname: string
   let seenLocation = ''
@@ -374,6 +377,36 @@ describe('AuthProvider first-admin funnel', () => {
         await window.fetch('http://localhost/api/squads')
       })
       expect(seen.isAuthenticated).toBe(false)
+    })
+
+    test('the server ending the session signs out with its reason, once confirmed', async () => {
+      await act(async () => seen.checkSession('This account can no longer sign in.'))
+      expect(seen.isAuthenticated).toBe(true)
+      expect(seen.signedOutReason).toBeNull()
+
+      validate = () => ({ status: 401, body: {} })
+      await act(async () => seen.checkSession('This account can no longer sign in.'))
+      expect(seen.isAuthenticated).toBe(false)
+      expect(seen.signedOutReason).toBe('This account can no longer sign in.')
+
+      validate = () => ({ body: { valid: true } })
+      await act(async () => seen.loginWithToken())
+      expect(seen.signedOutReason).toBeNull()
+    })
+
+    test('signing out by choice gives no reason; losing the session does', async () => {
+      validate = () => ({ status: 401, body: {} })
+      await act(async () => seen.logout())
+      expect(seen.isAuthenticated).toBe(false)
+      expect(seen.signedOutReason).toBeNull()
+
+      validate = () => ({ body: { valid: true } })
+      await act(async () => seen.loginWithToken())
+      validate = () => ({ status: 401, body: {} })
+      await act(async () => {
+        await window.fetch('http://localhost/api/squads')
+      })
+      expect(seen.signedOutReason).toBe('Your session ended. Sign in again.')
     })
 
     test('stays signed in when the session check itself fails', async () => {

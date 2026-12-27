@@ -59,6 +59,8 @@ import { claimPeriodicSandboxMaintenance } from './services/sandbox/factory'
 import { setPrecompactionLifecycleSink, registerPrecompactionEviction } from './services/agent/precompaction/registry'
 import { markWorkerStopping, precompactionLifecycleSink } from './services/execution/session-state'
 import { Agent } from './entities/Agent'
+import { onPeerAccessChange } from './services/auth/access-events'
+import { invalidatePermissionCache } from './services/rbac/permissions'
 import { registerBuiltinHooks } from './services/turn-hooks'
 import {
   startLocalDeploymentHealthPoller,
@@ -1003,6 +1005,9 @@ async function startup(): Promise<void> {
     handleModelApplyRequest(request).catch((error) => log.error('Error applying a model switch:', error))
   })
   registerConcurrencyReleaseListeners()
+
+  // Role changes are made in the API process; this one only caches what they allow.
+  await onPeerAccessChange(() => invalidatePermissionCache())
 
   // Listen for unified control signals
   await listen('agent_control', (payload) => {

@@ -1,6 +1,6 @@
 import { boundedRecord } from '@ficus/shared'
 import { publicErrorMessage } from '../db/errors'
-import { withDeviceStreamRevocation } from '../services/streaming/device-revocation'
+import { withStreamAccess } from '../services/streaming/connection-access'
 import { Hono, type Context } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import { getBunServer } from '@hono/bun'
@@ -506,7 +506,7 @@ export const deploymentsRouter = new Hono()
             })
           }
           return streamSSE(c, async (stream) =>
-            withDeviceStreamRevocation(c.get('authContext'), stream, async (signal) =>
+            withStreamAccess(c, stream, async (signal) =>
               pumpTailStream(stream, signal, (onLine, onError) =>
                 deps.supervisor.streamAttachedLogs(
                   localDeployment.sandboxId,
@@ -526,7 +526,7 @@ export const deploymentsRouter = new Hono()
       const deps = getDependencies()
       await deps.ensureSquadSandbox(localDeployment.squadId, { restartManagedLocalDeployments: false })
       return streamSSE(c, async (stream) =>
-        withDeviceStreamRevocation(c.get('authContext'), stream, async (signal) =>
+        withStreamAccess(c, stream, async (signal) =>
           pumpTailStream(stream, signal, (onLine, onError) =>
             deps.supervisor.streamLogs(
               localDeployment.sandboxId,

@@ -16,6 +16,7 @@ import {
 import { eventEmitter } from '../lib/infra/event-emitter'
 import { createLogger } from '../lib/infra/logger'
 import { removeCachedAgentToken } from '../services/rbac/token-cache'
+import { announceEnded } from '../services/auth/access-events'
 import { buildSignedImageUrlPath } from '../services/images/signing'
 import { BaseEntity } from './base'
 import * as squadWorkspace from '../services/squad/workspace'
@@ -715,13 +716,13 @@ export class Squad extends BaseEntity<SquadJson, UpdateSquadInput> implements Sq
     // Perform all DB mutations atomically so a failure leaves the squad fully
     // live (not half-inert). archivedAt is written LAST inside the transaction
     // so the early idempotency guard above never trips on a partial archive.
-    const revokedAgentIds = await db.transaction(async (tx) => {
+    const revokedTokens = await db.transaction(async (tx) => {
       // Revoke agent tokens (inert), keep rows — collect agentIds for cache eviction
       const revoked = await tx
         .update(agentTokens)
         .set({ revokedAt: now })
         .where(and(eq(agentTokens.squadId, this.id), isNull(agentTokens.revokedAt)))
-        .returning({ agentId: agentTokens.agentId })
+        .returning({ id: agentTokens.id, agentId: agentTokens.agentId })
 
       // Disable schedules (inert), keep rows
       await tx
@@ -751,7 +752,7 @@ export class Squad extends BaseEntity<SquadJson, UpdateSquadInput> implements Sq
       // LAST: mark archived (authoritative marker = archivedAt; status for display)
       await tx.update(squads).set({ status: 'archived', archivedAt: now, updatedAt: now }).where(eq(squads.id, this.id))
 
-      return revoked.map((r) => r.agentId)
+      return revoked
     })
 
     // --- Post-commit side-effects (non-DB, safe to run after the row is archived) ---
@@ -760,6 +761,11 @@ export class Squad extends BaseEntity<SquadJson, UpdateSquadInput> implements Sq
     this.status = 'archived'
     this.archivedAt = now
     this.updatedAt = now
+
+    void announceEnded(
+      'agent-token',
+      revokedTokens.map((token) => token.id)
+    )
 
     // Committed Assistant task updates notify before any slower teardown.
     for (const emit of afterCommit) emit()
@@ -775,7 +781,7 @@ export class Squad extends BaseEntity<SquadJson, UpdateSquadInput> implements Sq
     }
 
     // Evict revoked tokens from the in-memory cache
-    for (const agentId of revokedAgentIds) removeCachedAgentToken(agentId)
+    for (const { agentId } of revokedTokens) removeCachedAgentToken(agentId)
 
     eventEmitter.emit('squad.archived', { squadId: this.id })
   }

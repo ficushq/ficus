@@ -3,7 +3,7 @@ import { HTTPException } from 'hono/http-exception'
 import { requireConsultantCreationAccess } from '../services/chat/consultant-access'
 import { findOrCreateConsultant } from '../services/chat/consultant'
 import { resolveActingUser } from '../services/rbac'
-import { withDeviceStreamRevocation } from '../services/streaming/device-revocation'
+import { withStreamAccess } from '../services/streaming/connection-access'
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import { zValidator } from '../lib/zod-validator'
@@ -14,6 +14,7 @@ import { User } from '../entities/User'
 import { InvalidAttachmentError, invalidAttachmentResponse } from '../services/attachments/agent-scope'
 import { ARTIFACT_BUILDER_RUNNER_TYPE } from '../entities/agent-runners/constants'
 import { hasAgentResourcePermission, hasPermission, identityUserId } from '../services/rbac'
+import { rememberAccessCheck } from '../middleware/access-checks'
 import { ChatIdempotencyConflictError, consultantAgentId } from '../services/chat/consultant-idempotency'
 import { type Identity } from '../services/rbac'
 import { speaksAsPerson } from '../services/assistant-mail-mark'
@@ -183,9 +184,10 @@ export const chatRouter = new Hono().post('/', zValidator('json', chatRequestSch
     // in real time instead of arriving in one burst when the stream closes.
     c.header('X-Accel-Buffering', 'no')
     c.header('Cache-Control', 'no-cache, no-transform')
-    // Return stream that proxies from worker
+    // Return stream that proxies from worker, for as long as the sender may use this chat
+    rememberAccessCheck(c, async () => (await canSendChat(c.get('identity'), agent.squadId)) === null)
     return streamSSE(c, async (stream) =>
-      withDeviceStreamRevocation(c.get('authContext'), stream, async (signal) => {
+      withStreamAccess(c, stream, async (signal) => {
         // Send agent info immediately
         await stream.writeSSE({
           event: 'agent',

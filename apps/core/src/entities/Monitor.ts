@@ -1,3 +1,4 @@
+import { announceEnded } from '../services/auth/access-events'
 import { and, desc, eq, inArray, isNull, lt, or } from 'drizzle-orm'
 import { db } from '../db'
 import { agentTokens, agents, monitors } from '../db/schema'
@@ -229,10 +230,15 @@ export class Monitor extends BaseEntity<any, UpdateMonitorInput> implements Moni
    * only control that fails.)
    */
   async revokeTokens(): Promise<void> {
-    await db
+    const revoked = await db
       .update(agentTokens)
       .set({ revokedAt: new Date() })
       .where(and(eq(agentTokens.monitorId, this.id), isNull(agentTokens.revokedAt)))
+      .returning({ id: agentTokens.id })
+    void announceEnded(
+      'agent-token',
+      revoked.map(({ id }) => id)
+    )
   }
 
   toJson(): any {

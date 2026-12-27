@@ -3883,6 +3883,8 @@ export const wsTickets = pgTable('ws_tickets', {
     .notNull()
     .references(() => users.id, { onDelete: 'cascade' }),
   deviceTokenId: uuid('device_token_id').references(() => deviceTokens.id, { onDelete: 'cascade' }),
+  // The browser session that asked for the ticket: signing out also ends its unused tickets.
+  sessionId: uuid('session_id').references(() => sessions.id, { onDelete: 'cascade' }),
   expiresAt: timestamp('expires_at').notNull(),
   usedAt: timestamp('used_at'),
   createdAt: timestamp('created_at').notNull().defaultNow(),

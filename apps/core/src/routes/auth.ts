@@ -40,6 +40,7 @@ import { identityMiddleware } from '../middleware/identity'
 import { requirePermission } from '../middleware/require-permission'
 import { resolvePermissions, resolveRoleSummaries, type Identity } from '../services/rbac'
 import { createWsTicket } from '../services/auth/ws-ticket'
+import { endSessions } from '../services/auth/sessions'
 import { wsManager } from '../services/ws/manager'
 import { consumeWebHandoff, createWebHandoff } from '../services/auth/web-handoff'
 import { hasAdminUsers, adminHasPasskey, pendingAdminSetup } from '../services/auth/admin-users'
@@ -725,7 +726,7 @@ authRouter.post('/logout', async (c) => {
   const token = extractSessionToken(c)
   if (token) {
     const tokenHash = createHash('sha256').update(token).digest('hex')
-    await db.delete(sessions).where(eq(sessions.tokenHash, tokenHash))
+    await endSessions(eq(sessions.tokenHash, tokenHash))
   }
   clearSessionCookie(c)
   return c.json({ ok: true })
@@ -739,7 +740,9 @@ authRouter.post('/ws-ticket', identityMiddleware, async (c) => {
   if (!identity || identity.type !== 'user') {
     return c.json({ error: 'WS tickets require a user session' }, 400)
   }
-  const ticket = await createWsTicket(identity.userId, c.get('authContext').deviceTokenId)
+  const { deviceTokenId, credential } = c.get('authContext')
+  const sessionId = credential?.kind === 'session' ? credential.id : null
+  const ticket = await createWsTicket(identity.userId, deviceTokenId, sessionId)
   return c.json({ ticket })
 })
 
@@ -784,7 +787,7 @@ authRouter.post('/web-handoff/exchange', async (c) => {
   if (!consumed || !user) return c.json({ error: 'invalid_handoff' }, 401, handoffHeaders)
 
   // One live web session per device: the new one replaces any earlier handoff session.
-  await db.delete(sessions).where(eq(sessions.deviceTokenId, consumed.deviceTokenId))
+  await endSessions(eq(sessions.deviceTokenId, consumed.deviceTokenId))
   const token = await user.createSession({
     userAgent: c.req.header('User-Agent'),
     ipAddress: c.req.header('X-Forwarded-For') ?? c.req.header('X-Real-IP'),

@@ -16,6 +16,7 @@ import { createLogger, type ScopedLogger } from '../../lib/infra/logger'
 import { ReadGeneration } from '../../lib/infra/read-generation'
 import { getAccessibleSquadIds, hasPermission } from '../rbac'
 import { invalidatePermissionCache } from '../rbac/permissions'
+import { announceAccessChange } from '../auth/access-events'
 import { assistantInboxOwner } from '../assistant-inbox'
 import type { ClientMessage, ServerMessage } from './types'
 import { isValidTopic } from './types'
@@ -72,7 +73,8 @@ interface Client {
   agentChatTypingChain?: Promise<void>
 }
 
-const ACCESS_CACHE_TTL_MS = 60_000
+/** As long as the periodic check of open connections (connection-registry.ts), which clears it anyway. */
+const ACCESS_CACHE_TTL_MS = 30_000
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const MAX_PENDING_ACTIVITY_SUBSCRIPTIONS = 64
 /** Typing pings from one connection for one room are passed on at most this often. */
@@ -648,10 +650,16 @@ export class WebSocketManager {
   /**
    * Call after a change to access (roles, assignments, scopes) has committed. The next check reads the
    * new state instead of waiting for a cache's TTL, and a check already running is asked again.
-   * Sockets, and every write that changes roles, live in the API process, so no other process needs
-   * to announce one here. The worker's own permission cache follows within its short TTL.
+   * Terminals, logs and streams are asked again too, and the other Core process is told
+   * (services/auth/access-events.ts).
    */
   invalidateAccessCache(): void {
+    this.refreshAccess()
+    void announceAccessChange({ kind: 'permissions' })
+  }
+
+  /** This process's part of {@link invalidateAccessCache}, also run for the other process and periodically. */
+  refreshAccess(): void {
     invalidatePermissionCache()
     this.accessReads.invalidate()
     for (const client of this.clients.values()) client.accessCache = undefined

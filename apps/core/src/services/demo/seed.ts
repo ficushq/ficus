@@ -20,7 +20,7 @@ import { User } from '../../entities/User'
 import { WorkStream } from '../../entities/WorkStream'
 import { createLogger } from '../../lib/infra/logger'
 import { readAccountStore } from '../agent/account-store'
-import { publishDeviceTokenRevocation } from '../auth/device-token-events'
+import { announceEnded } from '../auth/access-events'
 import { DEFAULT_USER_ROLE_SLUGS } from '../rbac/default-roles'
 import { openWait } from '../work-streams/waits'
 import { wsManager } from '../ws/manager'
@@ -365,7 +365,10 @@ export async function revokeDemoReviewerDevices(): Promise<number> {
     .set({ revokedAt: new Date() })
     .where(and(eq(deviceTokens.userId, user.id), isNull(deviceTokens.revokedAt)))
     .returning({ id: deviceTokens.id })
-  for (const { id } of revoked) await publishDeviceTokenRevocation(id)
+  await announceEnded(
+    'device',
+    revoked.map(({ id }) => id)
+  )
   return revoked.length
 }
 

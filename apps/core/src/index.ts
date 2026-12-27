@@ -200,11 +200,8 @@ import {
 import { redactHttpLogCredentials } from './lib/infra/http-log'
 import { attachPeerAddress, getClientAddress } from './lib/client-address'
 import { getSandboxProvisionErrorResponse } from './routes/sandbox-provision-error'
-import { withDeviceRevocation } from './services/ws/device-revocation'
-import {
-  startDeviceConnectionRevocation,
-  stopDeviceConnectionRevocation,
-} from './services/auth/device-connection-registry'
+import { withConnectionAccess } from './services/ws/connection-access'
+import { connectionRegistry } from './services/auth/connection-registry'
 
 installConsoleContentSanitizer()
 const log = createLogger('server', undefined, { color: 'cyan' })
@@ -436,6 +433,17 @@ export type TerminalAuthorizationResult =
   | { ok: true; identity: Identity; authContext: AuthContext; params: { sandboxId: string; sessionId: string | null } }
   | { ok: false; status: 401 | 403 }
 
+/**
+ * Squad and agent boxes have their own rule (services/sandbox/terminal-access); any other sandbox
+ * kind needs instance-wide terminal access.
+ */
+async function mayOpenTerminal(identity: Identity, sandboxId: string): Promise<boolean> {
+  return (
+    (await canAccessSandboxTerminal(identity, sandboxId)) ??
+    (await hasPermission(identity, Permissions.TERMINAL_ACCESS))
+  )
+}
+
 export async function authorizeTerminalRequest(
   url: string,
   cookieToken?: string
@@ -455,14 +463,15 @@ export async function authorizeTerminalRequest(
   const sandboxId = directSandboxId ?? (squadParam ? Squad.getSandboxId(squadParam) : null)
   if (!sandboxId) return { ok: false, status: 403 }
 
-  // Squad and agent boxes have their own rule (services/sandbox/terminal-access);
-  // any other sandbox kind needs instance-wide terminal access.
-  const allowed =
-    (await canAccessSandboxTerminal(identity, sandboxId)) ??
-    (await hasPermission(identity, Permissions.TERMINAL_ACCESS))
-  if (!allowed) return { ok: false, status: 403 }
+  if (!(await mayOpenTerminal(identity, sandboxId))) return { ok: false, status: 403 }
 
   return { ok: true, identity, authContext, params: { sandboxId, sessionId } }
+}
+
+async function mayReadSandboxLogs(identity: Identity, sandboxId: string): Promise<boolean> {
+  const squadId = getSquadIdFromSandbox(sandboxId)
+  // Only squad sandboxes are supported today; other kinds are rejected here.
+  return squadId ? hasPermission(identity, Permissions.SANDBOX_LOGS, squadId) : false
 }
 
 export async function authorizeSandboxLogsRequest(
@@ -478,10 +487,7 @@ export async function authorizeSandboxLogsRequest(
   const { identity } = authContext
   if (!sandboxId) return { ok: false, status: 403 }
 
-  const squadId = getSquadIdFromSandbox(sandboxId)
-  // Only squad sandboxes are supported today; other kinds are rejected here.
-  if (!squadId) return { ok: false, status: 403 }
-  const allowed = await hasPermission(identity, Permissions.SANDBOX_LOGS, squadId)
+  const allowed = await mayReadSandboxLogs(identity, sandboxId)
   return allowed ? { ok: true, identity, authContext } : { ok: false, status: 403 }
 }
 
@@ -515,7 +521,8 @@ app.get(
     return next()
   },
   upgradeWebSocket((c) =>
-    withDeviceRevocation(c.get('authContext'), {
+    // The manager checks access per topic and event, so only the credential decides whether it stays open.
+    withConnectionAccess(c.get('authContext'), {
       onOpen(_, ws) {
         wsManager.addClient(ws.raw as ServerWebSocket, c.get('identity'))
       },
@@ -561,7 +568,8 @@ app.get(
           onClose() {},
           onError() {},
         }
-    return withDeviceRevocation(c.get('authContext'), handlers)
+    const authorize = async () => !params || mayOpenTerminal(c.get('identity'), params.sandboxId)
+    return withConnectionAccess(c.get('authContext'), handlers, { authorize })
   })
 )
 
@@ -591,7 +599,8 @@ app.get(
           onClose() {},
           onError() {},
         }
-    return withDeviceRevocation(c.get('authContext'), handlers)
+    const authorize = async () => !params || mayReadSandboxLogs(c.get('identity'), params.sandboxId)
+    return withConnectionAccess(c.get('authContext'), handlers, { authorize })
   })
 )
 
@@ -621,7 +630,8 @@ app.get(
           onClose() {},
           onError() {},
         }
-    return withDeviceRevocation(c.get('authContext'), handlers)
+    const authorize = () => hasPermission(c.get('identity'), Permissions.SYSTEM_LOGS)
+    return withConnectionAccess(c.get('authContext'), handlers, { authorize })
   })
 )
 
@@ -818,7 +828,14 @@ const subsystems: Subsystem[] = [
       await stopAllPeriodicRunners()
     }
   ),
-  subsystem('device-connection-revocation', startDeviceConnectionRevocation, stopDeviceConnectionRevocation),
+  subsystem(
+    'connection-access',
+    () => {
+      const refresh = () => wsManager.refreshAccess()
+      return connectionRegistry.start({ onPeerPermissionsChanged: refresh, beforeRecheck: refresh })
+    },
+    () => connectionRegistry.stop()
+  ),
   // Discord Gateway for thread message events. start() is a config no-op
   // when DISCORD_BOT_TOKEN isn't set (checked inside startDiscordGateway
   // itself); stop() is safe to call unconditionally in that case too — the

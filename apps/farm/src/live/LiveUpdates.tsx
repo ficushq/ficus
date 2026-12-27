@@ -4,6 +4,7 @@ import { useQueryClient, type QueryKey } from '@tanstack/react-query'
 import { client } from '../api/client'
 import { letterForEvent, sendLetter } from '../farm/letters'
 import { moodStore } from '../farm/moods'
+import { recheckEndedSession } from './sessionEnded'
 import { dedupeKeys, FARM_TOPICS, isLiveEvent, keysForEvent } from './invalidation'
 
 export type LiveStatus = 'connecting' | 'live' | 'offline'
@@ -91,15 +92,19 @@ export function useLiveUpdates(enabled: boolean): LiveStatus {
             const letter = letterForEvent(data)
             if (letter) sendLetter(letter)
           },
-          onClose: () => {
+          onClose: (close) => {
             if (liveSocket === socket) liveSocket = null
             socket = null
-            if (!disposed) reconnectLater()
+            if (disposed) return
+            recheckEndedSession(queryClient, close)
+            reconnectLater()
           },
         })
         liveSocket = socket
-      } catch {
-        if (!disposed) reconnectLater()
+      } catch (error) {
+        if (disposed) return
+        recheckEndedSession(queryClient, error)
+        reconnectLater()
       }
     }
 

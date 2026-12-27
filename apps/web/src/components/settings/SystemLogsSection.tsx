@@ -10,6 +10,7 @@
  * which follows new lines until the user scrolls up.
  */
 
+import { isAccessClose } from '@ficus/shared'
 import clsx from 'clsx'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { fetchWsTicket } from '../../api/auth'
@@ -133,6 +134,7 @@ export function SystemLogsSection() {
     ws.onclose = (event) => {
       if (epochRef.current !== myEpoch) return
       log.appendText(decoder.decode())
+      if (isAccessClose(event.code)) log.appendControl('error', event.reason)
       flush()
       setStatus(event.code === 1000 ? 'closed' : 'error')
     }

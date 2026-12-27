@@ -35,7 +35,7 @@ function readBootstrapFragment(): BootstrapFragment {
 }
 
 type LoginPageAuth = Pick<ReturnType<typeof useAuth>, 'authStatus' | 'isAuthenticated' | 'login' | 'loginWithToken'> &
-  Partial<Pick<ReturnType<typeof useAuth>, 'refreshSession'>>
+  Partial<Pick<ReturnType<typeof useAuth>, 'refreshSession' | 'signedOutReason'>>
 type LoginPageDependencies = {
   PasskeyRegisterComponent?: ComponentType<{
     onSuccess: (firstAdmin: boolean) => void
@@ -59,7 +59,7 @@ function LoginPageWithAuth({ dependencies }: { dependencies?: LoginPageDependenc
 
 function LoginPageContent({ auth, dependencies }: { auth: LoginPageAuth; dependencies?: LoginPageDependencies }) {
   const PasskeyRegisterComponent = dependencies?.PasskeyRegisterComponent ?? PasskeyRegister
-  const { authStatus, isAuthenticated, login, loginWithToken, refreshSession } = auth
+  const { authStatus, isAuthenticated, login, loginWithToken, refreshSession, signedOutReason } = auth
   const [password, setPassword] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -223,6 +223,13 @@ function LoginPageContent({ auth, dependencies }: { auth: LoginPageAuth; depende
       .finally(() => setLoading(false))
   }, [finishesAdminSetup, bootstrapFragment, login])
 
+  // Signed out by the server rather than by choice: say why before asking to sign in again.
+  const signedOutNotice = signedOutReason && (
+    <p role="status" className="text-sm text-secondary mb-4 text-center">
+      {signedOutReason}
+    </p>
+  )
+
   // No sign-in method until the server has said which one applies: a password form on
   // a passkey instance during an outage reads as "setup changed". App shows the
   // connection error for that state; this only guards against rendering a guess.
@@ -346,6 +353,7 @@ function LoginPageContent({ auth, dependencies }: { auth: LoginPageAuth; depende
             </>
           ) : (
             <>
+              {signedOutNotice}
               <PasskeyLogin onSuccess={loginWithToken} />
               {/* Invite-only instances simply omit the create-account affordance.
                   No explanatory line: an invitee arrives via their emailed link
@@ -387,6 +395,7 @@ function LoginPageContent({ auth, dependencies }: { auth: LoginPageAuth; depende
     <div className="h-full flex items-center justify-center bg-page px-4">
       <div className="ficus-section w-full max-w-sm p-6">
         <h1 className="text-lg font-semibold text-primary mb-4">Login</h1>
+        {signedOutNotice}
         <form onSubmit={handleSubmit}>
           <label htmlFor="login-password" className="sr-only">
             Password

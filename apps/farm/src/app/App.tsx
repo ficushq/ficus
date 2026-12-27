@@ -39,7 +39,14 @@ function SignedInFarm() {
     // Inside Ficus Mobile the app signs the farm in; there is no web sign-in to send you to.
     if (signedOut && isEmbedded()) return <AppSignIn onSignedIn={() => void session.refetch()} />
     return signedOut ? (
-      <Splash message="Sign in to Ficus to visit your farm.">
+      <Splash
+        message={
+          // The account it last read is still here: the farm was open when the session ended.
+          session.data
+            ? 'You were signed out of Ficus. Sign in again to go back to your farm.'
+            : 'Sign in to Ficus to visit your farm.'
+        }
+      >
         {/* Signs in on the web app, which then sends you back here (an installed farm app included). */}
         <a className="g-button g-button-primary" href={webAppUrl('/farm-sign-in')}>
           Sign in

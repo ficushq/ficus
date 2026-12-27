@@ -11,7 +11,7 @@ import { LoadingShapeScopeProvider } from '../hooks/useLoadingShapeCount'
 import { AgentTypeNamesProvider } from '../hooks/useAgentTypeNames'
 
 export function AuthenticatedProviders({ children }: { children: ReactNode }) {
-  const { isAuthenticated, authRequired, needsFirstAdminSetup, needsAdminCompletion } = useAuth()
+  const { isAuthenticated, authRequired, needsFirstAdminSetup, needsAdminCompletion, checkSession } = useAuth()
 
   // Resolve the WS URL per connection. When auth is required, exchange the
   // session for a single-use ticket so the long-lived session bearer never
@@ -32,7 +32,7 @@ export function AuthenticatedProviders({ children }: { children: ReactNode }) {
   }
 
   return (
-    <WebSocketProvider getUrl={getUrl}>
+    <WebSocketProvider getUrl={getUrl} onAccessEnded={checkSession}>
       <LiveConversationProvider client={client}>
         <LoadingShapeScopeProvider>
           <QueryInvalidator />

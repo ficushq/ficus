@@ -64,6 +64,7 @@ import { randomUUID, createHash } from 'crypto'
 import { chatSendRequestHashes } from '../services/agents/chat-send-request-hash'
 import { cacheAgentToken, getCachedAgentToken, removeCachedAgentToken } from '../services/rbac/token-cache'
 import { AGENT_TOKEN_PREFIX } from '../services/auth/token-prefixes'
+import { announceEnded } from '../services/auth/access-events'
 import * as pendingDelivery from '../services/agent/pending-delivery'
 import { maintenanceStore } from '../services/maintenance/store'
 import { decodeMessageCursor, encodeMessageCursor, InvalidMessageCursorError } from '../services/agent/message-cursor'
@@ -1724,12 +1725,12 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
           (options.lifecycleFence.episodeKey &&
             metadata?.[options.lifecycleFence.episodeKey] !== options.lifecycleFence.episodeId)
         ) {
-          return { applied: false, count: 0 }
+          return { applied: false, revokedIds: [] }
         }
       }
       const predicates = [eq(agentTokens.agentId, this.id), isNull(agentTokens.revokedAt)]
       if (options.tokenIds) {
-        if (options.tokenIds.length === 0) return { applied: true, count: 0 }
+        if (options.tokenIds.length === 0) return { applied: true, revokedIds: [] }
         predicates.push(inArray(agentTokens.id, options.tokenIds))
       } else if (options.createdBefore) {
         predicates.push(lte(agentTokens.createdAt, options.createdBefore))
@@ -1738,11 +1739,12 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         .update(agentTokens)
         .set({ revokedAt: new Date() })
         .where(and(...predicates))
-        .returning()
-      return { applied: true, count: result.length }
+        .returning({ id: agentTokens.id })
+      return { applied: true, revokedIds: result.map(({ id }) => id) }
     })
     if (outcome.applied) removeCachedAgentToken(this.id)
-    return outcome.count
+    void announceEnded('agent-token', outcome.revokedIds)
+    return outcome.revokedIds.length
   }
 
   /**
@@ -1750,6 +1752,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
    */
   static async revokeAgentToken(tokenId: string): Promise<void> {
     await db.update(agentTokens).set({ revokedAt: new Date() }).where(eq(agentTokens.id, tokenId))
+    void announceEnded('agent-token', [tokenId])
   }
 
   /**

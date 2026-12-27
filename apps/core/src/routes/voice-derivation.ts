@@ -13,7 +13,7 @@ import { DerivationError } from '../services/public-voice/github-activity'
 import { acquireDerivation, abortable } from '../services/public-voice/operation'
 import { safeDerivationDiagnostic } from '../services/public-voice/diagnostics'
 import { createProgressWriter, DerivationStreamError } from '../services/public-voice/progress-stream'
-import { withDeviceStreamRevocation } from '../services/streaming/device-revocation'
+import { withStreamAccess } from '../services/streaming/connection-access'
 import type { GitHubTokenSource } from '../services/github/api-client'
 const log = createLogger('squad-voice')
 
@@ -102,7 +102,7 @@ export async function respondWithVoiceDerivation(
       let stage: 'derivation' | 'terminal_publication' = 'derivation'
       try {
         await abortable(
-          withDeviceStreamRevocation(c.get('authContext') ?? {}, stream, async (revoked) => {
+          withStreamAccess(c, stream, async (revoked) => {
             const onRevoke = () => {
               cancelSource = 'credential_revoked'
               operation.cancel()
