@@ -142,7 +142,7 @@ test('one refresh runs one pass, and the next is an interval later, when the pro
       expect(read.scanning).toBe(false)
       const scan = read.machines[0]!.scan!
       expect(scan.generation).toBe(index + 1)
-      expect(Date.parse(read.monitoring.nextScanAt!) - Date.parse(scan.passStartedAt)).toBe(3_600_000)
+      expect(Date.parse(read.monitoring!.nextScanAt!) - Date.parse(scan.passStartedAt)).toBe(3_600_000)
       setSystemTime()
     }
   } finally {
