@@ -20,7 +20,7 @@ The timeline is built from records that already name the acting user and belong 
 
 Left out by design, because a squad reader may not see them: private Assistant conversations (agents with an `owner_user_id`, and consultants an Assistant conversation owns, marked by `assistant_conversation_agents` or `context.origin = 'assistant'`), farm chat (not in any squad), inbox message content, Assistant routing notes, and anything from another squad.
 
-A day's messages in one chat are one timeline row ("12 messages with a consultant"), linked to the chat. Other rows link to their work stream. The by-user reads use partial indexes added for this (`idx_agent_questions_squad_decided`, `idx_work_stream_waits_resolved_by_user`, `idx_work_stream_review_changes_approved_by_user`, `idx_recovery_decisions_user_created`) and the existing `idx_messages_agent_chat_sender`; `query-scan-cost.test.ts` checks the plan.
+A day's messages in one chat are one timeline row ("12 messages with a consultant"), linked to the chat. Other rows link to their work stream. The by-user reads use partial indexes added for this (`idx_agent_questions_squad_decided`, `idx_work_stream_waits_resolved_by_user`, `idx_work_stream_review_changes_approved_by_user`, `idx_recovery_decisions_user_created`) and the existing `idx_messages_agent_chat_sender`; `query-scan-cost.test.ts` checks that missing, stale and fresh table statistics all give a plan that skips the message and question history.
 
 ## Summaries
 
