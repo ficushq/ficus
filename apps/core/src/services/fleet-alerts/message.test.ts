@@ -108,6 +108,14 @@ describe('fleet incident messages', () => {
       expect(JSON.stringify(message.push)).not.toContain('2187')
     })
 
+    test('say so when a command within its limit has lost its box', () => {
+      const stalled = [{ ...details.stalled[0]!, noAnswer: true }]
+      const names = { agents: new Map([[agentId, 'engineer']]), workStreams: new Map() }
+      expect(
+        renderFleetIncidentMessage(claim({ details: { ...details, stalled } }), { stalled: names }, NOW).content
+      ).toContain('(45m), in a `squad_bash` call whose command no longer answers from its sandbox\n')
+    })
+
     test('are only counted for readers who may not see them', () => {
       const message = renderFleetIncidentMessage(claim({ details }), { squadName: 'Source' }, NOW)
       expect(message.content).toEndWith(

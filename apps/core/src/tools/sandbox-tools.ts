@@ -51,6 +51,7 @@ import { createReadTool, createWriteTool, createBashTool, type ReadOperations } 
 import { BashOutcomeUnknownError, SandboxHttpError, type SandboxClient } from '../services/sandbox/client/http-client'
 import { createVerifiedEditTool, type VerifiedEditOperations } from './verified-edit'
 import { withSharedWorkspaceHint } from './private-bash-hint'
+import { followCommand } from './tool-call-tracker'
 import { createLogger } from '../lib/infra/logger'
 import { scheduleTimeout, withDeadline, type Schedule } from '../lib/infra/deadline'
 import {
@@ -698,8 +699,11 @@ export function createHttpBashOperations(
         // Core's own deadline: a box that never answers, or whose exit never arrives, must not hold the agent.
         let cancelDeadline = () => {}
         let stopListening = () => {}
+        let claimedAt: number | undefined
+        followCommand(() => claimedAt ?? (stream.lastByteAt === undefined ? trace.startedAt : undefined))
         const claim = () => {
           settled = true
+          claimedAt = Date.now()
           cancelDeadline()
           stopListening()
         }

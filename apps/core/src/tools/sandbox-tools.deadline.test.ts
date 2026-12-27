@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import { bashHeartbeatFrame } from '@ficus/shared/bash-heartbeat'
 import { BashOutcomeUnknownError, SandboxClient, type SandboxFetch } from '../services/sandbox/client/http-client'
 import { manualSchedule } from '../test-utils/manual-schedule'
+import { ToolCallTracker } from './tool-call-tracker'
 import {
   BASH_CLEANUP_DEADLINE_MS,
   BASH_REPLY_MARGIN_MS,
@@ -38,13 +40,16 @@ function box(options: {
   const run = (timeout?: number, signal?: AbortSignal) => {
     const output: string[] = []
     const state: { outcome?: { exitCode: number | null } | Error } = {}
-    void createHttpBashOperations(manager, 'squad_test', undefined, { invocationId: 'inv-1', schedule: clock.schedule })
+    const done = createHttpBashOperations(manager, 'squad_test', undefined, {
+      invocationId: 'inv-1',
+      schedule: clock.schedule,
+    })
       .exec('git push', '/workspace', { onData: (data) => output.push(data.toString()), timeout, signal })
       .then(
         (result) => (state.outcome = result),
         (error: Error) => (state.outcome = error)
       )
-    return { state, output }
+    return { state, output, done }
   }
   return { client, clock, connections, requests, run }
 }
@@ -56,6 +61,8 @@ function openStream() {
   return {
     response: new Response(body),
     send: (data: unknown) => controller.enqueue(frame(data)),
+    heartbeat: () => controller.enqueue(new TextEncoder().encode(bashHeartbeatFrame(15_000))),
+    lose: () => controller.error(new Error('ECONNRESET')),
     close: () => controller.close(),
   }
 }
@@ -138,5 +145,38 @@ describe('a command whose box says nothing', () => {
     expect(state.outcome).toEqual({ exitCode: 0 })
     expect(requests).toEqual(['/bash'])
     expect(clock.pending).toBe(0)
+  })
+})
+
+describe('whether a box answers for a running command', () => {
+  /** The command as a tool call of a run, and since when its box gives no answer. */
+  function call(bash: () => Promise<Response>, cancel?: () => Promise<Response>) {
+    const { clock, run } = box({ bash, cancel })
+    const tracker = new ToolCallTracker(() => {}, clock.schedule)
+    const tool = tracker.wrap({ name: 'squad_bash', execute: async () => void (await run(3500).done) } as never) as any
+    void tool.execute('call-1', {})
+    return { clock, noAnswerSince: () => tracker.activity().runningCalls.get('call-1')!.noAnswerSince }
+  }
+
+  test('a quiet command whose box sends heartbeats is answered for', async () => {
+    const stream = openStream()
+    const { clock, noAnswerSince } = call(async () => stream.response)
+    await clock.settle()
+    // Nothing came yet, not even the heartbeat that opens the stream.
+    expect(noAnswerSince()).toBeInstanceOf(Date)
+    stream.heartbeat()
+    await clock.settle()
+    expect(noAnswerSince()).toBeUndefined()
+  })
+
+  test('a lost connection counts from its loss, also while Core still waits for the cleanup', async () => {
+    const stream = openStream()
+    const { clock, noAnswerSince } = call(async () => stream.response, never)
+    stream.heartbeat()
+    await clock.settle()
+    expect(noAnswerSince()).toBeUndefined()
+    stream.lose()
+    await clock.settle()
+    expect(noAnswerSince()).toBeInstanceOf(Date)
   })
 })

@@ -7,8 +7,10 @@ export interface StalledWork {
   workStreamId?: string
   /** Its last progress, or when it became ready to run. */
   since: Date
-  /** The tool call that is far past its limit, when that is what it is stuck in. */
+  /** The tool call it is stuck in: far past its limit, or see `noAnswer`. */
   toolName?: string
+  /** That call is within its limit, but no box answers for its command. */
+  noAnswer?: true
   /** How many counted items this stands for, when it is not one. Zero for something counted elsewhere. */
   items?: number
 }
@@ -39,7 +41,9 @@ export function stalledWorkBefore(cutoff: Date, items: readonly StalledWork[]): 
     )
   )
   const toolByAgent = new Map(
-    items.flatMap((item) => (item.agentId && item.toolName ? [[item.agentId, item.toolName] as const] : []))
+    items.flatMap(({ agentId, toolName, noAnswer }) =>
+      agentId && toolName ? [[agentId, { toolName, ...(noAnswer ? { noAnswer } : {}) }] as const] : []
+    )
   )
   for (const item of items) {
     if (item.since > cutoff || (!item.agentId && !item.workStreamId)) continue
@@ -49,8 +53,7 @@ export function stalledWorkBefore(cutoff: Date, items: readonly StalledWork[]): 
     if (listedAs) continue
     const known = byWork.get(key)
     if (known && known.since <= item.since) continue
-    const toolName = item.agentId ? toolByAgent.get(item.agentId) : undefined
-    byWork.set(key, { ...item, ...(toolName ? { toolName } : {}) })
+    byWork.set(key, { ...item, ...(item.agentId ? toolByAgent.get(item.agentId) : {}) })
   }
   return [...byWork]
     .map(([key, { items: _, ...item }]) => {
@@ -98,6 +101,7 @@ export function parseStalledWork(details: Record<string, unknown>): {
         ...(agentId ? { agentId } : {}),
         ...(workStreamId ? { workStreamId } : {}),
         ...(toolName ? { toolName } : {}),
+        ...(toolName && value.noAnswer === true ? { noAnswer: true as const } : {}),
         ...(count(value.items) > 1 ? { items: count(value.items) } : {}),
       },
     ]

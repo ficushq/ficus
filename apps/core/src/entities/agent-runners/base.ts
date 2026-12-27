@@ -983,6 +983,7 @@ export abstract class AgentRunner {
         executionId: this.execution.id,
         applyModel: (chain) => this.failover.applyConfiguredChain(chain),
         abortTools: () => this.toolCalls.abortRunning(),
+        activity: () => this.toolCalls.activity(),
         stopStuckSession: () => this.stopStuckSession(),
       })
     } catch (err) {
