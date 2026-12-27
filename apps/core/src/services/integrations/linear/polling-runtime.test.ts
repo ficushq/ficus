@@ -34,7 +34,6 @@ import {
 } from './polling-runtime'
 import type { LinearRelayDelivery } from '@ficus/shared/integration-relay'
 import { processRelayedLinearDelivery } from '../relay/linear-runtime'
-import { ensureQueryIndex } from '../../../test-utils/message-query-indexes'
 import { createLinearAppFixture } from './testing/app-fixtures'
 import {
   LINEAR_POLL_PAGE_SIZE,
@@ -725,8 +724,6 @@ describe('runner', () => {
         payload: { type: 'Issue', action: 'update', organizationId },
       }
     }
-    // Schema push skips partial indexes; delivery deduplication needs the migration's unique index.
-    await ensureQueryIndex('uq_webhook_events_provider_delivery')
     const handled: string[] = []
     const dispatch = async (context: { eventType: string }) => {
       handled.push(context.eventType)
@@ -765,7 +762,6 @@ describe('runner', () => {
 
 describe('receivedRecentWebhook', () => {
   test('answers from the organization index without reading other workspaces or older deliveries', async () => {
-    await ensureQueryIndex('idx_webhook_events_verified_organization_created')
     const noisy = randomUUID()
     try {
       // A long history: many deliveries for another workspace, and old ones for this workspace.

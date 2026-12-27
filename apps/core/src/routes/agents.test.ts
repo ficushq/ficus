@@ -7,7 +7,7 @@ maintenanceAfterAll(() => releaseMaintenanceIsolation?.())
 
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, spyOn } from 'bun:test'
 import { createHash } from 'crypto'
-import { and, eq, gte, inArray, sql } from 'drizzle-orm'
+import { and, eq, gte, inArray } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { setDatabaseQueryObserverForTest, withDedicatedDbTransaction } from '../db'
 import { createLocalDeployment, getLocalDeployment } from '../services/deploy/local-deployment-service'
@@ -339,8 +339,6 @@ describe('agent scopes endpoints', () => {
   })
 
   it('maps the real unique-insert race to a safe 409 after both scope prechecks pass', async () => {
-    // push omits some indexes; mirror the existing generated migration's unique fence.
-    await db.execute(sql`CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_scope ON agent_extra_scopes (agent_id, permission)`)
     let unlock!: () => void
     const unlocked = new Promise<void>((resolve) => {
       unlock = resolve

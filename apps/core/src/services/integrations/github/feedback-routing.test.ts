@@ -99,7 +99,7 @@ async function fixture(action: 'notify-manager' | 'notify-consultant' | 'start-w
     .values({
       providerKey: 'github',
       adapterVersion: 1,
-      displayName: 'Test',
+      displayName: `Test ${squadId}`,
       configuration: {},
       credentialRef: `fixture:${squadId}`,
       enabled: true,
@@ -1030,7 +1030,7 @@ for (const kind of ['webhook', 'poll'] as const)
 test('authenticated hosted relay keeps factual receipts but no held-content routing effects', async () => {
   const h = await fixture()
   const { createTestGitHubConnection } = await import('../../../test-utils/github-connection')
-  const connection = await createTestGitHubConnection({ squadId: h.squadId })
+  const connection = await createTestGitHubConnection({ squadId: h.squadId, isDefault: false })
   try {
     const [live] = await db.select().from(integrationConnections).where(eq(integrationConnections.id, connection.id))
     const { dispatchHostedGitHubDelivery } = await import('../relay/runtime')
@@ -1126,7 +1126,7 @@ test('a native witness that expires waiting for the authority lock cannot become
 test('a second observing account cannot overwrite the canonical first-source resource proof', async () => {
   const h = await fixture()
   const { createTestGitHubConnection } = await import('../../../test-utils/github-connection')
-  const connection = await createTestGitHubConnection({ squadId: h.squadId })
+  const connection = await createTestGitHubConnection({ squadId: h.squadId, isDefault: false })
   try {
     await h.trust()
     await publishIntegrationOutput('github', h.fact(), h.authority)
@@ -1731,7 +1731,7 @@ test('a concurrent first-proof source adoption cannot exceed the known-renewal p
 test('a different source material cannot first materialize an approval captured under original authority', async () => {
   const h = await fixture()
   const { createTestGitHubConnection } = await import('../../../test-utils/github-connection')
-  const other = await createTestGitHubConnection({ squadId: h.squadId })
+  const other = await createTestGitHubConnection({ squadId: h.squadId, isDefault: false })
   try {
     await publishIntegrationOutput('github', h.fact(), h.authority)
     const [revision] = await db

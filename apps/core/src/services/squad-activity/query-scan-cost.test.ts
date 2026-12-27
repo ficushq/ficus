@@ -2,7 +2,7 @@ import { afterEach, expect, test } from 'bun:test'
 import { eq, sql, type SQL } from 'drizzle-orm'
 import { db } from '../../db'
 import { agentQuestions, agents, executions, messages, squadActivity, squads, inbox, users } from '../../db/schema'
-import { ensureQueryIndex, generatedIndexStatement } from '../../test-utils/message-query-indexes'
+import { generatedIndexStatement } from '../../test-utils/message-query-indexes'
 import { mostRowsRead, planNodes, withShadowTables, type Session } from '../../test-utils/query-plans'
 import { relatedInboxPageSql } from './event-handlers'
 import { chatSourcePageSql } from './source-loaders'
@@ -59,7 +59,6 @@ async function withoutIndex(index: string, query: SQL, session: Session = db) {
 }
 
 test('inbox work-stream pages seek the requested stream and cursor', async () => {
-  await ensureQueryIndex('idx_inbox_work_stream_id')
   const recipient = `scan-${crypto.randomUUID()}`
   recipientIds.push(recipient)
   const workStreamId = crypto.randomUUID()

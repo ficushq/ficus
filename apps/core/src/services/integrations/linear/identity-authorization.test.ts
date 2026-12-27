@@ -1,10 +1,9 @@
 import { useEnabledIntegrationFixtures } from '../../../test-utils/enabled-integrations'
 useEnabledIntegrationFixtures('linear')
-import { afterEach, beforeAll, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { eq, inArray } from 'drizzle-orm'
 import { db, userLinearIdentities, users } from '../../../db'
-import { ensureQueryIndex } from '../../../test-utils/message-query-indexes'
 import { DbOAuthStateRepository } from '../authorization/db-state-repository'
 import { AuthorizationFlowError } from '../authorization/service'
 import type { OAuthTransport } from '../authorization/transport'
@@ -65,9 +64,6 @@ function linking(transport: OAuthTransport, identity = { linearUserId: 'linear-p
   })
 }
 
-beforeAll(async () => {
-  await ensureQueryIndex('uq_user_linear_identities_linear_user')
-})
 afterEach(async () => {
   if (userIds.length) {
     await db.delete(userLinearIdentities).where(inArray(userLinearIdentities.userId, userIds))

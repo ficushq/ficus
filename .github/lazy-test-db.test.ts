@@ -132,11 +132,13 @@ for (const path of ['apps/core/src/db/integrations-migration.test.ts', 'apps/cor
 }
 
 async function externalFixture(f: ReturnType<typeof fixture>, slowPush = false): Promise<string> {
-  const { expectedTableColumns, expectedCheckConstraints } = await import('../apps/core/src/db/expected-schema')
+  const { expectedTableColumns, expectedCheckConstraints, expectedIndexNames } =
+    await import('../apps/core/src/db/expected-schema')
   const { expectedForeignKeys } = await import('../apps/core/src/db/expected-foreign-keys')
   const rows = [
     ...[...expectedTableColumns()].flatMap(([table, columns]) => [...columns].map((column) => `${table}|${column}`)),
     ...expectedCheckConstraints().keys(),
+    ...expectedIndexNames(),
     ...[...expectedForeignKeys()].map(([key, value]) => `${key}|${value.deleteAction}|${value.updateAction}`),
   ].join('\n')
   writeFileSync(join(f.dir, 'schema'), rows)

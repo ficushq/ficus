@@ -2,7 +2,6 @@ import { expect, test } from 'bun:test'
 import { createBlankWorkflow, createWorkflowRun, resolveWorkflow } from '@ficus/shared'
 import { sql, type SQL } from 'drizzle-orm'
 import { db, type DbTx } from '../../db'
-import { ensureQueryIndex } from '../../test-utils/message-query-indexes'
 import { squadDemandQuery } from './demand'
 import { overdueCandidatesQuery } from './overdue-tool-calls'
 import { streamDemandClocksQuery, type StreamDemandRoute } from './scoped-progress'
@@ -44,24 +43,6 @@ async function rowsRead(tx: DbTx, query: SQL) {
 
 // Wall-clock time says little on a shared machine; the rows a plan touches do not depend on it.
 test('the snapshot reads active work, not the agents, streams and messages a squad has collected', async () => {
-  // Migrations create these; the test schema push leaves them out.
-  for (const index of [
-    'idx_agents_squad_id',
-    'idx_executions_status_started_at',
-    'idx_executions_flow_stream',
-    'idx_executions_agent_run_runtime',
-    'idx_work_streams_status_updated_at',
-    'idx_workflow_binding_key',
-    'idx_work_stream_waits_open',
-    'idx_work_stream_waits_stream_closed',
-    'idx_slot_waiters_owner_status_ended',
-    'idx_inbox_agent_undelivered',
-    'idx_monitors_agent_status',
-    'idx_messages_agent_execution',
-    'idx_messages_pending_uninjected_fifo',
-  ])
-    await ensureQueryIndex(index)
-
   const squadId = crypto.randomUUID()
   const poolId = crypto.randomUUID()
   const definition = createBlankWorkflow()

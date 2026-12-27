@@ -49,23 +49,6 @@ import { confirmPendingMessage } from '../services/agent/pending-delivery'
 import { acquireAgentQueueLock, AGENT_QUEUE_LOCK_NAMESPACE } from '../services/execution/agent-admission'
 import { resolveTokenContext } from '../services/auth/resolve-token'
 
-async function ensureRecoveryMessageIndexForTest(): Promise<() => Promise<void>> {
-  const existingIndex = (await db.execute(sql`
-    SELECT 1 FROM pg_indexes WHERE schemaname = 'public'
-      AND indexname = 'idx_messages_agent_sandbox_recovery_unique'
-  `)) as unknown as unknown[]
-  if (existingIndex.length) return async () => {}
-
-  await db.execute(sql`
-    CREATE UNIQUE INDEX idx_messages_agent_sandbox_recovery_unique
-    ON messages (agent_id, (metadata->>'sandboxId'), (metadata->>'recoveryEpisodeId'), (metadata->>'recoveryNotificationKind'))
-    WHERE role = 'human' AND metadata->>'source' = 'sandbox-recovery'
-  `)
-  return async () => {
-    await db.execute(sql`DROP INDEX idx_messages_agent_sandbox_recovery_unique`)
-  }
-}
-
 async function seedAgentLifecycleForTest(agent: Agent, updates: Partial<typeof agents.$inferInsert>): Promise<void> {
   const set = updates.metadata ? { ...updates, metadata: { ...(agent.metadata ?? {}), ...updates.metadata } } : updates
   await db.update(agents).set(set).where(eq(agents.id, agent.id))
@@ -3879,7 +3862,6 @@ describe('agents service', () => {
         recoveryEpisodeId: crypto.randomUUID(),
         recoveryNotificationKind: 'recovered' as const,
       }
-      const cleanupIndex = await ensureRecoveryMessageIndexForTest()
       agent.sendMessage = async (content, options = {}) => {
         await agent.recordMessage({ role: 'human', content, metadata: options.metadata, pending: true })
         throw new Error('injected post-message/pre-wake failure')
@@ -3896,7 +3878,6 @@ describe('agents service', () => {
         await db.delete(messages).where(eq(messages.agentId, agent.id))
         await db.delete(executions).where(eq(executions.agentId, agent.id))
         await db.delete(agents).where(eq(agents.id, agent.id))
-        await cleanupIndex()
       }
       expect(await db.select().from(messages).where(eq(messages.agentId, agent.id))).toHaveLength(0)
       expect(await db.select().from(executions).where(eq(executions.agentId, agent.id))).toHaveLength(0)
@@ -3949,7 +3930,6 @@ describe('agents service', () => {
         recoveryNotificationKind: 'recovered' as const,
       }
       await neighbor.recordMessage({ role: 'human', content: 'neighbor fixture' })
-      const cleanupIndex = await ensureRecoveryMessageIndexForTest()
 
       try {
         await Promise.all(
@@ -3981,7 +3961,6 @@ describe('agents service', () => {
         await db.delete(messages).where(sql`${messages.agentId} IN (${agent.id}, ${neighbor.id})`)
         await db.delete(executions).where(sql`${executions.agentId} IN (${agent.id}, ${neighbor.id})`)
         await db.delete(agents).where(sql`${agents.id} IN (${agent.id}, ${neighbor.id})`)
-        await cleanupIndex()
       }
 
       expect(
