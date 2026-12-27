@@ -131,7 +131,7 @@ as a stall:
   grant. See
   [work-stream status presentation](../work-stream-status-presentation.md#resource-subscriptions-and-ordinary-idle).
 - The squad stall alert leaves a queued attempt out for as long as it stays
-  queued. An abnormally long queue raises its own alert instead: see
+  queued. A line that does not move raises its own alert instead: see
   [long capacity waits](../fleet-stall-alerts.md#long-capacity-waits).
 
 Both report another squad only as a count of the host units it holds.

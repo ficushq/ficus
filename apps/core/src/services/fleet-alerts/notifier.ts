@@ -1,10 +1,11 @@
-import { SYSTEM_RECIPIENT_ID } from '@ficus/shared'
+import { Permissions, SYSTEM_RECIPIENT_ID } from '@ficus/shared'
 import { and, eq, inArray } from 'drizzle-orm'
 import { agents, db, squads, workStreams } from '../../db'
 import type { FleetIncidentKind } from '../../db/schema'
 import { InboxMessage } from '../../entities/InboxMessage'
 import { getUserIdsWithPermission, hasPermission } from '../rbac'
 import { renderFleetIncidentMessage, type FleetIncidentNames } from './message'
+import { parseOverlongSlotWait, parseSlotHolders } from './slot-line'
 import { parseStalledWork } from './stalled-work'
 import {
   bindFleetIncidentManagerTarget,
@@ -16,26 +17,34 @@ import {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
+const SEE_SQUAD_WORK = [[Permissions.AGENTS_READ], [Permissions.WORKSTREAMS_READ]]
+const SEE_SLOT_HOLDERS = [[Permissions.AGENTS_READ], [Permissions.SLOTS_USE, Permissions.SLOTS_WRITE]]
+
 /**
- * Whether everyone who reads this alert may see the squad's agents and work streams. The manager's copy
- * has one reader. The human copy is one row that every `inbox:system` holder reads, and that permission
- * says nothing about a particular squad, so one reader without access keeps the names out of it.
+ * Whether everyone who reads this alert may see what it names: they hold one permission of
+ * each group in `required` for the squad. The manager's copy has one reader. The human copy is one row
+ * that every `inbox:system` holder reads, and that permission says nothing about a particular squad, so
+ * one reader without access keeps the names out of it.
  */
-async function readersMaySeeSquadWork(
+async function everyReaderHolds(
+  required: string[][],
   audience: FleetIncidentNotificationClaim['audience'],
   recipientId: string,
   squadId: string
 ): Promise<boolean> {
-  const permissions = ['agents:read', 'workstreams:read']
   if (audience === 'manager') {
     const manager = { type: 'agent' as const, agentId: recipientId, squadId }
-    return (await Promise.all(permissions.map((permission) => hasPermission(manager, permission, squadId)))).every(
-      Boolean
+    const held = await Promise.all(
+      required.map((group) => Promise.all(group.map((permission) => hasPermission(manager, permission, squadId))))
     )
+    return held.every((group) => group.some(Boolean))
   }
   const readers = await getUserIdsWithPermission('inbox:system')
   const allowed = await Promise.all(
-    permissions.map(async (permission) => new Set(await getUserIdsWithPermission(permission, squadId)))
+    required.map(
+      async (group) =>
+        new Set((await Promise.all(group.map((permission) => getUserIdsWithPermission(permission, squadId)))).flat())
+    )
   )
   return readers.every((reader) => allowed.every((users) => users.has(reader)))
 }
@@ -46,15 +55,10 @@ async function loadStalledNames(
 ): Promise<FleetIncidentNames['stalled']> {
   if (claim.incidentKind !== 'squad_dead_fleet' || claim.phase !== 'alert' || !claim.squadId) return undefined
   const { items } = parseStalledWork(claim.details)
-  if (!items.length || !(await readersMaySeeSquadWork(claim.audience, recipientId, claim.squadId))) return undefined
+  if (!items.length || !(await everyReaderHolds(SEE_SQUAD_WORK, claim.audience, recipientId, claim.squadId)))
+    return undefined
   const agentIds = items.flatMap((item) => item.agentId ?? [])
   const streamIds = items.flatMap((item) => item.workStreamId ?? [])
-  const agentRows = agentIds.length
-    ? await db
-        .select({ id: agents.id, metadata: agents.metadata, agentTypeId: agents.agentTypeId })
-        .from(agents)
-        .where(and(inArray(agents.id, agentIds), eq(agents.squadId, claim.squadId)))
-    : []
   const streamRows = streamIds.length
     ? await db
         .select({ id: workStreams.id, number: workStreams.number, title: workStreams.title })
@@ -62,9 +66,34 @@ async function loadStalledNames(
         .where(and(inArray(workStreams.id, streamIds), eq(workStreams.squadId, claim.squadId)))
     : []
   return {
-    agents: new Map(agentRows.map((agent) => [agent.id, agentDisplayName(agent)])),
+    agents: await agentNames(agentIds, claim.squadId),
     workStreams: new Map(streamRows.map((stream) => [stream.id, stream])),
   }
+}
+
+async function agentNames(agentIds: string[], squadId: string): Promise<Map<string, string>> {
+  if (!agentIds.length) return new Map()
+  const rows = await db
+    .select({ id: agents.id, metadata: agents.metadata, agentTypeId: agents.agentTypeId })
+    .from(agents)
+    .where(and(inArray(agents.id, agentIds), eq(agents.squadId, squadId)))
+  return new Map(rows.map((agent) => [agent.id, agentDisplayName(agent)]))
+}
+
+/** Names for a slot alert: the squad's own holders, and the agent that is passed over. */
+async function loadSlotAgentNames(
+  claim: FleetIncidentNotificationClaim,
+  recipientId: string
+): Promise<FleetIncidentNames['slotAgents']> {
+  if (claim.incidentKind !== 'slot_capacity_wait' || claim.phase !== 'alert' || !claim.squadId) return undefined
+  const waiting = parseOverlongSlotWait(claim.details)
+  const agentIds = [
+    ...parseSlotHolders(claim.details).holders.map((holder) => holder.agentId),
+    ...(waiting ? [waiting.agentId] : []),
+  ]
+  if (!agentIds.length || !(await everyReaderHolds(SEE_SLOT_HOLDERS, claim.audience, recipientId, claim.squadId)))
+    return undefined
+  return agentNames(agentIds, claim.squadId)
 }
 
 function agentDisplayName(agent: { metadata: unknown; agentTypeId: string }): string {
@@ -162,13 +191,19 @@ export class FleetIncidentNotifier {
   }
 
   private async messageInput(claim: FleetIncidentNotificationClaim, recipientId: string, now: Date) {
-    const [names, stalled] = [await loadFleetIncidentNames(claim), await loadStalledNames(claim, recipientId)]
-    const rendered = renderFleetIncidentMessage(claim, { ...names, ...(stalled ? { stalled } : {}) }, now)
+    const names = await loadFleetIncidentNames(claim)
+    const stalled = await loadStalledNames(claim, recipientId)
+    const slotAgents = await loadSlotAgentNames(claim, recipientId)
+    const rendered = renderFleetIncidentMessage(
+      claim,
+      { ...names, ...(stalled ? { stalled } : {}), ...(slotAgents ? { slotAgents } : {}) },
+      now
+    )
     const subject = rendered.subject
     const managerInstruction =
       claim.audience === 'manager' && claim.phase === 'alert'
         ? claim.incidentKind === 'slot_capacity_wait'
-          ? "\n\nQueued agents are waiting for capacity, not stuck: do not restart them or cancel their subscriptions. Check this squad's own holders, and escalate only when the host budget or another squad's use needs an operator."
+          ? "\n\nQueued agents are waiting for capacity, not stuck: do not restart them or cancel their subscriptions. Ask this squad's own holders whether they still need their slot, first those that renewed several times, and escalate only when the host budget or another squad's use needs an operator."
           : '\n\nDiagnose this incident, attempt safe recovery or rerouting, and escalate only when credentials, approval, billing, or other external/operator action is required.'
         : ''
     const content = `${rendered.content}${managerInstruction}`

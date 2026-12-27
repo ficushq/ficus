@@ -2,6 +2,7 @@ import { entityReferenceHref, providerLabel, type InboxPushPresentation } from '
 import type { ProviderHealthKind } from '@ficus/shared/provider-health'
 import { SLOT_KEY_PATTERN } from '../slots/types'
 import { SANDBOX_OVERLOAD_STALE_MS } from './audience-policy'
+import { parseOverlongSlotWait, parseSlotHolders, slotLineLimitMs } from './slot-line'
 import type { FleetIncidentNotificationClaim } from './store'
 import { FOREGROUND_PROGRESS_WINDOW_MS, parseStalledWork } from './stalled-work'
 
@@ -15,6 +16,8 @@ export interface FleetIncidentNames {
     agents: ReadonlyMap<string, string>
     workStreams: ReadonlyMap<string, { number: number | null; title: string }>
   }
+  /** Agents of a slot alert by ID; absent when a reader may not see who holds the slots. */
+  slotAgents?: ReadonlyMap<string, string>
 }
 
 export interface FleetIncidentMessage {
@@ -118,6 +121,37 @@ function linkText(value: string): string {
   return short.replace(/[\\`*_[\]<>()~|!#]/g, '\\$&')
 }
 
+function agentLink(name: string, id: string): string {
+  return `[${linkText(name)} ${id.slice(0, 8)}](${entityReferenceHref('agent', id)})`
+}
+
+function utcMinute(date: Date): string {
+  return `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC`
+}
+
+/** Who of this squad holds the slots, since when and how often renewed, or only how many for readers who may not see it. */
+function slotHolderLines(details: Record<string, unknown>, names: FleetIncidentNames, now: Date): string[] {
+  const { holders, count } = parseSlotHolders(details)
+  if (!count) return []
+  const claims = (n: number) => (n === 1 ? '1 claim' : `${n} claims`)
+  const visible = names.slotAgents
+  if (!visible)
+    return [`Held by this squad: ${claims(count)}, not named because not every reader may see who holds them`]
+  const beyond = count - holders.length
+  return [
+    'Held by this squad:',
+    ...holders.map(({ agentId, since, renewals, poolKey }) => {
+      const name = visible.get(agentId)
+      return (
+        `- ${name ? agentLink(name, agentId) : 'An agent that can no longer be looked up'}: since ${utcMinute(since)} (${formatFleetDuration(now.getTime() - since.getTime())})` +
+        (renewals ? `, renewed ${renewals === 1 ? 'once' : `${renewals} times`}` : '') +
+        (poolKey && SLOT_KEY_PATTERN.test(poolKey) ? `, in \`${poolKey}\`` : '')
+      )
+    }),
+    ...(beyond > 0 ? [`- and ${claims(beyond)} more, held for less time`] : []),
+  ]
+}
+
 /** The agents and streams of a stall as linked lines, or only their number for readers who may not see them. */
 function stalledLines(details: Record<string, unknown>, names: FleetIncidentNames, now: Date): string[] {
   const { items, count, unlisted } = parseStalledWork(details)
@@ -143,12 +177,9 @@ function stalledLines(details: Record<string, unknown>, names: FleetIncidentName
     const streamLink = stream
       ? `[${stream.number ? `#${stream.number} ` : ''}${linkText(stream.title)}](${entityReferenceHref('ws', String(stream.number ?? item.workStreamId))})`
       : undefined
-    const agentLink = agent
-      ? `[${linkText(agent)} ${item.agentId!.slice(0, 8)}](${entityReferenceHref('agent', item.agentId!)})`
-      : undefined
-    const since = `${item.since.toISOString().slice(0, 16).replace('T', ' ')} UTC`
+    const agentRef = agent ? agentLink(agent, item.agentId!) : undefined
     return [
-      `- ${[agentLink, streamLink].filter(Boolean).join(' on ')}: no progress since ${since} (${formatFleetDuration(now.getTime() - item.since.getTime())})` +
+      `- ${[agentRef, streamLink].filter(Boolean).join(' on ')}: no progress since ${utcMinute(item.since)} (${formatFleetDuration(now.getTime() - item.since.getTime())})` +
         (item.toolName ? `, in a \`${item.toolName}\` call far past its time limit` : '') +
         (item.items ? `, ${item.items} work items` : ''),
     ]
@@ -185,7 +216,7 @@ export function renderFleetIncidentMessage(
   let cause = claim.causeSummary
   let remediation = claim.remediation
   const facts: string[] = []
-  let stuck: string[] = []
+  let listed: string[] = []
 
   if (claim.incidentKind === 'provider_unhealthy') {
     const problem = providerProblem(claim.causeCode, claim.provider)
@@ -227,21 +258,37 @@ export function renderFleetIncidentMessage(
         `Waiting: ${count === 1 ? '1 work item' : `${count} work items`}` +
           (oldest ? `, the oldest for ${formatFleetDuration(now.getTime() - oldest.getTime())}` : '')
       )
-    if (alert) stuck = stalledLines(details, names, now)
+    if (alert) listed = stalledLines(details, names, now)
   } else if (claim.incidentKind === 'slot_capacity_wait') {
     // "heavy-work slot", or plain "slot" if the stored key is not a valid pool key.
     const slot =
       typeof details.poolKey === 'string' && SLOT_KEY_PATTERN.test(details.poolKey) ? `${details.poolKey} slot` : 'slot'
-    const oldest = validDate(details.oldestQueuedAt)
-    const waited = oldest ? formatFleetDuration(now.getTime() - oldest.getTime()) : lasted
-    const queued = finiteNumber(details.queuedCount) ? details.queuedCount : undefined
-    const timeout = finiteNumber(details.claimTimeoutMs) ? formatFleetDuration(details.claimTimeoutMs) : undefined
-    if (alert) {
-      subject = capitalize(`${squad}: waiting ${waited} for ${slot}`)
+    const timeoutMs = finiteNumber(details.claimTimeoutMs) ? details.claimTimeoutMs : undefined
+    const stillSince = validDate(details.stillSince) ?? claim.incidentStartedAt
+    const overlong = parseOverlongSlotWait(details)
+    const still = timeoutMs === undefined || now.getTime() - stillSince.getTime() >= slotLineLimitMs(timeoutMs)
+    if (alert && overlong && !still) {
+      const waited = formatFleetDuration(now.getTime() - overlong.queuedAt.getTime())
+      subject = capitalize(`${squad}: one agent waiting ${waited} for ${slot}`)
+      headline = `The line for the ${slot} in ${squad} moves, but one agent has waited ${waited}. Its place when it joined (${overlong.place}) and the priority of other work explain at most ${formatFleetDuration(overlong.limitMs)}. Its work is waiting for capacity, not stalled.`
+      const name = names.slotAgents?.get(overlong.agentId)
+      if (name) facts.push(`Waiting: ${agentLink(name, overlong.agentId)}`)
+    } else if (alert) {
+      const stood = formatFleetDuration(now.getTime() - stillSince.getTime())
+      const queued = finiteNumber(details.queuedCount) ? details.queuedCount : undefined
+      subject = capitalize(`${squad}: no ${slot} granted for ${stood}`)
       headline =
-        `${queued === undefined ? 'Agents' : queued === 1 ? '1 agent' : `${queued} agents`} in ${squad} ${queued === 1 ? 'is' : 'are'} queued for the ${slot}; the oldest has waited ${waited}` +
-        (timeout ? `, longer than the pool's ${timeout} claim timeout.` : '.') +
+        `${queued === undefined ? 'Agents' : queued === 1 ? '1 agent' : `${queued} agents`} in ${squad} ${queued === 1 ? 'is' : 'are'} queued for the ${slot}, and none was granted one for ${stood}` +
+        (timeoutMs === undefined ? '.' : `, longer than the pool's ${formatFleetDuration(timeoutMs)} claim timeout.`) +
         ' Their work is waiting for capacity, not stalled.'
+    } else {
+      // The period ends some time after the line began to move, so say when that was.
+      const movingSince = validDate(details.movingSince) ?? claim.incidentResolvedAt ?? now
+      const waited = formatFleetDuration(movingSince.getTime() - claim.incidentStartedAt.getTime())
+      subject = capitalize(`${squad}: ${slot} line is moving again`)
+      headline = `The line for the ${slot} in ${squad} has been moving again since ${utcMinute(movingSince)}, after a wait of ${waited}.`
+    }
+    if (alert) {
       const host = finiteNumber(details.hostCapacity)
         ? `Host budget: ${finiteNumber(details.hostActiveCount) ? details.hostActiveCount : '?'} of ${details.hostCapacity} units in use` +
           (finiteNumber(details.hostHeldByOtherSquads) && details.hostHeldByOtherSquads > 0
@@ -251,9 +298,7 @@ export function renderFleetIncidentMessage(
       if (host) facts.push(host)
       else if (finiteNumber(details.capacity) && finiteNumber(details.activeCount))
         facts.push(`Pool: ${details.activeCount} of ${details.capacity} units held`)
-    } else {
-      subject = capitalize(`${squad}: ${slot} queue is moving again`)
-      headline = `The ${slot} queue in ${squad} is moving again after ${lasted}.`
+      listed = slotHolderLines(details, names, now)
     }
   } else if (claim.incidentKind === 'sandbox_overloaded') {
     const title = capitalize(sandboxScope(claim, names))
@@ -287,7 +332,7 @@ export function renderFleetIncidentMessage(
   return {
     subject,
     // Last, after a blank line, so the text that follows is not read as part of the list.
-    content: [headline, lines.join('\n'), ...(stuck.length ? [stuck.join('\n')] : [])].join('\n\n'),
+    content: [headline, lines.join('\n'), ...(listed.length ? [listed.join('\n')] : [])].join('\n\n'),
     push: {
       title: subject.slice(0, 120),
       body: headline.slice(0, 300),

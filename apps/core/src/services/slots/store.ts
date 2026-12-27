@@ -1314,7 +1314,7 @@ export async function renewSlot(
     const expiresAt = new Date(now.getTime() + pool.claimTimeoutMs)
     await tx
       .update(slotClaims)
-      .set({ expiresAt })
+      .set({ expiresAt, renewalCount: sql`${slotClaims.renewalCount} + 1` })
       .where(
         and(
           eq(slotClaims.id, claimId),
