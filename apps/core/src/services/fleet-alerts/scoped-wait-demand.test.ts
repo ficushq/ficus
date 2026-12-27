@@ -12,6 +12,7 @@ import {
   slotPools,
   slotWaiters,
   squads,
+  workflowBindings,
   workStreams,
   workStreamFlowRuns,
 } from '../../db/schema'
@@ -326,6 +327,175 @@ describe('route-scoped slot waiting and alternative participant clocks', () => {
     const result = await observe()
     expect(result.snapshot.count).toBe(0)
     expect(result.incidents).toEqual([])
+  })
+
+  describe('the assignment of the current attempt', () => {
+    /** Sent while the agent was in another turn, so it is not delivered yet. */
+    async function assign(minutes: number, row: Partial<typeof inbox.$inferInsert> = {}) {
+      const [message] = await db
+        .insert(inbox)
+        .values({
+          recipientType: 'agent',
+          recipientId: owner,
+          senderType: 'system',
+          content: 'Flow step: implement',
+          metadata: { source: 'workflow', workStreamId: streamId, attemptId: 1 },
+          idempotencyKey: `flow:${streamId}:1`,
+          createdAt: at(minutes),
+          ...row,
+        })
+        .returning()
+      return message!
+    }
+    const bind = () =>
+      db.insert(workflowBindings).values({
+        agentId: owner,
+        workStreamId: streamId,
+        participantId: 'worker',
+        bindingKey: 'worker',
+        agentSnapshot: {} as never,
+      })
+    const queue = async (minutes: number) =>
+      (
+        await db
+          .insert(slotWaiters)
+          .values({ poolId, ownerAgentId: owner, queuedAt: at(minutes) })
+          .returning()
+      )[0]!
+
+    test('the reported shape: unread behind a slot wait is no stall, and alerts with its real age after the grant', async () => {
+      // An old stream whose agent found the new assignment during a turn that names no attempt.
+      const old = { createdAt: at(-30 * 60) }
+      await db.update(workStreams).set(old).where(eq(workStreams.id, streamId))
+      await db.update(workStreamFlowRuns).set(old).where(eq(workStreamFlowRuns.workStreamId, streamId))
+      await assign(3)
+      await run(owner, 5, null)
+      const waiter = await queue(4.5)
+      for (const minutes of [34, 45, 300]) {
+        const waiting = await observe(at(minutes))
+        expect(waiting.snapshot.count).toBe(0)
+        expect(waiting.incidents).toEqual([])
+      }
+
+      await db
+        .update(slotWaiters)
+        .set({ status: 'granted', endedAt: at(300) })
+        .where(eq(slotWaiters.id, waiter.id))
+      expect((await observe(at(310))).notices).toEqual([])
+      // Nothing resumed the agent: now it is stuck, for 31 minutes and not for the age of the stream.
+      const stuck = await observe(at(331))
+      expect(stuck.notices.filter((row) => row.kind === 'alert')).toHaveLength(2)
+      expect(stuck.incidents[0]!.details).toEqual({
+        demandCount: 2,
+        oldestDemandAt: at(300).toISOString(),
+        stalledCount: 1,
+        stalled: [{ agentId: owner, workStreamId: streamId, since: at(300).toISOString(), items: 2 }],
+      })
+      expect(stuck.incidents[0]!.causeSummary).toContain('the oldest has waited 31m')
+    })
+
+    test('is held by a subscription of an earlier attempt too, which covers nothing once it is delivered', async () => {
+      await wait(99, streamId, 1)
+      const assignment = await assign(5)
+      expect((await observe()).snapshot.count).toBe(0)
+      await db
+        .update(inbox)
+        .set({ deliveredAt: at(6) })
+        .where(eq(inbox.id, assignment.id))
+      const result = await observe()
+      expect(result.snapshot.count).toBe(1)
+      expect(result.notices.filter((row) => row.kind === 'alert')).toHaveLength(2)
+    })
+
+    test.each([
+      ['a turn without an attempt', 0],
+      ['a turn of an ended attempt', 0],
+      ['a turn without an attempt of an agent the flow does not own', 1],
+      ['a turn of a parallel attempt', 1],
+      ['a turn of another stream', 1],
+      ['a turn before the assignment', 1],
+      ['no turn', 1],
+    ] as const)('read by the agent itself, then a slot wait from %s', async (origin, count) => {
+      await assign(3, { readAt: at(4) })
+      if (origin !== 'a turn without an attempt of an agent the flow does not own') await bind()
+      if (origin === 'a turn of a parallel attempt') {
+        const state = createWorkflowRun(definition)
+        state.attempts.push({ ...state.attempts[0]!, id: 2 })
+        await db
+          .update(workStreamFlowRuns)
+          .set({ state, attemptAgents: { '1': owner, '2': owner } })
+          .where(eq(workStreamFlowRuns.workStreamId, streamId))
+      }
+      if (origin === 'a turn of an ended attempt') await run(owner, 5, 99)
+      else if (origin === 'a turn of a parallel attempt') await run(owner, 5, 2)
+      else if (origin === 'a turn of another stream') await run(owner, 5, 1, crypto.randomUUID())
+      else if (origin === 'a turn before the assignment') await run(owner, 3, null)
+      else if (origin !== 'no turn') await run(owner, 5, null)
+      await queue(origin === 'a turn before the assignment' ? 2.5 : 4.5)
+      expect((await observe()).snapshot.count).toBe(count)
+    })
+  })
+
+  test('a stream that came back from being parked waits since its admission', async () => {
+    await run()
+    await db
+      .update(workStreams)
+      .set({ lastAdmittedAt: at(40) })
+      .where(eq(workStreams.id, streamId))
+    const result = await observe()
+    expect(result.snapshot.unservedSince).toEqual(at(40))
+    expect(result.notices).toEqual([])
+  })
+
+  test('a stream with two stuck attempts is one work item, and names both agents', async () => {
+    const state = createWorkflowRun(definition)
+    state.attempts.push({ ...state.attempts[0]!, id: 2 })
+    await db
+      .update(workStreamFlowRuns)
+      .set({ state, attemptAgents: { '1': owner, '2': sibling } })
+      .where(eq(workStreamFlowRuns.workStreamId, streamId))
+    await db
+      .update(workStreams)
+      .set({ agentIds: [owner, sibling] })
+      .where(eq(workStreams.id, streamId))
+    await run(owner, 5, 1)
+    await run(sibling, 3, 2)
+    const { snapshot } = await observe()
+    expect(snapshot).toMatchObject({ count: 1, unservedSince: at(3) })
+    expect(snapshot.stalled).toEqual([
+      { agentId: sibling, workStreamId: streamId, since: at(3) },
+      { agentId: owner, workStreamId: streamId, since: at(5) },
+    ])
+    expect(snapshot.unlisted).toBeUndefined()
+  })
+
+  test('every counted item is in the list or accounted for', async () => {
+    await run()
+    const mail = (recipientId: string, minutes: number) => ({
+      recipientType: 'agent' as const,
+      recipientId,
+      senderType: 'system' as const,
+      content: 'Independent control',
+      createdAt: at(minutes),
+    })
+    await db.insert(inbox).values([mail(owner, 5), mail(owner, 44), mail(sibling, 6), mail(sibling, 7)])
+    await db.insert(schedules).values({
+      scopeType: 'squad',
+      scopeId: squadId,
+      name: 'Reminder',
+      enabled: true,
+      schedule: { runAt: at(5).toISOString() },
+      action: { type: 'inbox_message', target: { type: 'agent', agentId: owner }, content: 'Reminder' },
+      nextTriggerAt: at(5),
+    })
+    expect((await observe()).snapshot).toMatchObject({
+      count: 6,
+      stalled: [
+        { agentId: owner, workStreamId: streamId, since: at(2), items: 2 },
+        { agentId: sibling, since: at(6), items: 2 },
+      ],
+      unlisted: { recent: 1, schedules: 1 },
+    })
   })
 
   test('subscribing cannot resolve an incident while independent overdue inbox work remains', async () => {

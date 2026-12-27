@@ -20,6 +20,7 @@ import {
 import type { DbHandle, OpenWaitInput, WorkStreamWaitRow } from './waits'
 import { completionDeliveryOwner } from '../integrations/outputs/routing-audience'
 import { pullRequestRestingStreamIds } from './pull-request-rest'
+import { attemptMessageKind } from '../workflows/flow-message'
 import { scopedWakeAllowsState, scopedWakeContext } from './scoped-wake'
 import {
   legacyAssignmentInboxScope,
@@ -347,14 +348,8 @@ export async function flowInboxTargets(store: DbHandle, messageIds: string[]) {
       delivery?: boolean
       deliveryVersion?: number
     } | null
-    if (
-      (metadata?.source === 'workflow' ||
-        metadata?.source === 'workflow-wait-resolution' ||
-        metadata?.source === 'work-stream-continuation' ||
-        metadata?.source === 'work-stream-stack') &&
-      metadata.workStreamId &&
-      metadata.attemptId
-    )
+    const kind = attemptMessageKind(metadata)
+    if (kind && metadata?.workStreamId && metadata.attemptId)
       targets.push({
         workStreamId: metadata.workStreamId,
         attemptId: metadata.attemptId,
@@ -363,27 +358,13 @@ export async function flowInboxTargets(store: DbHandle, messageIds: string[]) {
           metadata.source === 'work-stream-continuation' ||
           Boolean(metadata.recoveryId),
         ...(metadata.workStreamReadmission ? { readmission: true } : {}),
-        ...(metadata.source === 'workflow' ||
-        metadata.source === 'work-stream-continuation' ||
-        metadata.source === 'work-stream-stack' ||
-        metadata.source === 'workflow-wait-resolution'
-          ? {
-              automatic: {
-                receiptId: row.id,
-                deliveryVersion: metadata.deliveryVersion,
-                ...(metadata.source === 'work-stream-stack' ? { stepId: metadata.stepId ?? '' } : {}),
-                ...(metadata.source === 'workflow-wait-resolution'
-                  ? metadata.recoveryId
-                    ? { recovery: true as const }
-                    : { control: true as const }
-                  : metadata.source === 'work-stream-stack' &&
-                      metadata.event === 'dependency_merged' &&
-                      typeof metadata.deliveryVersion === 'number'
-                    ? { control: true as const }
-                    : {}),
-              },
-            }
-          : {}),
+        automatic: {
+          receiptId: row.id,
+          deliveryVersion: metadata.deliveryVersion,
+          ...(metadata.source === 'work-stream-stack' ? { stepId: metadata.stepId ?? '' } : {}),
+          ...(kind === 'recovery' ? { recovery: true as const } : {}),
+          ...(kind === 'control' ? { control: true as const } : {}),
+        },
         // A resolution sent to the delivery participant at completion-ready, whose attempt is completed.
         ...(metadata.source === 'workflow-wait-resolution' && metadata.delivery ? { delivery: true } : {}),
       })

@@ -54,7 +54,7 @@ describe('stalled work', () => {
         { agentId: crypto.randomUUID(), since: at(31) },
       ])
     ).toEqual([
-      { agentId: agentA, workStreamId: streamA, since: at(10), toolName: 'squad_bash' },
+      { agentId: agentA, workStreamId: streamA, since: at(10), toolName: 'squad_bash', items: 3 },
       { agentId: agentB, since: at(20) },
     ])
   })
@@ -73,11 +73,19 @@ describe('stalled work', () => {
     expect(parseStalledWork(stalledWorkDetails(many))).toEqual({
       items: many.slice(0, MAX_NAMED_STALLED_WORK),
       count: 8,
+      unlisted: { recent: 0, schedules: 0 },
+    })
+    const known = [{ agentId: agentA, since: at(1), items: 2 }]
+    expect(parseStalledWork(stalledWorkDetails(known, { recent: 3 }))).toEqual({
+      items: known,
+      count: 1,
+      unlisted: { recent: 3, schedules: 0 },
     })
     expect(stalledWorkDetails([])).toEqual({})
     expect(parseStalledWork({ stalled: [{ agentId: 'nope', since: at(1).toISOString() }, null, 'x'] })).toEqual({
       items: [],
       count: 0,
+      unlisted: { recent: 0, schedules: 0 },
     })
   })
 })

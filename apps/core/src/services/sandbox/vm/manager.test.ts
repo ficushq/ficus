@@ -5383,6 +5383,31 @@ describe('kept Bun runtime retains ordinary recovery', () => {
     })
   }
 
+  test('a keep-warm check of a listening box is not logged like a start', async () => {
+    const id = 'agent_kept_quiet'
+    const { h, initial } = await keptRuntimeFixture(id)
+    const manager = new VmSandboxManager(h.deps)
+    const { log } = console
+    const level = process.env.LOG_LEVEL
+    const lines: string[] = []
+    console.log = (...args: unknown[]) => void lines.push(args.map(String).join(' '))
+    process.env.LOG_LEVEL = 'info'
+    const reported = () => lines.filter((line) => line.includes(`Box ready: ${id}`)).length
+    try {
+      await manager.ensureSandbox(id, { ...agentOpts, boxLiveness: 'listening' })
+      expect(reported()).toBe(0)
+      await manager.ensureSandbox(id, agentOpts)
+      expect(reported()).toBe(1)
+      expect(h.ensureCalls).toHaveLength(1)
+    } finally {
+      console.log = log
+      if (level === undefined) delete process.env.LOG_LEVEL
+      else process.env.LOG_LEVEL = level
+      await manager.cleanup()
+      await initial.cleanup()
+    }
+  })
+
   test('checks the master and repairs a lost tunnel even with a cached old-runtime client', async () => {
     const id = 'agent_kept_lost_tunnel'
     const { h, initial, client } = await keptRuntimeFixture(id)

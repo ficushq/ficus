@@ -43,7 +43,7 @@ import {
   canRaiseFlowAttemptLimit,
   mayAttemptRaiseLimit,
 } from './attempt-limit'
-import { flowMessageStreamId, type FlowMessage } from './flow-message'
+import { attemptMessageKind, flowMessageStreamId, type FlowMessage } from './flow-message'
 import { flowMessage, workStreamBriefDigest } from './handoff-prompt'
 import {
   waitsForAttempt,
@@ -2181,28 +2181,51 @@ export async function deliverFlow(id: string) {
 
 /**
  * Whether this mail may be accepted by its recipient now. `ignoreParked` asks only whether it is still
- * current, leaving out the delivery rule for parked crews: for settling stale arrivals, where being
- * parked is a reason to wait, never a reason to drop.
+ * current, leaving out the rules that hold mail for a parked crew or an agent queued for a slot: for
+ * settling stale arrivals, where either is a reason to wait, never a reason to drop.
  */
 export async function isCurrentFlowMessage(
   message: FlowMessage,
   { ignoreParked = false }: { ignoreParked?: boolean } = {}
 ) {
-  if (!ignoreParked && (await heldForParkedCrew([message], db)).has(message)) return false
+  if (!ignoreParked && (await heldMessages([message], db)).has(message)) return false
   return isCurrentForItsSource(message, ignoreParked, db)
 }
 
 /**
  * The messages {@link isCurrentFlowMessage} accepts, in the same order, read through `store` only. The
- * rule for parked crews applies to all mail, and is the only one for ordinary mail, so it is read for
- * all recipients in one statement. The rules of the other sources are read message by message.
+ * rules that hold mail back are read for all recipients at once; for ordinary mail there is no other.
+ * The rules of the other sources are read message by message.
  */
 export async function currentFlowMessages<T extends FlowMessage>(messages: T[], store: DbHandle): Promise<T[]> {
-  const held = await heldForParkedCrew(messages, store)
+  const held = await heldMessages(messages, store)
   const current: T[] = []
   for (const message of messages)
     if (!held.has(message) && (await isCurrentForItsSource(message, false, store))) current.push(message)
   return current
+}
+
+/** Mail that is current but stays pending for now. */
+async function heldMessages(messages: FlowMessage[], store: DbHandle): Promise<Set<FlowMessage>> {
+  return new Set([...(await heldForParkedCrew(messages, store)), ...(await heldForSlotWait(messages, store))])
+}
+
+/**
+ * A message that starts or continues an attempt waits while its recipient is queued for a slot, as
+ * `lockFlowInboxDelivery` decides again at acceptance. Saying so here keeps it out of the batch, which
+ * would otherwise be refused whole, with the slot grant or other mail that may be delivered now.
+ */
+async function heldForSlotWait(messages: FlowMessage[], store: DbHandle): Promise<Set<FlowMessage>> {
+  const recipients = new Map<FlowMessage, string>()
+  for (const message of messages) {
+    const kind = attemptMessageKind(message.metadata)
+    const recipientId = z.uuid().safeParse(message.recipientId)
+    if (kind && kind !== 'control' && recipientId.success) recipients.set(message, recipientId.data.toLowerCase())
+  }
+  const { listActiveSlotWaits } = await import('../slots/active-waits')
+  const waits = await listActiveSlotWaits(store, [...new Set(recipients.values())])
+  const waiting = new Set(waits.map((wait) => wait.agentId))
+  return new Set([...recipients].filter(([, recipientId]) => waiting.has(recipientId)).map(([message]) => message))
 }
 
 /**
@@ -2311,10 +2334,6 @@ async function isCurrentForItsSource(message: FlowMessage, ignoreParked: boolean
     )
   }
   if (metadata?.source !== 'workflow') return true
-  if (metadata.workStreamReadmission && message.recipientId) {
-    const { listActiveSlotWaits } = await import('../slots/active-waits')
-    if ((await listActiveSlotWaits(store, [message.recipientId])).length) return false
-  }
   if (!workStreamId || typeof metadata.attemptId !== 'number') return false
   if ((await waitsForAttempt(store, workStreamId, metadata.attemptId)).length > 0) return false
   const run = await getFlow(workStreamId, store)

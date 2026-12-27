@@ -91,6 +91,7 @@
   other status (for example `parked`): bring it back to `ready`, or
   `DELETE /api/machines/:id` if it will not return, whose cascade removes the
   row. Never edit the row by hand.
+
 - **Archive sweeping.** Core-side archives are written as
   `<sandboxId>-<epochMillis>/private.tar.gz` — a per-archive directory named for
   its trailing epoch. The existing private-archive janitor
@@ -110,6 +111,14 @@ four independently-wrapped sub-steps — one step failing (e.g. a
 machine-health probe error) logs and does **not** skip the others — guarded
 against overlap by a re-entrancy flag (a tick already in flight skips a
 concurrent invocation rather than running two passes at once):
+
+The same tick ends with the keep-warm sweep: it ensures the boxes of every
+agent on an active work stream that had any member active in the last 30
+minutes (`work-stream-warmup.ts`), so a hand-off finds a warm box. For a box
+that is listening with current setup this starts nothing and wakes nothing, and
+has no connection to message delivery or execution pickup. Its `Box ready` line
+is logged at debug level for that reason; an info line means the ensure had to
+probe, start or repair something.
 
 1. **Idle reap.** Enumerate every box **from the database**
    (`listAllMachineBoxes` — a single query across all machines, not process
@@ -232,6 +241,5 @@ maintenance lease is active only that exact lease/token owner may set or clear i
 After expiry, token rotation, or SIGKILL, a replacement lease is validated against DB time
 and atomically adopts stale owner fences before continuing; an old runner cannot clear or
 settle the successor's fence. Ownerless legacy fences alone are cleared at process boot.
-
 
 [VM runtime overview](runtime.md)

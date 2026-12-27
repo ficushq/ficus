@@ -33,6 +33,28 @@ export type FlowMessage = { readonly [Field in (typeof FLOW_MESSAGE_FIELDS)[numb
 }
 
 /**
+ * What a message about one flow attempt does when it is accepted, or undefined for other mail. `work` (an
+ * assignment, a resume, a continuation, a stack notice) and `recovery` start or continue the attempt, so
+ * they wait while the agent is queued for a slot. `control` only tells it that something was decided.
+ */
+export function attemptMessageKind(
+  metadata: FlowMessageMetadata | null | undefined
+): 'work' | 'recovery' | 'control' | undefined {
+  if (!metadata?.workStreamId || !metadata.attemptId) return undefined
+  switch (metadata.source) {
+    case 'workflow':
+    case 'work-stream-continuation':
+      return 'work'
+    case 'work-stream-stack':
+      return metadata.event === 'dependency_merged' && typeof metadata.deliveryVersion === 'number' ? 'control' : 'work'
+    case 'workflow-wait-resolution':
+      return metadata.recoveryId ? 'recovery' : 'control'
+    default:
+      return undefined
+  }
+}
+
+/**
  * The work stream a message names, or null when the value is no ID. Postgres raises an error when an ID
  * column is compared with such a value, and inside a transaction that ends every other check in it too.
  */

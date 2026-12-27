@@ -682,11 +682,11 @@ describe('dead fleet reconciliation', () => {
       await reconcileAt(new Date(progressedAt.getTime() + WINDOW))
       expect((await notifications(incident!.id)).filter((row) => row.kind === 'alert')).toHaveLength(2)
       expect((await incidents())[0]!.startedAt).toEqual(progressedAt)
-      expect((await incidents())[0]!.details).toMatchObject({ oldestDemandAt: START.toISOString() })
+      expect((await incidents())[0]!.details).toMatchObject({ oldestDemandAt: progressedAt.toISOString() })
     }
   )
 
-  test('own progress moves a pending episode clock and preserves the original backlog age', async () => {
+  test('own progress moves a pending episode clock and the age of its work', async () => {
     await db.insert(workStreams).values({
       squadId,
       title: 'Pending episode progress',
@@ -714,7 +714,7 @@ describe('dead fleet reconciliation', () => {
     await reconcileAt(at(32 * 60_000))
     const next = (await incidents()).find((incident) => incident.id !== pending!.id)!
     expect(next.startedAt).toEqual(at(29.5 * 60_000))
-    expect(next.details).toMatchObject({ oldestDemandAt: START.toISOString() })
+    expect(next.details).toMatchObject({ oldestDemandAt: at(29.5 * 60_000).toISOString() })
     expect(await notifications(next.id)).toEqual([])
   })
 
@@ -1068,7 +1068,7 @@ describe('dead fleet reconciliation', () => {
     expect(pending).toMatchObject({ causeCode: 'demand-not-served' })
     // The cause of last resort states the OBSERVED stall (how much work, how
     // long) rather than reporting that some other probe was unavailable.
-    expect(pending.causeSummary).toMatch(/2 pending work items remain; oldest is \d+m old/)
+    expect(pending.causeSummary).toMatch(/2 pending work items remain; the oldest has waited \d+m\./)
 
     const olderId = crypto.randomUUID()
     const expectedId = crypto.randomUUID()
@@ -1284,13 +1284,13 @@ describe('dead fleet reconciliation', () => {
     expect((await notifications(second!.id)).map((row) => row.audience).sort()).toEqual(['human', 'manager'])
   })
 
-  test('reports backlog age without claiming that no other execution has started', async () => {
+  test('reports how long the work has waited without claiming that no other execution has started', async () => {
     const oldest = at(-4115 * 60_000)
     await db.insert(executions).values({ agentId, status: 'completed', startedAt: START, runStartedAt: START })
     await reconcileDeadFleet({ now: at(WINDOW), demand: demand(2, oldest) })
     const [incident] = await incidents()
     expect(incident.causeSummary).toBe(
-      '2 pending work items remain; oldest is 4145m old. No fresh execution progress serves this demand, and no open provider or sandbox incident explains the delay.'
+      '2 pending work items remain; the oldest has waited 4145m. No fresh execution progress serves this demand, and no open provider or sandbox incident explains the delay.'
     )
   })
 
@@ -1313,7 +1313,7 @@ describe('dead fleet reconciliation', () => {
     })
     // Demand also includes inbox messages, schedules, and work streams.
     expect(incident.causeSummary).toBe(
-      '1 pending work item remains; oldest is 30m old. No fresh execution progress serves this demand, and no open provider or sandbox incident explains the delay.'
+      '1 pending work item remains; the oldest has waited 30m. No fresh execution progress serves this demand, and no open provider or sandbox incident explains the delay.'
     )
     expect(incident.causeSummary).not.toMatch(/provider probe/)
     expect((await notifications(incident.id)).map((row) => row.audience).sort()).toEqual(['human', 'manager'])
