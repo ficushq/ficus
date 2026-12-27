@@ -268,16 +268,19 @@ describe('box unit commands on the host (executed)', () => {
   })
 
   it('user mode repeats a restart as a start once systemd took up the first one', async () => {
-    const now = Math.round(Number((await Bun.file('/proc/uptime').text()).split(' ')[0]) * 1e6)
+    // As systemd prints it with --timestamp=us+utc.
+    const at = (offsetMs: number) =>
+      new Date(Date.now() + offsetMs).toISOString().replace('T', ' ').replace('Z', '456 UTC')
     for (const [job, startedAt, verb] of [
-      ['77', 0, 'start'], // still running
-      ['0', now + 60e6, 'start'], // finished since
-      ['', now - 60e6, 'restart'], // never arrived
+      ['77', '', 'start'], // still running
+      ['0', at(60_000), 'start'], // finished since
+      ['', at(-60_000), 'restart'], // never arrived
+      ['', '', 'restart'], // and the unit never ran
     ] as const) {
       const result = await runMisbehaving(
         '[ "$n" -gt 1 ] || kill -KILL $$; echo "$2 $3"',
         '',
-        `case "$*" in *" Job "*) echo ${job} ;; *) echo ${startedAt} ;; esac; exit 0`
+        `case "$*" in *" Job "*) echo ${job} ;; *) echo '${startedAt}' ;; esac; exit 0`
       )
       expect([result.exitCode, result.stdout]).toEqual([0, `${verb} ficus-sandbox-server.service\n`])
     }

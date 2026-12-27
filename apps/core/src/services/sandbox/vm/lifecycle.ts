@@ -147,6 +147,7 @@ export async function runVmSandboxLifecycleTick(deps: VmLifecycleTickDeps): Prom
   let boxes: MachineBox[] | null = null
   try {
     boxes = await deps.listAllMachineBoxes()
+    boxTasks.keepOnly(new Set(boxes.map((box) => box.sandboxId)))
   } catch (err) {
     deps.log.warn('vm-sandbox-lifecycle: listing boxes failed:', err)
   }

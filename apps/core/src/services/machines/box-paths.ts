@@ -178,12 +178,12 @@ export function boxUnitControl(input: { sandboxId: string; unixUser: string }): 
 export const BOX_USER_SYSTEMCTL_SCRIPT = `u=$1; t=\${2:-120}; shift 2; uid=$(id -u -- "$u") || exit 1
 [ "$t" -ge 1 ] || { echo "box $u: systemctl --user $*: no time was left for this call" >&2; exit 124; }
 s=$(date +%s); m=$(((t + 1) / 2)); again=1
-read -r b _ </proc/uptime; b=\${b%.*}\${b#*.}
+b=$(date +%s%6N)
 left() { l=$((s + m - $(date +%s))); [ "$l" -ge 1 ] || l=1; }
 user() { left; timeout -k 1s "\${l}s" runuser -u "$u" -- env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user "$@"; }
 taken_up() {
-job=$(user show -p Job --value "$1") && at=$(user show -p InactiveExitTimestampMonotonic --value "$1") || return 2
-case $job in ''|0) [ "$((\${at:-0} / 10000))" -ge "$b" ] ;; esac
+job=$(user show -p Job --value "$1") && at=$(user show --timestamp=us+utc -p InactiveExitTimestamp --value "$1") || return 2
+case $job in ''|0) at=$(date -d "\${at:-@0}" +%s%6N 2>/dev/null) || at=0; [ "$at" -ge "$b" ] ;; esac
 }
 while :; do
 rc=0; left; timeout -k 1s "\${l}s" systemctl start "user@$uid.service" || rc=$?

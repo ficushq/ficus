@@ -4024,7 +4024,7 @@ export const vmBoxProvisionAttempts = pgTable(
     id: bigint('id', { mode: 'number' }).primaryKey().generatedAlwaysAsIdentity(),
     sandboxId: text('sandbox_id').notNull(),
     status: text('status').notNull().default('running'),
-    failureClass: text('failure_class'), // provision | abandoned | placement[:startup code] | retry:<startup code>
+    failureClass: text('failure_class'), // provision | abandoned | placement[:startup code] | retry:<startup code> | setup:<startup code>
     /** Allowlisted host identity/reason only; never remote output or configuration. */
     capacityFailure: jsonb('capacity_failure').$type<{
       machineId?: string

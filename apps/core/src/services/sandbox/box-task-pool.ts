@@ -58,6 +58,11 @@ export class BoxTaskPool {
       await this.changed.promise
   }
 
+  /** Forget which boxes were slow, except for the ones that still exist. */
+  keepOnly(sandboxIds: ReadonlySet<string>): void {
+    for (const sandboxId of this.wasSlow) if (!sandboxIds.has(sandboxId)) this.wasSlow.delete(sandboxId)
+  }
+
   /** Start nothing more, and give what is running `graceMs` to finish. */
   async stop(graceMs = 20_000): Promise<void> {
     this.stopped = true

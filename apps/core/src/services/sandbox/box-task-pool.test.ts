@@ -72,6 +72,12 @@ describe('BoxTaskPool', () => {
     await pool.run('stop', boxes, id, task)
     expect(seen[0]).toBe('ok')
     release.resolve()
+    await Bun.sleep(1)
+    // A box that is gone is forgotten; if it returns, it starts like any other.
+    pool.keepOnly(new Set(['ok']))
+    seen.length = 0
+    await pool.run('stop', ['s1', 'ok'], id, async (box) => void seen.push(box))
+    expect(seen).toEqual(['s1', 'ok'])
     await pool.stop()
   })
 

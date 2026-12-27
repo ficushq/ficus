@@ -82,12 +82,15 @@ export function provisionBackoffMs(failureCount: number): number {
   return Math.min(30_000 * 2 ** Math.min(Math.max(0, failureCount - 1), 5), 15 * 60_000)
 }
 
-/** What a {@link VmPostProvisionSetupError} without a more specific cause is stored as. */
-const SETUP_FAILURE_CLASS = 'retry:sandbox_readiness_pending'
+/** Every {@link VmPostProvisionSetupError} is stored as `setup:<startup code>`, so
+ * that repeated ones are recognized whatever caused them. */
+const SETUP_FAILURE_PREFIX = 'setup:'
 
 /** Physical provisioning succeeded, but setup must be retried under its own
  * durable invocation fence. Never turn this into a terminal physical failure. */
 export class VmPostProvisionSetupError extends Error {
+  /** The end of the cooldown, once the failure is recorded (see startup-retry.ts). */
+  setupRetryAt?: Date
   constructor(cause: unknown) {
     super(cause instanceof Error ? cause.message : 'Sandbox post-provision setup did not complete', { cause })
     this.name = 'VmPostProvisionSetupError'
@@ -97,6 +100,8 @@ export class VmPostProvisionSetupError extends Error {
 /** Sanitized shared failure: remote stderr and configuration stay in the owner
  * log/error, never in this table or the follower's public error. */
 export class VmProvisionFailedError extends Error {
+  /** Like {@link VmPostProvisionSetupError.setupRetryAt}, for a replayed setup failure. */
+  setupRetryAt?: Date
   constructor(
     readonly sandboxId: string,
     readonly attemptId: number,
@@ -166,7 +171,14 @@ function sharedFailure(row: Attempt): never {
   }
   // Only the allowlisted structured startup code survives; never raw names,
   // messages or stderr. This preserves existing DB/machine/busy-port retries.
-  throw new VmProvisionFailedError(row.sandboxId, row.id, row.retryAt, startupRetryCode(cause) ? cause : undefined)
+  const failure = new VmProvisionFailedError(
+    row.sandboxId,
+    row.id,
+    row.retryAt,
+    startupRetryCode(cause) ? cause : undefined
+  )
+  if (row.failureClass?.startsWith(SETUP_FAILURE_PREFIX) && row.retryAt) failure.setupRetryAt = row.retryAt
+  throw failure
 }
 
 /**
@@ -292,7 +304,8 @@ export async function coalesceVmProvision<T>(
         const capacityWait = retryCode === 'machine_capacity'
         // A first setup failure is retried at once. One that repeats waits longer
         // each time, like a physical failure, without inheriting its count.
-        const repeatedSetup = setup && (await lastFailureBesidesCapacity(current)) === SETUP_FAILURE_CLASS
+        const repeatedSetup =
+          setup && (await lastFailureBesidesCapacity(current))?.startsWith(SETUP_FAILURE_PREFIX) === true
         // Stop proof has not started physical provisioning; do not inherit an
         // old physical failure streak that would outlive its execution budget.
         const failureCount = capacityWait
@@ -302,6 +315,9 @@ export async function coalesceVmProvision<T>(
             : retryCode === 'box_stop_unverified'
               ? 1
               : current!.failureCount + 1
+        const retryAt = placement
+          ? null
+          : new Date(Date.now() + (failureCount === 0 || capacityWait ? 0 : provisionBackoffMs(failureCount)))
         assertOwned?.()
         await db
           .update(attempts)
@@ -309,19 +325,21 @@ export async function coalesceVmProvision<T>(
             status: 'failed',
             failureClass: capacityWait
               ? 'capacity:machine_capacity'
-              : placement
-                ? `placement${retryCode ? `:${retryCode}` : ''}`
-                : retryCode
-                  ? `retry:${retryCode}`
-                  : 'provision',
+              : setup
+                ? `${SETUP_FAILURE_PREFIX}${retryCode ?? 'sandbox_readiness_pending'}`
+                : placement
+                  ? `placement${retryCode ? `:${retryCode}` : ''}`
+                  : retryCode
+                    ? `retry:${retryCode}`
+                    : 'provision',
             failureCount,
             capacityFailure: capacityWait ? capacityRefusalDetails(error) : null,
-            retryAt: placement
-              ? null
-              : new Date(Date.now() + (failureCount === 0 || capacityWait ? 0 : provisionBackoffMs(failureCount))),
+            retryAt,
             completedAt: new Date(),
           })
           .where(and(eq(attempts.id, current!.id), eq(attempts.status, 'running')))
+        // The turn that ran this setup waits the cooldown out like the others.
+        if (setup && !capacityWait && retryAt) error.setupRetryAt = retryAt
         throw error
       } finally {
         lifecycle.release(current!.id)

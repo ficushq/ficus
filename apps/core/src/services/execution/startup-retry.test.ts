@@ -1,5 +1,5 @@
 import { HostCapacityUnavailableError } from '../machines/host-capacity-store'
-import { VmProvisionFailedError, coalesceVmProvision } from '../sandbox/vm/provision-flight'
+import { VmPostProvisionSetupError, VmProvisionFailedError, coalesceVmProvision } from '../sandbox/vm/provision-flight'
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import { eq, sql } from 'drizzle-orm'
 import { db } from '../../db'
@@ -818,6 +818,30 @@ describe('durable startup retry', () => {
     } finally {
       runner.mockRestore()
       await db.delete(recoveryEpisodes).where(eq(recoveryEpisodes.agentId, agent.id))
+    }
+  })
+
+  it('retries a repeated setup failure after its cooldown, not inside it', async () => {
+    for (const name of ['SandboxReadinessPendingError', 'BoxBashBusyError']) {
+      const retryAt = new Date(Date.now() + 120_000)
+      const failure = new VmPostProvisionSetupError(Object.assign(new Error('synthetic'), { name }))
+      failure.setupRetryAt = retryAt
+      const runner = spyOn(runners, 'createRunner').mockImplementation(async () => {
+        throw attachAdmissionEffectPhase(failure, 'sandbox-ensure')
+      })
+      try {
+        const { id } = await agent.queueExecution({ message: 'Keep this request' })
+        const execution = await Execution.mustFind(id)
+        expect(await execution.start()).toBe(true)
+        await execution.run()
+        const requeued = await Execution.mustFind(id)
+        expect(requeued.status).toBe('queued')
+        expect(requeued.startupRetryCount).toBe(1)
+        expect(requeued.startupRetryAt!.getTime()).toBeGreaterThan(retryAt.getTime())
+        await requeued.stop()
+      } finally {
+        runner.mockRestore()
+      }
     }
   })
 

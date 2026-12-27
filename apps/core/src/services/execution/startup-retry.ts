@@ -266,6 +266,26 @@ export function sshTimeoutRetryDelayMs(error: unknown, retryIndex: number, now =
   return Math.max(scheduled, provisionBackoffRetryDelayMs(error, now) ?? 0)
 }
 
+/**
+ * The scheduled delay, or longer while the box's setup is in the cooldown after a
+ * repeated setup failure: a retry inside it would only replay that failure and
+ * spend one of the few retries on it.
+ */
+export function setupCooldownRetryDelayMs(error: unknown, scheduled: number, now = Date.now()): number {
+  const seen = new Set<object>()
+  while (error instanceof Error && !seen.has(error)) {
+    const retryAt = (error as Error & { setupRetryAt?: unknown }).setupRetryAt
+    if (retryAt instanceof Date && retryAt.getTime() > now)
+      return Math.max(
+        scheduled,
+        Math.min(PROVISION_BACKOFF_MAX_WAIT_MS, retryAt.getTime() - now + PROVISION_BACKOFF_SLACK_MS)
+      )
+    seen.add(error)
+    error = error.cause
+  }
+  return scheduled
+}
+
 /** The first error in the cause chain with this name, if any. */
 export function findInCauseChain(error: unknown, name: string): Error | null {
   const seen = new Set<object>()

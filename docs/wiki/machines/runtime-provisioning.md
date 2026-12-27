@@ -335,7 +335,9 @@ retains its diagnostic error. Post-physical setup failures carry a
 `VmPostProvisionSetupError` with the original diagnostic cause: allowlisted causes
 keep their startup code; other setup errors become `sandbox_readiness_pending`.
 The first one resets the physical failure count and has no cooldown. Setup failures in
-a row are counted and back off like physical ones, from 30 seconds. Recovery
+a row are counted, whatever caused each of them (they are stored as `setup:<code>`), and
+back off like physical ones, from 30 seconds. A waiting turn is retried after that
+cooldown, not inside it. Recovery
 still passes through durable invocation reconciliation; an unknown remote Bash
 outcome is never permission to blindly repeat it. Shared failures preserve the allowlisted
 startup

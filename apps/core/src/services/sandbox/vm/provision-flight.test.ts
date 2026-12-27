@@ -13,7 +13,7 @@ import { db } from '../../../db'
 import { vmBoxProvisionAttempts as attempts } from '../../../db/schema'
 import { desc, and, eq, sql } from 'drizzle-orm'
 import { MachineNotReadyError } from '../../machines/queries'
-import { startupRetryCode } from '../../execution/startup-retry'
+import { setupCooldownRetryDelayMs, startupRetryCode } from '../../execution/startup-retry'
 
 for (const failure of [false, true]) {
   test(`concurrent physical ensures share one ${failure ? 'failed' : 'successful'} provision result`, async () => {
@@ -567,7 +567,7 @@ test('setup failure preserves retry semantics without inherited physical cooldow
   expect(startupRetryCode(error)).toBe('sandbox_readiness_pending')
   const rows = await db.select().from(attempts).where(eq(attempts.sandboxId, id)).orderBy(attempts.id)
   const row = rows.at(-1)!
-  expect(row.failureClass).toBe('retry:sandbox_readiness_pending')
+  expect(row.failureClass).toBe('setup:sandbox_readiness_pending')
   expect(row.failureCount).toBe(0)
   expect(row.retryAt!.getTime()).toBeLessThanOrEqual(Date.now())
   expect(
@@ -629,6 +629,59 @@ test('a setup that keeps failing waits longer each time, also after a capacity w
     { count: 3, delay: 120 },
   ])
 })
+
+for (const [name, causes, codes] of [
+  ['the same specific cause', ['busy', 'busy', 'busy'], ['box_bash_busy', 'box_bash_busy', 'box_bash_busy']],
+  [
+    'alternating causes',
+    ['generic', 'busy', 'database', 'machine'],
+    ['sandbox_readiness_pending', 'box_bash_busy', '57P01', 'machine_unreachable'],
+  ],
+] as const) {
+  test(`repeated setup failures back off with ${name}, and every waiting turn learns the cooldown`, async () => {
+    const id = randomUUID()
+    const cause = {
+      generic: () => new Error('synthetic asset failure'),
+      busy: () => Object.assign(new Error('synthetic'), { name: 'BoxBashBusyError' }),
+      database: () => Object.assign(new Error('synthetic'), { code: '57P01' }),
+      machine: () => new MachineNotReadyError('synthetic', 'unreachable'),
+    }
+    for (const [index, kind] of causes.entries()) {
+      const failure = new VmPostProvisionSetupError(cause[kind]())
+      const fail = async () => {
+        throw failure
+      }
+      await expect(coalesceVmProvision(id, fail, async () => '')).rejects.toBe(failure)
+      const [row] = await db
+        .select()
+        .from(attempts)
+        .where(eq(attempts.sandboxId, id))
+        .orderBy(desc(attempts.id))
+        .limit(1)
+      expect(row).toMatchObject({ failureClass: `setup:${codes[index]}`, failureCount: index })
+      expect(startupRetryCode(failure)).toBe(codes[index]!)
+      if (index > 0) {
+        const cooldown = 30_000 * 2 ** (index - 1)
+        const replay = await coalesceVmProvision(
+          id,
+          async () => 'must not run',
+          async () => ''
+        ).catch((error) => error)
+        expect(startupRetryCode(replay)).toBe(codes[index]!)
+        // Both the turn that ran the setup and one that only met its failure.
+        for (const error of [failure, replay]) {
+          const delay = setupCooldownRetryDelayMs(error, 5_000)
+          expect(delay).toBeGreaterThan(cooldown - 5_000)
+          expect(delay).toBeLessThanOrEqual(cooldown + 1_000)
+        }
+      } else expect(setupCooldownRetryDelayMs(failure, 5_000)).toBe(5_000)
+      await db
+        .update(attempts)
+        .set({ retryAt: new Date(0) })
+        .where(eq(attempts.id, row!.id))
+    }
+  })
+}
 
 test('interrupted replay before expiry is retryable rather than a cause-less terminal error', async () => {
   const id = randomUUID()
