@@ -1,6 +1,6 @@
 import type { StreamEventCollector } from '../streaming/events'
 import type { StreamBuffer } from '../streaming/buffer'
-import type { ToolAbortOutcome } from '../../tools/tool-call-tracker'
+import type { RunActivity, ToolAbortOutcome } from '../../tools/tool-call-tracker'
 import { streamManager } from '../streaming/buffer'
 import { AgentSession } from '../../entities/AgentSession'
 import {
@@ -31,6 +31,8 @@ export interface ActiveSession {
   applyModel?: (priorityList: string) => Promise<{ switched: boolean; selected: string; previous?: string }>
   /** Stop the running tool calls, or report that none is running. */
   abortTools?: () => ToolAbortOutcome
+  /** What the run is doing right now, for the squad stall check. */
+  activity?: () => RunActivity
   /** Finish a stop this session did not answer to, with the notices its settlement would have given. */
   stopStuckSession?: () => Promise<void>
 }
@@ -139,6 +141,15 @@ export function isSessionReserved(agentId: string, executionId?: string): boolea
 
 export function listActiveSessions(): Array<[string, ActiveSession]> {
   return [...activeSessions.entries()]
+}
+
+/** What every run of this worker is doing right now, by execution ID. */
+export function listRunActivity(): Map<string, RunActivity> {
+  return new Map(
+    [...activeSessions.values()].flatMap(({ executionId, activity }) =>
+      activity ? [[executionId, activity()] as const] : []
+    )
+  )
 }
 
 export function registerSession(agentId: string, session: ActiveSession): void {
