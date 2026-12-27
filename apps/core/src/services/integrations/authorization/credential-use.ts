@@ -48,7 +48,11 @@ export async function findTokenHolder<T extends CredentialHolder>(
 export function isSameInstallation(left: InstallationIds | null, right: InstallationIds | null): boolean {
   if (!left || !right) return false
   const keys = Object.keys(left)
-  return keys.length > 0 && keys.length === Object.keys(right).length && keys.every((key) => left[key] === right[key])
+  return (
+    keys.length > 0 &&
+    keys.length === Object.keys(right).length &&
+    keys.every((key) => left[key] !== undefined && left[key] === right[key])
+  )
 }
 
 /**

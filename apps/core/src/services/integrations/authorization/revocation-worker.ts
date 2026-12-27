@@ -286,6 +286,7 @@ type GrantUse =
   | { kind: 'waiting'; code: WaitingRevocationCode; connection: CredentialHolder }
   | { kind: 'already_invalid' }
   | { kind: 'unchecked'; code: string }
+  | { kind: 'lease_lost' }
 
 export interface IntegrationRevocationDependencies {
   repository: IntegrationRevocationRepository
@@ -370,6 +371,8 @@ export class IntegrationRevocationWorker {
             return this.#finish(job, 'invalid_auth')
           case 'unchecked':
             return this.#retry(job, use.code)
+          case 'lease_lost':
+            return true
           case 'unused':
             return this.#revoke(job, credential, plugin, adapter)
         }
@@ -400,6 +403,8 @@ export class IntegrationRevocationWorker {
           return { kind: 'waiting', code: 'installation_unknown', connection }
         // Ask the provider whose token this is: a grant can be retired before Ficus learned that.
         const validation = await validate({ configuration, credential })
+        // Each answer can take seconds. Keep the job, or leave it to the worker that owns it now.
+        if (!(await this.#dependencies.repository.renew(job))) return { kind: 'lease_lost' }
         if (validation.ok) return { kind: 'waiting', code: 'installation_in_use', connection }
         if (validation.code === 'workspace_identity_mismatch') continue
         if (validation.code !== 'invalid_auth') return { kind: 'unchecked', code: safeCode(validation.code) }

@@ -20,7 +20,8 @@ const bundle = (accessToken: string, changes: { refreshToken?: string; expiresAt
 
 interface HarnessOptions {
   lastErrorCode?: string
-  renewed?: boolean
+  /** How many times the job's lease can be renewed; without a limit by default. */
+  renewals?: number
   /** The retired grant. */
   grant?: string
   /** Live connections, with what each one stores. */
@@ -47,6 +48,7 @@ function createHarness(error?: Error, options: HarnessOptions = {}) {
   const failed: Array<{ code: string; attempts: number }> = []
   const delays: number[] = []
   const leased: string[] = []
+  let renewals = 0
   const live = (options.live ?? []).map((entry) => ({
     ...entry,
     ref: entry.ref ?? `live:${entry.id}`,
@@ -62,7 +64,7 @@ function createHarness(error?: Error, options: HarnessOptions = {}) {
       claimed = true
       return job
     },
-    renew: async () => options.renewed ?? true,
+    renew: async () => ++renewals <= (options.renewals ?? Infinity),
     complete: async (claimed) => {
       completed.push(claimed.id)
       cleanup.push(claimed.credentialRef)
@@ -497,10 +499,22 @@ describe('a retired grant and the live connections of its provider', () => {
   })
 
   test('a job whose lease ran out while it waited is left to its next owner', async () => {
-    const h = createHarness(undefined, { renewed: false })
+    const h = createHarness(undefined, { renewals: 0 })
     expect(await h.worker.runOnce()).toBe(true)
     expect(h.revokeCalls).toEqual([])
     expect(h.completed).toEqual([])
     expect(h.failed).toEqual([])
+  })
+  test('the lease is renewed after each provider answer, and nothing is revoked once it is lost', async () => {
+    const live = ['a', 'b'].map((id) => ({ id, stored: bundle(id) }))
+    const kept = createHarness(undefined, { live, validate: other, renewals: 3 })
+    await kept.worker.runOnce()
+    expect(kept.revokeCalls).toHaveLength(1)
+
+    const lost = createHarness(undefined, { live, validate: other, renewals: 2 })
+    expect(await lost.worker.runOnce()).toBe(true)
+    expect(lost.revokeCalls).toEqual([])
+    expect(lost.completed).toEqual([])
+    expect(lost.failed).toEqual([])
   })
 })
