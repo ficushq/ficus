@@ -12,7 +12,6 @@ import {
   linearAgentSessions,
   webhookEvents,
 } from '../../../db'
-import { ensureQueryIndex } from '../../../test-utils/message-query-indexes'
 import { storeWebhookEvent } from '../../webhooks/store'
 import { PlatformRequestError, type platformRequest } from '../../platform/instance-client'
 import { getSecretStore } from '../../secrets'
@@ -72,8 +71,6 @@ function relayDelivery(fixture: Fixture, payload: Record<string, unknown>, deliv
 
 beforeAll(async () => {
   await getSecretStore().initialize()
-  // Schema push skips partial indexes; delivery deduplication needs the migration's unique index.
-  await ensureQueryIndex('uq_webhook_events_provider_delivery')
 })
 afterEach(async () => {
   globalThis.fetch = originalFetch

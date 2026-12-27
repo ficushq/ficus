@@ -12,7 +12,6 @@ import {
   setInferenceUsageSinkForTest,
 } from './record'
 import type { InferenceUsageEvent } from './types'
-import { ensureInferenceUsageDedupeIndex } from './test-indexes'
 
 const sonnet = {
   id: 'claude-sonnet-4-5',
@@ -129,7 +128,6 @@ describe('recordInferenceUsage', () => {
   })
 
   test('a dedupe key is written at most once', async () => {
-    await ensureInferenceUsageDedupeIndex()
     const dedupeKey = `test:${crypto.randomUUID()}`
     const row = buildInferenceUsageRow({ feature: 'agent-turn', tokens: { input: 1 }, dedupeKey }, deps)
     expect(await insertInferenceUsageRows([row])).toBe(1)

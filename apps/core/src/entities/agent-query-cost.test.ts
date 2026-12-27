@@ -7,7 +7,11 @@ import { withShadowTables } from '../test-utils/query-plans'
 
 const squadIds: string[] = []
 afterEach(async () => {
-  for (const squadId of squadIds.splice(0)) await db.delete(squads).where(eq(squads.id, squadId))
+  for (const squadId of squadIds.splice(0)) {
+    // Deleting the squad alone leaves its agents behind without one.
+    await db.delete(agents).where(eq(agents.squadId, squadId))
+    await db.delete(squads).where(eq(squads.id, squadId))
+  }
 })
 
 test('top-level live and addressable lists stay selective with historical agents, including generic plans', async () => {
@@ -20,13 +24,16 @@ test('top-level live and addressable lists stay selective with historical agents
     .insert(agents)
     .values({ squadId: squad.id, agentTypeId: 'engineer', status: 'terminated' })
     .returning()
-  await db.execute(sql`INSERT INTO agents(squad_id,agent_type_id,status,parent_agent_id,metadata,created_at)
-    SELECT ${squad.id}::uuid,'engineer',
-      CASE WHEN n<=40 THEN 'idle' WHEN n<=60 THEN 'dormant' ELSE 'terminated' END::agent_status,
-      CASE WHEN n>4000 THEN ${parent.id}::uuid END,
-      jsonb_build_object('test',repeat(md5(n::text),30)),
-      '2026-01-01'::timestamp + n * interval '1 second'
-    FROM generate_series(1,12000) n`)
+  // The first 60 agents are live or dormant, the rest terminated; most of a long history has a parent.
+  const seed = (table: string, count: number, parented: number) =>
+    sql`INSERT INTO ${sql.raw(table)}(squad_id,agent_type_id,status,parent_agent_id,metadata,created_at)
+      SELECT ${squad.id}::uuid,'engineer',
+        CASE WHEN n<=40 THEN 'idle' WHEN n<=60 THEN 'dormant' ELSE 'terminated' END::agent_status,
+        CASE WHEN n>${parented}::int THEN ${parent.id}::uuid END,
+        jsonb_build_object('test',repeat(md5(n::text),30)),
+        '2026-01-01'::timestamp + n * interval '1 second'
+      FROM generate_series(1,${count}::int) n`
+  await db.execute(seed('public.agents', 120, 90))
   const live = await listAgentRows({ squadId: squad.id, topLevelOnly: true, live: true })
   const addressable = await listAgentRows({ squadId: squad.id, topLevelOnly: true, addressable: true })
   expect(live).toHaveLength(40)
@@ -36,9 +43,10 @@ test('top-level live and addressable lists stay selective with historical agents
     addressable.map((row) => row.createdAt.getTime()).sort((a, b) => a - b)
   )
   // Plans over a copy that holds this squad alone: agents that earlier tests left behind change what
-  // the planner expects of the shared table.
+  // the planner expects of the shared table. The long history is only here, because deleting thousands
+  // of agents from the shared table takes seconds.
   await withShadowTables([agents], async (session) => {
-    await session.execute(sql`INSERT INTO pg_temp.agents SELECT * FROM public.agents WHERE squad_id=${squad.id}::uuid`)
+    await session.execute(seed('pg_temp.agents', 12000, 4000))
     await session.execute(sql`ANALYZE pg_temp.agents`)
     for (const mode of ['force_custom_plan', 'force_generic_plan']) {
       for (const filter of [{ live: true }, { addressable: true }]) {

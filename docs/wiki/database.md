@@ -252,10 +252,10 @@ Use `getPostgresError` from `apps/core/src/db/errors.ts` instead of top-level
 It inspects a bounded, cycle-safe cause chain and returns only the code and
 optional constraint name. `hasErrorCode` supports allowlisted transport codes.
 
-The disposable test database is push-built, not migration-built. Kit can omit
-indexes (including `uq_agent_scope` on both Kit 0.30.6 and 0.31.10). Tests of a
-migration-defined uniqueness fence must establish that exact index explicitly;
-a passing application-side duplicate precheck is not a database race regression.
+The disposable test database is push-built, not migration-built, but it has the
+indexes and constraints of a migrated one (see [Testing](#testing)). So a test can
+rely on a uniqueness fence or an index without creating it. A passing
+application-side duplicate precheck is not a database race regression.
 
 ## Schema
 
@@ -399,9 +399,14 @@ never probe Docker or require a test database. Setup handles:
 
 1. **Port allocation** — finds a free port (never uses `5432` to avoid hitting a production database).
 2. **Container management** — starts a uniquely-named Docker container per worktree (name derived from directory hash).
-3. **Schema push** — runs `drizzle-kit push` against the test database before the requesting DB-backed module executes.
+3. **Schema push** — runs `drizzle-kit push` against the test database before the requesting DB-backed module executes. It first drops `pg_stat_statements`, which the image installs: push cannot drop that extension's views and would stop there, before it creates any index or foreign key, with exit code 0. A push that stops at a failing statement fails the run, and so does a missing table, column, index or constraint.
 4. **CI support** — if a `DATABASE_URL` pointing to a `ficus_test` database is already set (e.g., GitHub Actions service container), it uses that instead of spinning up Docker.
 5. **No-Docker fallback** — for a direct local `bun test`, if the container cannot be started (Docker stopped or broken), lazy setup prints why and continues: database-free test files run normally, and every database use fails immediately with `Core test database unavailable (...)`. CI and the package runner (`bun run --filter core test`, or `bun run test <file...>` from `apps/core` for a focused run; both set `FICUS_TEST_REQUIRE_DB=1`) still exit on an unavailable database.
+
+`db/test-schema-parity.test.ts` migrates an empty database and fails when its indexes or constraints
+differ from those of the test database. If it fails, make `schema.ts` and the migrations agree, or
+restore an index that an earlier test file dropped. The only accepted difference is the name prefix of
+constraints on the four tables that a migration renamed, listed in that file.
 
 Multiple worktrees can run tests in parallel — each gets its own isolated container and port.
 

@@ -5,7 +5,13 @@ import { ownTestDb, sweepStaleTestDbs, downTestDb } from '@ficus/shared/testDbLi
 import { withTestDbLockSync } from '@ficus/shared/testDbLock'
 import { isComposePostgresReady } from '@ficus/shared/testDbReady'
 import { findFreeTestDbPort, testDbPortFile, testDbProjectName } from '@ficus/shared/testDbPort'
-import { expectedCheckConstraints, expectedTableColumns, findSchemaDrift, parseColumnRows } from './db/expected-schema'
+import {
+  expectedCheckConstraints,
+  expectedIndexNames,
+  expectedTableColumns,
+  findSchemaDrift,
+  parseColumnRows,
+} from './db/expected-schema'
 import { DISABLE_JIT_SQL } from './db/jit'
 import { expectedForeignKeys, foreignKeyStatements } from './db/expected-foreign-keys'
 import { runnerTestSchemaCache } from './test-utils/schema-cache'
@@ -106,74 +112,13 @@ export async function setupTestDatabase(ciDatabaseUrl: string | undefined): Prom
     }
   }
 
-  /**
-   * Indexes that `drizzle-kit push` cannot introspect, and which therefore must
-   * not exist when it runs.
-   *
-   * `push` starts by pulling the CURRENT schema out of the database and parsing
-   * it with zod. `idx_messages_agent_stream_group_pattern` (added in #883) is an
-   * expression index with a non-default operator class —
-   * `(metadata->>'streamGroupId') text_pattern_ops` — which drizzle-kit's
-   * introspection has no representation for: it reads that column's `expression`
-   * back as null, zod rejects it, and the command dies with a `_ZodError` while
-   * still EXITING 0 and applying nothing.
-   *
-   * That is a progressive, silent corruption rather than a one-off, because the
-   * suite creates the index itself (analyzer-index.test.ts and
-   * schema-indexes.test.ts both create it; neither drops it). A developer's
-   * ficus_test therefore works, permanently acquires the index on its first run,
-   * and from then on every run silently skips the schema push and executes
-   * against whatever schema happened to already be there — surfacing much later
-   * as baffling missing-table/column failures in unrelated code. CI cannot catch
-   * it: it builds ficus_test fresh and pushes before any test can create the index.
-   *
-   * Dropping these before the push costs nothing, because `push` does not create
-   * them in the first place — it silently skips partial and expression indexes
-   * (51 of them, comparing a push-built database against a migration-built one),
-   * which is why this file re-applies a hand-written subset further down. The two
-   * tests that need this index create it themselves.
-   *
-   * If a future index trips the same limitation, the ZodError guard at the push
-   * call site names it — add it here.
-   */
-  const INTROSPECTION_HOSTILE_INDEXES = [
-    'idx_messages_agent_stream_group_pattern',
-    // drizzle-kit also reports the executionId expression as null on re-introspection.
-    'idx_messages_agent_execution',
-    'idx_webhook_events_verified_repo_delivery',
-    'idx_webhook_events_verified_organization_created',
-    'idx_inbox_work_stream_id',
-    'idx_messages_chat_source_page',
-    'idx_messages_agent_stream_group',
-    'idx_messages_agent_inbox_consumed',
-    'idx_messages_agent_sandbox_recovery_unique',
-    'idx_owned_worktree_path',
-  ]
-
-  function dropIntrospectionHostileIndexes(url: string): void {
-    const sql = INTROSPECTION_HOSTILE_INDEXES.map((name) => `DROP INDEX IF EXISTS "public"."${name}"`).join('; ')
-    // Fatal for the same reason resetTestData is: if this does not happen, the
-    // push silently becomes a no-op and the damage surfaces as unrelated schema
-    // errors a long way from the actual cause.
-    try {
-      const result = Bun.spawnSync(['psql', url, '-c', sql], { stdout: 'pipe', stderr: 'pipe', timeout: 10000 })
-      if (result.exitCode !== 0) {
-        console.error('Failed to drop introspection-hostile indexes before schema push:', result.stderr.toString())
-        process.exit(1)
-      }
-    } catch (err) {
-      console.error('Failed to drop introspection-hostile indexes before schema push:', err)
-      process.exit(1)
-    }
-  }
-
   const quoteIdentifier = (name: string) => '"' + name.replaceAll('"', '""') + '"'
   const sqlLiteral = (value: string) => "'" + value.replaceAll("'", "''") + "'"
 
   /**
    * Run `statements` as one psql invocation, or halt the run.
    *
-   * Fatal for the same reason resetTestData and dropIntrospectionHostileIndexes
+   * Fatal for the same reason resetTestData and dropCheckConstraints
    * are: a half-applied constraint set is exactly the silent divergence these
    * exist to remove, and it would resurface later as an unrelated-looking
    * constraint violation a long way from its cause.
@@ -193,6 +138,36 @@ export async function setupTestDatabase(ciDatabaseUrl: string | undefined): Prom
     } catch (err) {
       fail(String(err))
     }
+  }
+
+  const ownedTables = () => [...expectedTableColumns().keys()].map(sqlLiteral).join(', ')
+
+  /**
+   * Drop every index on the tables `schema.ts` declares, so that the push builds all of them again.
+   *
+   * `push` starts by reading the current schema, and it reads an expression index with an operator
+   * class, such as `idx_messages_agent_stream_group_pattern`, back as null: it then dies with a
+   * `_ZodError`, still exits 0 and has applied nothing. It also cannot see that an expression or a
+   * predicate changed under the same name, so a warm database would keep the old index. The tables
+   * are empty here, so building the indexes is cheap.
+   *
+   * Indexes that belong to a constraint stay. CASCADE only reaches foreign keys that reference a
+   * unique index; those are declared in schema.ts and rebuilt after the push.
+   */
+  function dropIndexes(url: string): void {
+    runDdlOrExit(
+      url,
+      [
+        `DO $ficus$ DECLARE r RECORD; BEGIN ` +
+          `FOR r IN (SELECT i.oid::regclass AS name FROM pg_index x ` +
+          `JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_class t ON t.oid = x.indrelid ` +
+          `WHERE t.relnamespace = 'public'::regnamespace AND t.relname IN (${ownedTables()}) ` +
+          `AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.oid AND c.contype IN ('p', 'u', 'x'))) LOOP ` +
+          `EXECUTE 'DROP INDEX ' || r.name || ' CASCADE'; ` +
+          `END LOOP; END $ficus$`,
+      ],
+      'drop indexes before the schema push'
+    )
   }
 
   /**
@@ -222,7 +197,6 @@ export async function setupTestDatabase(ciDatabaseUrl: string | undefined): Prom
    * not the constraint — so the table list, not `pg_depend`, is the safe filter.
    */
   function dropCheckConstraints(url: string): void {
-    const owned = [...expectedTableColumns().keys()].map(sqlLiteral).join(', ')
     runDdlOrExit(
       url,
       [
@@ -230,7 +204,7 @@ export async function setupTestDatabase(ciDatabaseUrl: string | undefined): Prom
           `FOR r IN (SELECT c.conname, c.conrelid::regclass AS relation FROM pg_constraint c ` +
           `JOIN pg_class t ON t.oid = c.conrelid AND t.relnamespace = 'public'::regnamespace ` +
           `WHERE c.contype = 'c' AND c.connamespace = 'public'::regnamespace ` +
-          `AND t.relname IN (${owned})) LOOP ` +
+          `AND t.relname IN (${ownedTables()})) LOOP ` +
           `EXECUTE 'ALTER TABLE ' || r.relation || ' DROP CONSTRAINT IF EXISTS ' || quote_ident(r.conname); ` +
           `END LOOP; END $ficus$`,
       ],
@@ -314,6 +288,15 @@ export async function setupTestDatabase(ciDatabaseUrl: string | undefined): Prom
       .filter((name) => !liveConstraints.has(name))
       .sort()
 
+    const indexQuery = `SELECT indexname FROM pg_indexes WHERE schemaname = 'public'`
+    const indexes = Bun.spawnSync(['psql', url, '-tAc', indexQuery], { stdout: 'pipe', stderr: 'pipe', timeout: 10000 })
+    if (indexes.exitCode !== 0) {
+      console.error('Could not verify the test DB indexes after the push:', indexes.stderr.toString())
+      process.exit(1)
+    }
+    const liveIndexes = new Set(indexes.stdout.toString().split('\n'))
+    const missingIndexes = expectedIndexNames().filter((name) => !liveIndexes.has(name))
+
     const fkQuery = `SELECT t.relname || '|' || c.conname || '|' || c.confdeltype::text || '|' || c.confupdtype::text FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid WHERE c.contype = 'f' AND c.connamespace = 'public'::regnamespace`
     const fkResult = Bun.spawnSync(['psql', url, '-tAc', fkQuery], { stdout: 'pipe', stderr: 'pipe', timeout: 10000 })
     if (fkResult.exitCode !== 0 || fkResult.signalCode) {
@@ -336,6 +319,7 @@ export async function setupTestDatabase(ciDatabaseUrl: string | undefined): Prom
       drift.missingTables.length === 0 &&
       drift.missingColumns.length === 0 &&
       missingConstraints.length === 0 &&
+      missingIndexes.length === 0 &&
       missingForeignKeys.length === 0
     )
       return
@@ -344,6 +328,7 @@ export async function setupTestDatabase(ciDatabaseUrl: string | undefined): Prom
       drift.missingTables.length > 0 ? `missing tables: ${drift.missingTables.join(', ')}` : '',
       drift.missingColumns.length > 0 ? `missing columns: ${drift.missingColumns.join(', ')}` : '',
       missingConstraints.length > 0 ? `missing CHECK constraints: ${missingConstraints.join(', ')}` : '',
+      missingIndexes.length > 0 ? `missing indexes: ${missingIndexes.join(', ')}` : '',
       missingForeignKeys.length > 0 ? `missing or stale FOREIGN KEY constraints: ${missingForeignKeys.join(', ')}` : '',
     ]
       .filter(Boolean)
@@ -354,7 +339,7 @@ export async function setupTestDatabase(ciDatabaseUrl: string | undefined): Prom
     const cause =
       drift.missingTables.length > 0 || drift.missingColumns.length > 0
         ? 'The push applied nothing (drizzle-kit exits 0 on failures it prints but does not raise).\n'
-        : 'The push succeeded; declared constraints were not all synchronized.\n'
+        : 'The push succeeded; declared constraints or indexes were not all synchronized.\n'
     console.error(
       `The schema push reported success but the test DB does not match src/db/schema.ts:\n  ${detail}\n` +
         cause +
@@ -568,7 +553,11 @@ export async function setupTestDatabase(ciDatabaseUrl: string | undefined): Prom
       verifySchemaApplied(TEST_DATABASE_URL)
       console.log('Reused verified test schema (identical source and live DDL)')
     } else {
-      dropIntrospectionHostileIndexes(TEST_DATABASE_URL)
+      // The paradedb image installs this in `public`. push wants to drop the extension's views, because
+      // schema.ts does not declare them, cannot, and stops there: after the tables, before every index
+      // and foreign key, and still exits 0. Tests do not use the extension.
+      runDdlOrExit(TEST_DATABASE_URL, ['DROP EXTENSION IF EXISTS pg_stat_statements'], 'drop pg_stat_statements')
+      dropIndexes(TEST_DATABASE_URL)
       dropCheckConstraints(TEST_DATABASE_URL)
 
       // Push schema to test DB before any tests run (timeout prevents hang on stale DB)
@@ -607,18 +596,22 @@ export async function setupTestDatabase(ciDatabaseUrl: string | undefined): Prom
         // schema had actually diverged; catching the signature names the real cause
         // on the run that introduces it, rather than several schema changes later.
         //
-        // Deliberately narrow — do NOT widen this to "any error in the output".
-        // `push` already prints a harmless `PostgresError: cannot drop view
-        // pg_stat_statements_info ...` on every single run (the paradedb image ships
-        // that extension in `public`, push wants to drop views that are not in
-        // schema.ts, and cannot), then exits 0. Treating that as fatal would break
-        // every developer's test run — which is precisely why the POSITIVE check
-        // below, and not output matching, is the load-bearing one.
+        // A PostgresError means that push stopped halfway: it runs its statements one
+        // by one, prints the first that fails and leaves out the rest, also with exit
+        // code 0. The positive check below stays the load-bearing one.
+        if (stderr.includes('PostgresError') || stdout.includes('PostgresError')) {
+          console.error(
+            'drizzle-kit push stopped at a failing statement and left out the rest of the schema, with exit code 0.\n' +
+              'Recover with: bun run test:db:down && bun run test\n' +
+              (stderr || stdout)
+          )
+          process.exit(1)
+        }
         if (stderr.includes('ZodError') || stdout.includes('ZodError')) {
           console.error(
             'drizzle-kit push could not parse the existing test DB schema (ZodError) and exited 0 having applied nothing.\n' +
-              'Something in the database is not introspectable by drizzle-kit — if it is an index, add it to\n' +
-              'INTROSPECTION_HOSTILE_INDEXES in apps/core/src/test-db-setup.ts.\n' +
+              'Something in the database is not introspectable by drizzle-kit. Indexes are dropped before the push\n' +
+              '(dropIndexes in apps/core/src/test-db-setup.ts), so look for another kind of object.\n' +
               'Recover with: bun run test:db:down && bun run test\n' +
               (stderr || stdout)
           )
@@ -689,91 +682,6 @@ export async function setupTestDatabase(ciDatabaseUrl: string | undefined): Prom
         process.exit(1)
       }
 
-      // drizzle-kit push doesn't reliably create partial unique indexes.
-      // Apply them manually so RBAC uniqueness constraints work in tests.
-      {
-        const idxStatements = [
-          // Restore expression indexes removed for push introspection, including
-          // the uniqueness fences used by recovery and worktree ownership.
-          `CREATE INDEX IF NOT EXISTS "idx_messages_agent_stream_group"
-        ON "messages" ("agent_id", ("metadata"->>'streamGroupId'))
-        WHERE "role" = 'assistant' AND ("metadata"->>'streamGroupId') IS NOT NULL`,
-          `CREATE INDEX IF NOT EXISTS "idx_messages_agent_inbox_consumed"
-        ON "messages" ("agent_id", ("metadata"->>'consumedAt'))
-        WHERE "metadata"->>'source' = 'inbox' AND ("metadata"->>'consumedAt') IS NOT NULL`,
-          `CREATE UNIQUE INDEX IF NOT EXISTS "idx_messages_agent_sandbox_recovery_unique"
-        ON "messages" ("agent_id", ("metadata"->>'sandboxId'), ("metadata"->>'recoveryEpisodeId'), ("metadata"->>'recoveryNotificationKind'))
-        WHERE "role" = 'human' AND "metadata"->>'source' = 'sandbox-recovery'`,
-          `CREATE UNIQUE INDEX IF NOT EXISTS "idx_owned_worktree_path"
-        ON "work_stream_worktrees" ("squad_id", ("ownership"->>'worktree'))`,
-          // Personal ownership proof: one active Ficus user per stable GitHub account.
-          `CREATE UNIQUE INDEX IF NOT EXISTS "github_personal_identity_active_account"
-        ON "github_personal_identities" ("host", "account_id")
-        WHERE "unlinked_at" IS NULL`,
-          // role_assignments: unique assignment when squadId IS NULL
-          `CREATE UNIQUE INDEX IF NOT EXISTS "uq_role_assignment_no_squad"
-        ON "role_assignments" ("subject_type", "subject_id", "role_id", "scope")
-        WHERE ("squad_id" IS NULL)`,
-          // role_assignments: unique assignment when squadId IS NOT NULL
-          `CREATE UNIQUE INDEX IF NOT EXISTS "uq_role_assignment_with_squad"
-        ON "role_assignments" ("subject_type", "subject_id", "role_id", "scope", "squad_id")
-        WHERE ("squad_id" IS NOT NULL)`,
-          // execution admission: one nonterminal reservation owns an agent
-          `CREATE UNIQUE INDEX IF NOT EXISTS "idx_execution_admission_reservations_agent_current"
-        ON "execution_admission_reservations" ("agent_id")
-        WHERE "agent_id" IS NOT NULL AND "state" NOT IN ('released', 'revoked')`,
-          // integrations: at most one enabled provider connection per squad
-          `CREATE UNIQUE INDEX IF NOT EXISTS "uq_integration_connections_enabled_provider"
-        ON "integration_connections" ("squad_id", "provider_key")
-        WHERE "enabled" = true`,
-          // web push: one subscription row per endpoint (ON CONFLICT arbiter for
-          // registerPushSubscription's ownership-transfer upsert, #1111)
-          `CREATE UNIQUE INDEX IF NOT EXISTS "idx_push_subscriptions_endpoint_unique"
-        ON "push_subscriptions" ("endpoint")`,
-          `CREATE UNIQUE INDEX IF NOT EXISTS "idx_desktop_notifications_event"
-        ON "desktop_notifications" ("user_id", "event_key")`,
-          // local deployments: one live deployment per port PER NETWORK SCOPE. On the
-          // VM runtime every box on a machine shares one loopback, so a duplicate
-          // would let a tokenized app URL reach a different squad's app (#1306).
-          `CREATE UNIQUE INDEX IF NOT EXISTS "local_deployments_live_port_scope_uniq"
-        ON "local_deployments" ("port_scope", "port")
-        WHERE "archived_at" IS NULL`,
-          // local deployments: one app per hostname alias per instance.
-          `CREATE UNIQUE INDEX IF NOT EXISTS "local_deployments_alias_uniq"
-        ON "local_deployments" ("alias")`,
-          // squad slots: preserve the three live-state uniqueness fences that
-          // drizzle-kit push may omit for partial indexes.
-          `CREATE UNIQUE INDEX IF NOT EXISTS "idx_slot_pools_active_key_unique"
-        ON "slot_pools" ("squad_id", "key")
-        WHERE "unregistered_at" IS NULL`,
-          `CREATE UNIQUE INDEX IF NOT EXISTS "idx_slot_claims_active_owner_unique"
-        ON "slot_claims" ("pool_id", "owner_agent_id")
-        WHERE "status" = 'active'`,
-          `CREATE UNIQUE INDEX IF NOT EXISTS "idx_slot_waiters_queued_owner_unique"
-        ON "slot_waiters" ("pool_id", "owner_agent_id")
-        WHERE "status" = 'queued'`,
-          // managed BigBrain vaults: idempotent create arbiter, one vault per connection, and
-          // unique live display names (deleted tombstones free the name).
-          `CREATE UNIQUE INDEX IF NOT EXISTS "uq_managed_bigbrain_vaults_create_request"
-        ON "managed_bigbrain_vaults" ("create_request_id")`,
-          `CREATE UNIQUE INDEX IF NOT EXISTS "uq_managed_bigbrain_vaults_connection"
-        ON "managed_bigbrain_vaults" ("connection_id")
-        WHERE "connection_id" IS NOT NULL`,
-          `CREATE UNIQUE INDEX IF NOT EXISTS "uq_managed_bigbrain_vaults_live_display_name"
-        ON "managed_bigbrain_vaults" ("display_name")
-        WHERE "state" <> 'deleted'`,
-        ]
-
-        const idxScript = idxStatements.join('; ')
-        const idxResult = Bun.spawnSync(['psql', TEST_DATABASE_URL, '-c', idxScript], {
-          stdout: 'pipe',
-          stderr: 'pipe',
-          timeout: 10000,
-        })
-        if (idxResult.exitCode !== 0) {
-          throw new Error(`Failed to apply test partial unique indexes: ${idxResult.stderr.toString()}`)
-        }
-      }
       verifySchemaApplied(TEST_DATABASE_URL)
       schemaCache?.record()
     }

@@ -1,7 +1,7 @@
 import { getPostgresError } from '../../db/errors'
 import { storedLegacyWorkStream } from '../../test-utils/stored-legacy-work-stream'
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test'
-import { and, eq, isNull, like, sql } from 'drizzle-orm'
+import { and, eq, isNull, like } from 'drizzle-orm'
 import { db } from '../../db'
 import { agentTypes, squads, workStreams, workStreamWaits } from '../../db/schema'
 import { Squad } from '../../entities/Squad'
@@ -68,12 +68,6 @@ describe('work-stream waits service', () => {
   })
 
   it('enforces at most ONE open review wait per stream at the database level', async () => {
-    // The test DB is push-built and `drizzle-kit push` silently skips partial
-    // indexes (see expected-schema.ts) — install the index exactly as the
-    // migration defines it so this pins the REAL backstop.
-    await db.execute(
-      sql`CREATE UNIQUE INDEX IF NOT EXISTS "idx_work_stream_waits_one_open_review" ON "work_stream_waits" ("work_stream_id") WHERE "type" = 'review' AND "closed_at" IS NULL`
-    )
     const ws = await createStream('unique-review')
     await db.insert(workStreamWaits).values({ workStreamId: ws.id, type: 'review' })
     // A raw second insert (bypassing openWait's idempotency read) violates the
