@@ -2421,6 +2421,71 @@ ensure_journal_retention() {
   "${SUDO[@]}" timeout --kill-after=5s 60s systemctl restart systemd-journald.service
 }
 
+# The timer for nix-store-cleanup.sh, which Core delivers with box-provision.sh:
+# removes packages nothing on the machine needs from the shared Nix store. Its
+# own rules decide whether a run deletes anything. The units give it the lowest
+# priority, a memory limit and a clean stop. See
+# docs/wiki/machines/nix-store-cleanup.md.
+NIX_CLEANUP_UNIT="${FICUS_HOST_ROOT}/etc/systemd/system/ficus-nix-store-cleanup"
+
+render_nix_cleanup_service() {
+  printf '%s\n' \
+    '[Unit]' \
+    'Description=Ficus shared Nix store cleanup' \
+    'Documentation=https://github.com/ficushq/ficus/blob/main/docs/wiki/machines/nix-store-cleanup.md' \
+    'ConditionPathExists=/opt/ficus/bin/nix-store-cleanup.sh' \
+    '' \
+    '[Service]' \
+    'Type=oneshot' \
+    'Environment=FICUS_NIX_CLEANUP_SERVICE=1' \
+    'EnvironmentFile=-/etc/ficus/nix-store-cleanup.env' \
+    'ExecStart=/bin/bash /opt/ficus/bin/nix-store-cleanup.sh' \
+    '# Above the limits of the script itself (90 minutes to read, 10 to wait, 20 to delete).' \
+    'TimeoutStartSec=150min' \
+    'TimeoutStopSec=30s' \
+    'Nice=19' \
+    'CPUSchedulingPolicy=idle' \
+    'CPUWeight=idle' \
+    'IOSchedulingClass=idle' \
+    'IOWeight=1' \
+    'MemoryMax=2G' \
+    'MemorySwapMax=0' \
+    'OOMScoreAdjust=900'
+}
+
+render_nix_cleanup_timer() {
+  printf '%s\n' \
+    '[Unit]' \
+    'Description=Ficus shared Nix store cleanup timer' \
+    '' \
+    '[Timer]' \
+    'OnActiveSec=45min' \
+    'OnUnitInactiveSec=6h' \
+    'RandomizedDelaySec=15min' \
+    '' \
+    '[Install]' \
+    'WantedBy=timers.target'
+}
+
+# Bootstrap installs packages, so nothing may be deleted meanwhile. The timer
+# starts again in ensure_nix_store_cleanup; a bootstrap that fails before that
+# leaves it stopped until the next one or a reboot.
+stop_nix_store_cleanup() {
+  [ -e "${NIX_CLEANUP_UNIT}.timer" ] || return 0
+  "${SUDO[@]}" timeout --kill-after=5s 60s systemctl stop \
+    ficus-nix-store-cleanup.timer ficus-nix-store-cleanup.service >/dev/null 2>&1
+}
+
+ensure_nix_store_cleanup() {
+  if [ "$(cat "${NIX_CLEANUP_UNIT}.service" 2>/dev/null)" != "$(render_nix_cleanup_service)" ] ||
+    [ "$(cat "${NIX_CLEANUP_UNIT}.timer" 2>/dev/null)" != "$(render_nix_cleanup_timer)" ]; then
+    render_nix_cleanup_service | "${SUDO[@]}" install -m 0644 /dev/stdin "${NIX_CLEANUP_UNIT}.service" || return 1
+    render_nix_cleanup_timer | "${SUDO[@]}" install -m 0644 /dev/stdin "${NIX_CLEANUP_UNIT}.timer" || return 1
+    "${SUDO[@]}" timeout --kill-after=5s 60s systemctl daemon-reload || return 1
+  fi
+  "${SUDO[@]}" timeout --kill-after=5s 60s systemctl enable --now ficus-nix-store-cleanup.timer
+}
+
 # Dead per-user managers stay loaded as failed units until reset, and every
 # loaded unit slows each daemon-reload (1,107 of them on one host,
 # 2026-11-16). box-provision.sh now stops box managers cleanly on removal and
@@ -2543,6 +2608,10 @@ main() {
   # replacement never touches baked nix/devbox. Per-boot work remains common.
   # Refuse old/interrupted machine layouts before changing anything.
   require_machine_layout_ready || return $?
+  # Never fails bootstrap: a cleanup that does not stop still sees the package
+  # installations itself, and Nix refuses to delete what is in use.
+  stop_nix_store_cleanup ||
+    echo 'bootstrap.sh: WARNING the Nix store cleanup could not be stopped' >&2
   if [ -f "${PREBAKED_MARKER}" ]; then
     log_prebaked_decision
     make_dirs
@@ -2577,6 +2646,8 @@ main() {
     echo 'bootstrap.sh: WARNING systemd-oomd is not running; a box thrashing under memory pressure will not be stopped' >&2
   ensure_journal_retention ||
     echo 'bootstrap.sh: WARNING could not apply the journald retention limits; box and system journals may keep only minutes of history' >&2
+  ensure_nix_store_cleanup ||
+    echo 'bootstrap.sh: WARNING could not start the Nix store cleanup timer; unused packages stay on this host' >&2
   reset_failed_user_managers
   remove_old_provisioning_files ||
     echo 'bootstrap.sh: WARNING could not remove old provisioning files; the next bootstrap tries again' >&2

@@ -6,6 +6,7 @@ import { cliArtifact } from './cli-bundle'
 import { ensureArtifact } from './machine-artifacts'
 import type { ArtifactFile, MachineArtifact } from './machine-artifacts'
 import { ensureMachineArtifacts, MACHINE_ARTIFACTS } from './machine-artifacts-registry'
+import { nixStoreCleanupArtifact } from './nix-store-cleanup-artifact'
 import type { Machine } from './queries'
 import { serverArtifact } from './server-bundle'
 import type { SshResult, SshRunner } from './ssh'
@@ -254,11 +255,11 @@ async function withRegistry(entries: MachineArtifact[], fn: () => Promise<void>)
 }
 
 describe('ensureMachineArtifacts', () => {
-  it('registers box-provision.sh, the server artifact, then the ficus CLI (registry order = ensure order)', () => {
+  it('registers box-provision.sh, the server artifact, the ficus CLI, then the Nix store cleanup (registry order = ensure order)', () => {
     // box-provision.sh comes FIRST: it is what every per-box operation shells
     // out to, so it must land even if the (much larger) server-bundle push
     // fails on this pass.
-    expect(MACHINE_ARTIFACTS).toEqual([boxProvisionArtifact, serverArtifact, cliArtifact])
+    expect(MACHINE_ARTIFACTS).toEqual([boxProvisionArtifact, serverArtifact, cliArtifact, nixStoreCleanupArtifact])
   })
 
   it('is a no-op with an empty registry', async () => {

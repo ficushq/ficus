@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from 'bun:test'
+import type { NixStoreStatus } from '@ficus/shared'
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db'
 import { storageHomeResults, storageScanItems, storageScanPasses, storageUsageSamples } from '../../db/schema'
@@ -287,6 +288,54 @@ describe('incremental storage scanner', () => {
     expect(Date.now() - Date.parse(home.growth!.since)).toBeGreaterThan(24 * 3_600_000)
     expect(view.squads[0]!.growth?.bytes).toBe(12 * 1024 ** 3)
     expect(view.diskGrowth?.bytes).toBe(4000)
+  })
+
+  test('the Nix store status is reported per machine and survives a pass that could not read it', async () => {
+    const dirs = fixtureTree(1, 1)
+    const target = [{ machine, owners: owners(homesOf(dirs)) }]
+    const nixStatus = JSON.stringify({
+      version: 1,
+      result: 'dry-run',
+      checkedAt: 1798329600,
+      storeBytes: 46,
+      storePaths: 2,
+      unusedBytes: 9,
+      unusedPaths: 1,
+      readyBytes: 0,
+      lastCleanupAt: null,
+      archives: 3,
+      archiveBytes: 7,
+    })
+    const scan = async (options: { nixStatus?: string }) =>
+      scanMachine(
+        { machine, homes: homesOf(dirs) },
+        context(fakeRemote(dirs, { budget: 100, ...options }).runner, { requestedAt: await databaseNow() })
+      )
+    await scan({})
+    expect((await buildStorageSnapshot(target)).machines[0]).not.toHaveProperty('nixStore')
+    await rested()
+    await scan({ nixStatus })
+    const reported: NixStoreStatus = {
+      mode: 'dry-run',
+      incomplete: [],
+      incompleteCount: 0,
+      largestUnused: [],
+      mentionsComplete: false,
+      result: 'dry-run',
+      checkedAt: '2026-12-27T00:00:00.000Z',
+      bytes: 46,
+      paths: 2,
+      unusedBytes: 9,
+      unusedPaths: 1,
+      readyBytes: 0,
+      lastCleanup: null,
+      boxArchives: { count: 3, bytes: 7 },
+    }
+    expect((await buildStorageSnapshot(target)).machines[0]!.nixStore).toEqual(reported)
+    await rested()
+    await scan({})
+    expect(await passes()).toHaveLength(3)
+    expect((await buildStorageSnapshot(target)).machines[0]!.nixStore).toEqual(reported)
   })
 
   test('hostile directory names are queued, measured and displayed as data', async () => {

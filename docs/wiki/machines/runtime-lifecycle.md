@@ -97,7 +97,8 @@
   its trailing epoch. The existing private-archive janitor
   (`purgeExpiredAgentPrivateArchives`) sweeps entries whose name matches
   `/-(\d+)$/`, exactly as it does for k8s agent archives. Machine-side archives
-  under `/opt/ficus/archive` are the reconciler's concern.
+  under `/opt/ficus/archive` are removed on the machine itself after 14 days
+  ([Nix store cleanup](nix-store-cleanup.md#box-archives)).
 
 ## Lifecycle: idle reap, machine health, orphan reconcile
 

@@ -42,6 +42,7 @@ import type {
   IntegrationSubscription,
   WorkStreamWaitActor,
   WorkStreamWaitActorChange,
+  NixStoreStatus,
 } from '@ficus/shared'
 import type { GitHubIssueDispatchFact } from '../services/squad-activity/github-issue-fact'
 import type { GitHubPrDispatchFact } from '../services/squad-activity/github-pr-fact'
@@ -5747,6 +5748,8 @@ export const storageScanPasses = pgTable(
     usedBytes: bigint('used_bytes', { mode: 'number' }),
     totalBytes: bigint('total_bytes', { mode: 'number' }),
     diskMeasuredAt: timestamp('disk_measured_at', { withTimezone: true }),
+    /** What the machine's Nix store cleanup last reported, as read during this pass. */
+    nixStore: jsonb('nix_store').$type<NixStoreStatus>(),
     /** Fixed classification of the last failed chunk; cleared by the next successful one. */
     lastError: varchar('last_error', { length: 32 }).$type<'ssh_failed' | 'ssh_timeout' | 'scan_failed'>(),
     lastErrorAt: timestamp('last_error_at', { withTimezone: true }),

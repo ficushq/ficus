@@ -1,4 +1,6 @@
+import type { NixStoreStatus } from '@ficus/shared'
 import { parseDfOutput } from '../machines/machine-health'
+import { NIX_STORE_STATUS_PATH, parseNixStoreStatus } from './nix-store'
 
 /**
  * Remote side of the incremental storage scanner: fixed command templates and
@@ -40,7 +42,8 @@ export const DETAIL_SEGMENTS = 5
 
 const prefix = (seconds: number) => `sudo -n timeout -k 5s ${seconds}s nice -n 19 ionice -c 3 xargs -0 -r -n 1 sh -c`
 const PREFIX = prefix(CHUNK_TIMEOUT_SECONDS)
-const DF = "export LC_ALL=C; df -B1 --output=used,size /home; printf '\\0';"
+/** The df reading, then (after \\1) the machine's Nix store status, which only its cleanup writes. */
+const DF = `export LC_ALL=C; df -B1 --output=used,size /home; printf '\\001'; sudo -n head -c 16384 ${NIX_STORE_STATUS_PATH} 2>/dev/null; printf '\\0';`
 
 /** Enters "$1", and fails unless that is where the kernel says it is (/home itself may be a link). */
 const ENTER =
@@ -92,6 +95,7 @@ export interface PathOutput {
 
 export interface ChunkOutput {
   disk: { usedBytes: number; totalBytes: number } | null
+  nixStore: NixStoreStatus | null
   /** One per input path, in input order. */
   paths: PathOutput[]
 }
@@ -100,8 +104,10 @@ export interface ChunkOutput {
 export function parseChunkOutput(stdout: string, count: number): ChunkOutput {
   const paths: PathOutput[] = Array.from({ length: count }, () => ({ complete: false, exitCode: null, records: [] }))
   const separator = stdout.indexOf('\0')
-  if (separator < 0) return { disk: null, paths }
-  const disk = parseDfOutput(stdout.slice(0, separator))
+  if (separator < 0) return { disk: null, nixStore: null, paths }
+  const [df = '', status = ''] = stdout.slice(0, separator).split('\x01')
+  const disk = parseDfOutput(df)
+  const nixStore = parseNixStoreStatus(status)
   // The last element is either '' (complete output) or a record cut off mid-write.
   const records = stdout
     .slice(separator + 1)
@@ -116,7 +122,7 @@ export function parseChunkOutput(stdout: string, count: number): ChunkOutput {
       index++
     } else paths[index]!.records.push(record)
   }
-  return { disk, paths }
+  return { disk, nixStore, paths }
 }
 
 /** du records, relative to the measured `root` (`.` and `./x`). Anything else is ignored. */

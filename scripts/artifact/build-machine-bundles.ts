@@ -35,8 +35,8 @@ export interface BuildMachineBundlesDeps {
 /**
  * Build the `machine/` directory of a core release artifact: the sandbox-server
  * bundle (`server.js` + `librust_pty.so`), the ficus CLI bundle (`ficus.js`), and
- * the two machine shell scripts (`bootstrap.sh`, `box-provision.sh`), all
- * written into `outDir`.
+ * the machine shell scripts (`bootstrap.sh`, `box-provision.sh`,
+ * `nix-store-cleanup.sh`), all written into `outDir`.
  *
  * `buildServerBundle`/`buildCliBundle` are each called with a FRESH, EMPTY
  * `mkdtemp` dir as their explicit `prebuiltDir`: per those functions'
@@ -76,11 +76,18 @@ export async function buildMachineBundles(outDir: string, deps: BuildMachineBund
     // Byte-for-byte copy: read + write the raw Buffer, no text decode/encode
     // round-trip that could normalize line endings or otherwise mutate the
     // script contents.
-    for (const script of ['bootstrap.sh', 'box-provision.sh']) {
+    for (const script of ['bootstrap.sh', 'box-provision.sh', 'nix-store-cleanup.sh']) {
       writeFileSync(join(outDir, script), readFileSync(join(MACHINE_SCRIPTS_DIR, script)))
     }
 
-    for (const name of ['server.js', 'librust_pty.so', 'ficus.js', 'bootstrap.sh', 'box-provision.sh']) {
+    for (const name of [
+      'server.js',
+      'librust_pty.so',
+      'ficus.js',
+      'bootstrap.sh',
+      'box-provision.sh',
+      'nix-store-cleanup.sh',
+    ]) {
       const path = join(outDir, name)
       if (!existsSync(path) || statSync(path).size === 0) {
         throw new Error(`machine bundle output ${name} is empty at ${path}`)

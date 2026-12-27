@@ -2,6 +2,7 @@ import { boxProvisionArtifact } from './box-provision-artifact'
 import { cliArtifact } from './cli-bundle'
 import { ensureArtifact } from './machine-artifacts'
 import type { EnsureArtifactDeps, MachineArtifact } from './machine-artifacts'
+import { nixStoreCleanupArtifact } from './nix-store-cleanup-artifact'
 import type { Machine } from './queries'
 import { serverArtifact } from './server-bundle'
 
@@ -17,14 +18,20 @@ import { serverArtifact } from './server-bundle'
  * one-directional: definitions → machine-artifacts; registry → definitions.
  *
  * Registered: box-provision.sh, then the sandbox-server bundle, then the Ficus
- * CLI. box-provision.sh is FIRST deliberately — it is the script every per-box
+ * CLI, then the Nix store cleanup. box-provision.sh is FIRST deliberately — it is the script every per-box
  * operation shells out to, it is a few KB against the server bundle's several
  * MB, and each artifact is required (a failure aborts the rest of the pass), so
  * ordering it first means a machine gets a current box-provision.sh even on a
  * pass where the big bundle push fails. See box-provision-artifact.ts for why
- * bootstrap-only delivery was not enough.
+ * bootstrap-only delivery was not enough. The cleanup is LAST: no box needs it,
+ * and it relies on the lock the current box-provision.sh takes.
  */
-export const MACHINE_ARTIFACTS: MachineArtifact[] = [boxProvisionArtifact, serverArtifact, cliArtifact]
+export const MACHINE_ARTIFACTS: MachineArtifact[] = [
+  boxProvisionArtifact,
+  serverArtifact,
+  cliArtifact,
+  nixStoreCleanupArtifact,
+]
 
 /**
  * Ensure the machine carries EVERY registered artifact, in registry order.

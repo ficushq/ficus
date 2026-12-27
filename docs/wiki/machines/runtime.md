@@ -14,6 +14,7 @@ The detailed runtime documentation is organized by topic below.
 - [VM runtime health and recovery](runtime-recovery.md)
 - [Machine host memory model](memory-model.md): caps, floors, swap, systemd-oomd and the dev-server guard
 - [Machine host journal retention](journal-retention.md): how long the system and per-box journals keep history, and why
+- [Machine host Nix store cleanup](nix-store-cleanup.md): what keeps packages in the shared store, and how unused ones and old box archives are removed
 - [Leftover processes](leftover-processes.md): attribution and automatic stop of what agent commands leave running
 - [Host slot budget](host-slot-budget.md): host-shared slot pools, the per-machine budget, order across squads and the default pool
 

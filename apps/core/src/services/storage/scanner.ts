@@ -1,3 +1,4 @@
+import type { NixStoreStatus } from '@ficus/shared'
 import { and, asc, count, desc, eq, gt, inArray, lt, lte, notInArray, sql } from 'drizzle-orm'
 import { db } from '../../db'
 import { storageHomeResults, storageScanItems, storageScanPasses, storageUsageSamples } from '../../db/schema'
@@ -108,6 +109,7 @@ type Work = { kind: 'measure' | 'list' | 'total'; items: Item[] }
 
 interface ChunkOutcome {
   disk: { usedBytes: number; totalBytes: number } | null
+  nixStore: NixStoreStatus | null
   paths: PathOutput[]
   /** The remote time limit (or the SSH limit) ended the chunk. */
   timedOut: boolean
@@ -314,6 +316,7 @@ export async function applyChunk(tx: Tx, pass: ScanPass, work: Work, outcome: Ch
       ...(outcome.disk
         ? { usedBytes: outcome.disk.usedBytes, totalBytes: outcome.disk.totalBytes, diskMeasuredAt: now }
         : {}),
+      ...(outcome.nixStore ? { nixStore: outcome.nixStore } : {}),
       ...(outcome.failure
         ? { lastError: outcome.failure, lastErrorAt: now }
         : outcome.timedOut && !outcome.disk

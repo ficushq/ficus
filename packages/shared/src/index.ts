@@ -124,6 +124,7 @@ export type {
   StorageFolder,
   StorageSquad,
   StorageMachine,
+  NixStoreStatus,
   StorageSnapshot,
   StorageWarning,
   StorageMonitoring,

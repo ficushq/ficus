@@ -20,7 +20,7 @@ export function localRunner(root: string): SshRunner & { commands: string[] } {
     async run(_machine, command, opts): Promise<SshResult> {
       commands.push(command)
       const local = command
-        .replace('sudo -n ', '')
+        .replaceAll('sudo -n ', '')
         .replace('ionice -c 3 ', '')
         // `/home` is where the measured directories live: df reads it, and each one is located below it.
         .replaceAll('/home', `${root}/home`)
@@ -53,6 +53,8 @@ export interface FakeRemoteOptions {
   cost?: Map<string, number>
   used?: number
   size?: number
+  /** The machine's Nix store status file, if its cleanup has run. */
+  nixStatus?: string
   /**
    * What one total-only du reports for a path when it is less than the sum of its parts (files
    * hard-linked into several subdirectories are counted once by a single du).
@@ -82,7 +84,7 @@ export function fakeRemote(dirs: Map<string, number>, options: FakeRemoteOptions
       const kind = command.includes('find . ') ? 'list' : command.includes('du -x -s ') ? 'total' : 'measure'
       calls.push({ kind, paths, command })
       if (failure) return failure()
-      let out = `Used 1B-blocks\n${options.used ?? 1000} ${options.size ?? 2000}\n\0`
+      let out = `Used 1B-blocks\n${options.used ?? 1000} ${options.size ?? 2000}\n\x01${options.nixStatus ?? ''}\0`
       let budget =
         kind === 'total'
           ? (options.totalBudget ?? (options.budget * TOTAL_TIMEOUT_SECONDS) / CHUNK_TIMEOUT_SECONDS)

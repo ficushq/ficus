@@ -94,6 +94,7 @@ export async function buildStorageSnapshot(targets: StorageViewTarget[]): Promis
     const completed = own.find((pass) => pass.status === 'completed')
     const current = running ?? completed
     const disk = own.find((pass) => pass.diskMeasuredAt && pass.usedBytes !== null && pass.totalBytes !== null)
+    const nixStore = own.find((pass) => pass.nixStore)?.nixStore
     later(completed?.completedAt ?? null)
 
     const homes = new Map<string, HomeView>()
@@ -140,6 +141,7 @@ export async function buildStorageSnapshot(targets: StorageViewTarget[]): Promis
       ...(disk
         ? { diskGrowth: growth(baselines.get(key(machine.id, 'host')), disk.usedBytes, disk.diskMeasuredAt) }
         : {}),
+      ...(nixStore ? { nixStore } : {}),
       squads,
       // Values from different moments: approximate, and never negative.
       unattributedBytes: allMeasured && disk ? Math.max(0, disk.usedBytes! - measuredBytes) : null,
