@@ -715,12 +715,16 @@ export function createHttpBashOperations(
           }
         }
 
+        // Bounded, so that the call ends and nothing counts the command as running, whatever the box does.
+        const stopCommand = (stop: () => Promise<void>) =>
+          withDeadline('stopping the command', BASH_CLEANUP_DEADLINE_MS, stop, schedule)
+
         // The worker is shutting down and this command outlived the drain window.
         cancelForRestart = async (restart) => {
           if (settled) return
           claim()
           let cleanupError: Error | undefined
-          await stream.cancelAndWait('core_restart', restart).catch((error: Error) => {
+          await stopCommand(() => stream.cancelAndWait('core_restart', restart)).catch((error: Error) => {
             cleanupError = error
           })
           reject(commandCanceledForRestartError(restart, cleanupError))
@@ -786,7 +790,7 @@ export function createHttpBashOperations(
           void (async () => {
             let cleanupError: Error | undefined
             try {
-              await withDeadline('stopping the command', BASH_CLEANUP_DEADLINE_MS, proveCleanup, schedule)
+              await stopCommand(proveCleanup)
             } catch (error) {
               cleanupError = error as Error
             }
@@ -842,7 +846,7 @@ export function createHttpBashOperations(
             // promise settles. Claim the result first: end is not an exit code.
             if (settled) return
             claim()
-            void stream.cancelAndWait('tool-abort').then(
+            void stopCommand(() => stream.cancelAndWait('tool-abort')).then(
               () => reject(new Error('Command aborted')),
               (error) =>
                 reject(

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import { bashHeartbeatFrame } from '@ficus/shared/bash-heartbeat'
 import { BashOutcomeUnknownError, SandboxClient, type SandboxFetch } from '../services/sandbox/client/http-client'
+import { drainCommands, hasRunningBoxCommands, resetCommandDrainForTests } from '../services/sandbox/command-drain'
 import { manualSchedule } from '../test-utils/manual-schedule'
 import { ToolCallTracker } from './tool-call-tracker'
 import {
@@ -66,6 +67,9 @@ function openStream() {
     close: () => controller.close(),
   }
 }
+
+// Core tracks running commands for the whole process: one left over would still be drained at a restart.
+afterEach(() => expect(hasRunningBoxCommands('squad_test')).toBe(false))
 
 describe('a command whose box says nothing', () => {
   const warn = spyOn(console, 'warn').mockImplementation(() => {})
@@ -149,14 +153,14 @@ describe('a command whose box says nothing', () => {
 })
 
 describe('whether a box answers for a running command', () => {
-  /**
-   * The command as a tool call of a run, and since when its box gives no answer. Each test ends its
-   * command: Core tracks running commands for the whole process, so one left over reaches other files.
-   */
-  function call(bash: () => Promise<Response>, cancel?: () => Promise<Response>) {
+  /** The command as a tool call of a run, and since when its box gives no answer. */
+  function call(bash: () => Promise<Response>, cancel?: () => Promise<Response>, signal?: AbortSignal) {
     const { clock, run } = box({ bash, cancel })
     const tracker = new ToolCallTracker(() => {}, clock.schedule)
-    const tool = tracker.wrap({ name: 'squad_bash', execute: async () => void (await run(3500).done) } as never) as any
+    const tool = tracker.wrap({
+      name: 'squad_bash',
+      execute: async () => void (await run(3500, signal).done),
+    } as never) as any
     void tool.execute('call-1', {})
     const running = () => tracker.activity().runningCalls
     return { clock, running, noAnswerSince: () => running().get('call-1')!.noAnswerSince }
@@ -188,5 +192,25 @@ describe('whether a box answers for a running command', () => {
     expect(noAnswerSince()).toBeInstanceOf(Date)
     await clock.advance(BASH_CLEANUP_DEADLINE_MS)
     expect(running().size).toBe(0)
+  })
+
+  test('an abort or a restart ends the call even when the box never confirms the stop', async () => {
+    try {
+      for (const stop of [(caller: AbortController) => caller.abort(), () => void drainCommands(0)]) {
+        const caller = new AbortController()
+        const stream = openStream()
+        const { clock, running, noAnswerSince } = call(async () => stream.response, never, caller.signal)
+        stream.heartbeat()
+        await clock.settle()
+        stop(caller)
+        while (!noAnswerSince()) await clock.settle()
+        expect(running().size).toBe(1)
+        await clock.advance(BASH_CLEANUP_DEADLINE_MS)
+        expect(running().size).toBe(0)
+        expect(hasRunningBoxCommands('squad_test')).toBe(false)
+      }
+    } finally {
+      resetCommandDrainForTests()
+    }
   })
 })
