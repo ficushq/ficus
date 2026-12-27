@@ -329,10 +329,10 @@ assert_store_cleanup_reads_docker_home() {
       . "$1"
       STATE_DIR=$2 WORK=$2/work SCAN_UNTIL=$(($(now) + 60))
       mkdir "$WORK"
-      printf "mounts=%s " "$(mounts_below "/home/$3" | wc -l)"
-      if scan_owner box "$3" "/home/$3"; then echo read; else echo "$SCAN_ERROR"; fi
+      read_owner false box "$3" "/home/$3" 2>/dev/null
+      echo "problems=$INCOMPLETE_COUNT $INCOMPLETE"
     ' _ "${TARGET%/*}/nix-store-cleanup.sh" "$state" "$BOX"
-  )" 'mounts=0 read'
+  )" 'problems=0 '
   rm -rf -- "$state"
   docker_box rm --force "$cid" >/dev/null
   docker_box volume rm store-cleanup-data >/dev/null

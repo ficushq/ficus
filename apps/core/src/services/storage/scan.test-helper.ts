@@ -20,7 +20,7 @@ export function localRunner(root: string): SshRunner & { commands: string[] } {
     async run(_machine, command, opts): Promise<SshResult> {
       commands.push(command)
       const local = command
-        .replace('sudo -n ', '')
+        .replaceAll('sudo -n ', '')
         .replace('ionice -c 3 ', '')
         // `/home` is where the measured directories live: df reads it, and each one is located below it.
         .replaceAll('/home', `${root}/home`)

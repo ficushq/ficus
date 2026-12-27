@@ -30,7 +30,9 @@ STATE_DIR="${FICUS_HOST_ROOT}/var/lib/ficus/nix-store-cleanup"
 STATUS_FILE="${STATE_DIR}/status.json"
 ROOTS_DIR="${FICUS_HOST_ROOT}/nix/var/nix/gcroots/ficus"
 ARCHIVE_DIR="${FICUS_HOST_ROOT}/opt/ficus/archive"
+CACHE_DIR="${FICUS_HOST_ROOT}/opt/ficus/cache"
 BOX_TMP_ROOT="${FICUS_HOST_ROOT}/var/lib/ficus/box-tmp"
+SETTINGS_FILE="${FICUS_HOST_ROOT}/etc/ficus/nix-store-cleanup.env"
 # Held shared by provision, restore and removal (hold_nix_store in
 # box-provision.sh), which also stop this service. Bootstrap stops it too.
 STORE_LOCK="${FICUS_HOST_ROOT}/run/ficus-nix-store.lock"
@@ -72,8 +74,18 @@ setting() {
     *) if [ "$((10#$1))" -ge "$3" ]; then printf '%s' "$((10#$1))"; else printf '%s' "$2"; fi ;;
   esac
 }
+# systemd gives the service these settings; a manual run reads the same file.
+host_setting() {
+  [ -r "${SETTINGS_FILE}" ] || return 0
+  sed -n "s/^[[:space:]]*$1=//p" "${SETTINGS_FILE}" | tail -n 1 | tr -d "\"'[:space:]"
+}
+for name in FICUS_NIX_CLEANUP_MODE FICUS_NIX_CLEANUP_DISK_PERCENT FICUS_NIX_CLEANUP_MIN_MB \
+  FICUS_NIX_CLEANUP_UNUSED_DAYS FICUS_ARCHIVE_RETENTION_DAYS; do
+  [ -n "${!name:-}" ] || printf -v "${name}" '%s' "$(host_setting "${name}")"
+done
 # Deleting is opt-in for now: without a setting a machine only reports.
 MODE="${FICUS_NIX_CLEANUP_MODE:-dry-run}"
+case "${MODE}" in auto | off) ;; *) MODE=dry-run ;; esac
 DISK_PERCENT="$(setting "${FICUS_NIX_CLEANUP_DISK_PERCENT:-}" 80 0)"
 MIN_MB="$(setting "${FICUS_NIX_CLEANUP_MIN_MB:-}" 1024 0)"
 UNUSED_DAYS="$(setting "${FICUS_NIX_CLEANUP_UNUSED_DAYS:-}" 3 1)"
@@ -145,7 +157,7 @@ CONTENT_FILES=(
   -o -name '*.pc' -o -name '*.cmake' -o -name CMakeCache.txt -o -name build.ninja -o -name Makefile
   -o -name '*.mk' -o -name pyvenv.cfg -o -name '.env*' -o -name '.bash*' -o -name '.profile' -o -name '.zsh*'
   -o -name '*.service' -o -path '*/.devbox/*' -o -path '*/.ficus/*' -o -path '*/.config/*'
-  -o -path "${FICUS_HOST_ROOT}/etc/*"
+  -o -path "$(readlink -f "${FICUS_HOST_ROOT}/etc")/*"
 )
 
 # Files that may name a package without that keeping it (a known limit): the
@@ -155,7 +167,107 @@ MENTION_FILES=(
   -o -name '*.conf' -o -name '*.txt' -o -name '*.md' -o -name '*.xml' -o -name '*.sh' -o -name '*.py' -o -name '*.log'
 )
 
-# scan_owner <kind> <name> <directory>...: refresh refs/<kind>/<name>. On failure
+# Print the file systems mounted below $1, which find -xdev leaves out without a
+# word. Rootless Docker mounts its containers in a namespace of its own, where this
+# process does not see them; anything it does mount here is below its data
+# directory. That, the archives (read separately) and the download cache (no
+# packages) are left out on purpose. A mounted single file is read like any other.
+mounts_below() {
+  local point
+  awk -v dir="${1%/}/" -v archive="${ARCHIVE_DIR}/" -v cache="${CACHE_DIR}/" '
+    { point = $5 "/" }
+    index(point, dir) == 1 && $5 != substr(dir, 1, length(dir) - 1) && !index(point, "/.local/share/docker/") &&
+      index(point, archive) != 1 && index(point, cache) != 1 { print $5 }
+  ' "${FICUS_HOST_ROOT}/proc/self/mountinfo" >"${WORK}/mounts" || return 1
+  while IFS= read -r point; do
+    [ -f "$(printf '%b' "${point}")" ] || printf '%s\n' "${point}"
+  done <"${WORK}/mounts"
+}
+
+# True when $1 is one of the paths in ${WORK}/dirs or below one.
+already_read() {
+  awk -v path="$1/" 'index(path, ($0 == "/" ? "" : $0) "/") == 1 { found = 1; exit } END { exit !found }' "${WORK}/dirs"
+}
+
+# What scan_owner does not have to follow a link to: other homes are read on their
+# own, and the rest belongs to the distribution, Nix, the kernel or this script.
+outside() {
+  local path="${1#"${FICUS_HOST_ROOT}"}"
+  case "${path}/" in
+    / | // | /home/* | /root/* | /usr/* | /bin/* | /sbin/* | /lib/* | /lib32/* | /lib64/* | /libx32/* | /boot/* | /nix/* | \
+      /proc/* | /sys/* | /dev/* | /run/* | /var/lib/ficus/*) return 0 ;;
+  esac
+  case "$1/" in "${ARCHIVE_DIR}"/* | "${CACHE_DIR}"/*) return 0 ;; esac
+  return 1
+}
+
+# collect_dirs <follow> <path>...: write the real paths to read to ${WORK}/dirs.
+# find does not follow links, not even a path it is given. With follow=true also
+# add what links inside them lead to elsewhere (/srv/app on a data disk); a box is
+# never followed, so that it cannot send root through the machine.
+collect_dirs() {
+  local follow="$1" path real added
+  shift
+  : >"${WORK}/dirs"
+  for path in "$@"; do
+    real="$(readlink -f "${path}")" && [ -d "${real}" ] ||
+      { SCAN_ERROR="${path} does not lead to a directory"; return 1; }
+    printf '%s\n' "${real}" >>"${WORK}/dirs"
+  done
+  "${follow}" || return 0
+  # Each round reads only what the previous one added.
+  cp "${WORK}/dirs" "${WORK}/round" || return 1
+  for _ in 1 2 3 4 5; do
+    tr '\n' '\0' <"${WORK}/round" >"${WORK}/round0"
+    # shellcheck disable=SC2016  # expanded by the inner shell
+    timeout "$(owner_left)" xargs -0 sh -c 'exec find "$@" -xdev -type d -path "*/.local/share/docker" -prune -o -type l \( -xtype d -o -xtype f \) -print0' sh \
+      <"${WORK}/round0" >"${WORK}/found" 2>"${WORK}/errors"
+    local rc=$?
+    if [ "${rc}" -ne 0 ] && { [ "${rc}" -ne 123 ] || ! only_vanished "${WORK}/errors"; }; then
+      SCAN_ERROR="$(scan_error "${rc}" 'its links could not be listed')"
+      return 1
+    fi
+    xargs -0 -r readlink -z -f -- <"${WORK}/found" 2>/dev/null | tr '\n\0' '\001\n' | sort -u >"${WORK}/targets"
+    : >"${WORK}/round"
+    added=false
+    while IFS= read -r real; do
+      outside "${real}" || already_read "${real}" || {
+        # A name with a line break does not exist in this form.
+        [ -e "${real}" ] || { SCAN_ERROR="a link leads to a path that could not be read: ${real}"; return 1; }
+        printf '%s\n' "${real}" >>"${WORK}/dirs"
+        printf '%s\n' "${real}" >>"${WORK}/round"
+        added=true
+      }
+    done <"${WORK}/targets"
+    "${added}" || return 0
+  done
+  SCAN_ERROR='its links lead on too far'
+  return 1
+}
+
+# read_owner <follow> <kind> <name> <path>...: everything an owner needs, or a
+# reason in the report why the picture is incomplete.
+read_owner() {
+  local follow="$1" kind="$2" name="$3" path mounted
+  shift 3
+  SCAN_ERROR='its directories could not be found'
+  collect_dirs "${follow}" "$@" || { incomplete "${name}: ${SCAN_ERROR}"; return; }
+  set --
+  while IFS= read -r path; do
+    set -- "$@" "${path}"
+    mounted="$(mounts_below "${path}")" || { incomplete "${name}: the mounts of this machine could not be read"; return; }
+    [ -z "${mounted}" ] ||
+      incomplete "${name}: a mounted file system is not read: $(printf '%s\n' "${mounted}" | sed -n 1p)"
+  done <"${WORK}/dirs"
+  if ! scan_owner "${kind}" "${name}" "$@" </dev/null; then
+    incomplete "${name}: ${SCAN_ERROR}"
+  elif [ ! -d "$1" ]; then
+    # Gone meanwhile: it looks empty, not unreadable.
+    incomplete "${name}: $1 went away while it was read"
+  fi
+}
+
+# scan_owner <kind> <name> <real path>...: refresh refs/<kind>/<name>. On failure
 # SCAN_ERROR says what could not be read.
 #
 # Links are read completely every time. Contents are read completely the first
@@ -171,7 +283,9 @@ scan_owner() {
   [ ! -f "${refs}.scan" ] || read -r full last <"${refs}.scan"
   full="$(epoch "${full}")"
   last="$(epoch "${last}")"
-  if [ ! -f "${refs}.content" ] || [ "${last}" -gt "${started}" ] || [ "$((started - full))" -ge "${FULL_SCAN_SECONDS}" ]; then
+  # A directory that is new to this owner has files older than the last scan.
+  printf '%s\n' "$@" | sort >"${WORK}/owner-dirs"
+  if ! cmp -s "${WORK}/owner-dirs" "${refs}.dirs" || [ ! -f "${refs}.content" ] || [ "${last}" -gt "${started}" ] || [ "$((started - full))" -ge "${FULL_SCAN_SECONDS}" ]; then
     full="${started}"
     last=0
   fi
@@ -184,7 +298,7 @@ scan_owner() {
   : >"${WORK}/files"
   : >"${WORK}/devbox"
   timeout "$(owner_left)" find "$@" -xdev \
-    \( -type d \( -path '*/.local/share/docker' -o -path "${ARCHIVE_DIR}" -o -path "${FICUS_HOST_ROOT}/opt/ficus/cache" \) -prune \) \
+    \( -type d \( -path '*/.local/share/docker' -o -path "${ARCHIVE_DIR}" -o -path "${CACHE_DIR}" \) -prune \) \
     -o \( -type d -name .devbox -fprintf "${WORK}/devbox" '%p\0' \) \
     -o \( -type l -lname '/nix/store/*' -fprintf "${WORK}/links" '%l\n' \) \
     -o \( -type f -newerct "${newer}" \( "${CONTENT_FILES[@]}" \) -fprintf "${WORK}/files" '%D:%i %p\0' \) \
@@ -220,7 +334,7 @@ scan_owner() {
     cat "${WORK}/devbox" >>"${WORK}/devbox-dirs" || return 1
   [ "${last}" -gt 0 ] || rm -f "${refs}.mentions"
   scan_mentions "${refs}"
-  printf '%s %s\n' "${full}" "${started}" >"${refs}.scan"
+  mv -f "${WORK}/owner-dirs" "${refs}.dirs" && printf '%s %s\n' "${full}" "${started}" >"${refs}.scan"
 }
 
 # Why a read ended: the exit status of find or xargs, and what it said.
@@ -275,40 +389,26 @@ owner_home() {
   esac
 }
 
-# File systems mounted below $1 (as mountinfo writes them), which find -xdev
-# leaves out without a word. Rootless Docker mounts its containers in a namespace
-# of its own, where this process does not see them; anything it does mount here is
-# below its data directory, which is left out on purpose (a known limit).
-mounts_below() {
-  awk -v dir="$1/" 'index($5, dir) == 1 && index($5 "/", "/.local/share/docker/") == 0 { print $5 }' \
-    "${FICUS_HOST_ROOT}/proc/self/mountinfo"
-}
-
 scan_homes() {
-  local home name kind real mounted
+  local home name
   list_homes >"${WORK}/homes" || { incomplete 'the homes could not be listed'; return; }
   while IFS= read -r home; do
-    [ -d "${home}" ] || continue
+    # An account may have no home; a link that leads nowhere may be a missing disk.
+    [ -d "${home}" ] || [ -L "${home}" ] || continue
     if scan_expired; then incomplete 'time ran out while reading homes'; return; fi
     name="$(home_owner "${home}")"
     case "${name}" in
       '' | *[!A-Za-z0-9._+@-]*) incomplete "unexpected home name ${home}"; continue ;;
     esac
-    kind=home
-    case "${name}" in box_*) kind=box ;; esac
     # /home is root's, so a link in it is the operator's.
-    real="$(readlink -f "${home}")" || { incomplete "${home} could not be resolved"; continue; }
-    mounted="$(mounts_below "${real}")" || { incomplete 'the mounts of this machine could not be read'; return; }
-    [ -z "${mounted}" ] ||
-      incomplete "${name}: a mounted file system is not read: $(printf '%s\n' "${mounted}" | sed -n 1p)"
-    set -- "${real}"
-    [ "${kind}" = home ] || [ ! -d "${BOX_TMP_ROOT}/${name}" ] || set -- "$@" "${BOX_TMP_ROOT}/${name}"
-    # A home that went away meanwhile looks empty, not unreadable.
-    if ! scan_owner "${kind}" "${name}" "$@" </dev/null; then
-      incomplete "${name}: ${SCAN_ERROR}"
-    elif [ ! -d "${real}" ]; then
-      incomplete "${name}: the home went away while it was read"
-    fi
+    case "${name}" in
+      box_*)
+        set -- "${home}"
+        [ ! -e "${BOX_TMP_ROOT}/${name}" ] || set -- "$@" "${BOX_TMP_ROOT}/${name}"
+        read_owner false box "${name}" "$@" </dev/null
+        ;;
+      *) read_owner true home "${name}" "${home}" </dev/null ;;
+    esac
   done <"${WORK}/homes"
 }
 
@@ -316,10 +416,10 @@ scan_machine() {
   local dir
   set --
   for dir in etc usr/local opt srv; do
-    [ ! -d "${FICUS_HOST_ROOT}/${dir}" ] || set -- "$@" "${FICUS_HOST_ROOT}/${dir}"
+    [ ! -e "${FICUS_HOST_ROOT}/${dir}" ] && [ ! -L "${FICUS_HOST_ROOT}/${dir}" ] || set -- "$@" "${FICUS_HOST_ROOT}/${dir}"
   done
   [ "$#" -gt 0 ] || return 0
-  scan_owner machine host "$@" || incomplete "machine configuration: ${SCAN_ERROR}"
+  read_owner true machine host "$@"
 }
 
 # The retention of box archives, a step of its own next to the package cleanup.
@@ -340,6 +440,7 @@ prune_archives() {
 # An archive never changes, so its unpacked content is read once.
 scan_archives() {
   local file name refs stamp statuses
+  [ ! -L "${ARCHIVE_DIR}" ] || { incomplete "${ARCHIVE_DIR} does not lead to a directory"; return; }
   [ -d "${ARCHIVE_DIR}" ] || return 0
   mkdir -p "${STATE_DIR}/refs/archive" || { incomplete 'state could not be written'; return; }
   find "${ARCHIVE_DIR}" -mindepth 1 -maxdepth 1 -type f >"${WORK}/archives" ||
@@ -387,7 +488,7 @@ forget_removed_owners() {
       fi
       rm -rf "${ROOTS_DIR:?}/${kind}/${name}"
       rm -f "${STATE_DIR}/refs/${kind}/${name}" "${STATE_DIR}/refs/${kind}/${name}.content" \
-        "${STATE_DIR}/refs/${kind}/${name}.mentions" "${entry}"
+        "${STATE_DIR}/refs/${kind}/${name}.mentions" "${STATE_DIR}/refs/${kind}/${name}.dirs" "${entry}"
     done
   done
 }
@@ -702,17 +803,19 @@ delete_unused() {
 # ---------------------------------------------------------------------------
 
 # The file Core reads with the disk usage (parseNixStoreStatus in
-# apps/core/src/services/storage/nix-store.ts). World-readable: sizes only.
+# apps/core/src/services/storage/nix-store.ts), through sudo. Only root may read
+# it: the reasons for an incomplete run name paths inside homes, which boxes must
+# not see of each other. The mode is the configured one, also in a manual dry run.
 write_status() {
   local at=null freed=null paths=null count bytes
   [ ! -f "${STATE_DIR}/last-cleanup" ] || read -r at freed paths <"${STATE_DIR}/last-cleanup"
   count="$(find "${ARCHIVE_DIR}" -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ')"
   bytes="$(find "${ARCHIVE_DIR}" -maxdepth 1 -type f -printf '%s\n' 2>/dev/null | awk '{ sum += $1 } END { printf "%.0f", sum }')"
   printf '{"version":1,"mode":"%s","result":"%s","checkedAt":%s,"storeBytes":%s,"storePaths":%s,"unusedBytes":%s,"unusedPaths":%s,"readyBytes":%s,"lastCleanupAt":%s,"lastCleanupBytes":%s,"lastCleanupPaths":%s,"archives":%s,"archiveBytes":%s,"archivesRemoved":%s,"incompleteCount":%s,"incomplete":[%s],"mentionsComplete":%s,"largest":[%s]}\n' \
-    "$("${DRY_RUN}" && echo dry-run || echo auto)" "$1" "$(now)" "${STORE_BYTES}" "${STORE_PATHS}" "${UNUSED_BYTES}" "${UNUSED_PATHS}" "${READY_BYTES}" \
+    "${MODE}" "$1" "$(now)" "${STORE_BYTES}" "${STORE_PATHS}" "${UNUSED_BYTES}" "${UNUSED_PATHS}" "${READY_BYTES}" \
     "${at}" "${freed}" "${paths}" "${count}" "${bytes}" "${ARCHIVES_REMOVED}" \
     "${INCOMPLETE_COUNT}" "${INCOMPLETE}" "${MENTIONS_COMPLETE}" "${LARGEST}" >"${STATUS_FILE}.new" &&
-    chmod 0644 "${STATUS_FILE}.new" && mv -f "${STATUS_FILE}.new" "${STATUS_FILE}"
+    chmod 0600 "${STATUS_FILE}.new" && mv -f "${STATUS_FILE}.new" "${STATUS_FILE}"
   log "result: $1"
 }
 
@@ -782,8 +885,7 @@ main() {
   [ -x "${NIX_STORE}" ] || { log 'Nix is not installed'; return 0; }
   [ -d "${STATE_DIR%/*}" ] || install -d -m 0755 "${STATE_DIR%/*}" || return 1
   mkdir -p "${STATE_DIR}/refs" "${ROOTS_DIR}" || return 1
-  # The status is for Core's SSH user; everything else here stays root's.
-  chmod 0755 "${STATE_DIR}" "${ROOTS_DIR}" && chmod 0700 "${STATE_DIR}/refs" || return 1
+  chmod 0700 "${STATE_DIR}" && chmod 0755 "${ROOTS_DIR}" || return 1
   exec 7>>"${STATE_DIR}/lock" || return 1
   flock -n -x 7 || { log 'already running'; return 0; }
   local last
@@ -792,6 +894,9 @@ main() {
     log 'checked less than a day ago'
     return 0
   fi
+  # find is given real paths. A link that leads nowhere stays one: see scan_archives.
+  [ ! -d "${ARCHIVE_DIR}" ] || ARCHIVE_DIR="$(readlink -f "${ARCHIVE_DIR}")" || return 1
+  [ ! -d "${CACHE_DIR}" ] || CACHE_DIR="$(readlink -f "${CACHE_DIR}")" || return 1
   WORK="${STATE_DIR}/work"
   rm -rf "${WORK}" && mkdir "${WORK}" || return 1
   trap on_signal TERM INT HUP

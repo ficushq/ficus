@@ -197,7 +197,7 @@ expect_eq 'first run: logs the largest packages by name' "$(grep -c 'DRY RUN   1
 expect_eq 'first run: logs what qualifies' "$(grep -c 'would delete now: 0 paths' "${R}/log")" 1
 expect_eq 'first run: reports the store' "$(status storePaths) $(status storeBytes) $(status unusedPaths)" "12 $((2362 * 1048576 + 1000)) 5"
 expect_eq 'first run: reports the archives and no deletion' "$(status archives) $(status lastCleanupAt)" '1 None'
-expect_eq 'first run: Core can read the status' "$(stat -c %a "$(STATE)/status.json") $(stat -c %a "$(STATE)")" '644 755'
+expect_eq 'first run: only root can read the status' "$(stat -c %a "$(STATE)/status.json") $(stat -c %a "$(STATE)")" '600 700'
 expect_eq 'first run: leaves no work files' "$([ -e "$(STATE)/work" ] && echo left || echo clean)" clean
 
 run_cleanup
@@ -233,6 +233,13 @@ expect_eq 'but logs both' \
   "$(grep -c 'box archives: DRY RUN 1 older than 14 days would be removed' "${R}/log") $(grep -c 'would delete now: 5 paths' "${R}/log")" '1 1'
 run_cleanup --dry-run
 expect_eq 'a manual dry run deletes nothing in any mode' "$(left) $(ls "${R}/opt/ficus/archive" | wc -l | tr -d ' ')" "${ALL} 1"
+mkdir "${R}/etc/ficus"
+printf '# comment\nFICUS_NIX_CLEANUP_MODE="auto"\nFICUS_NIX_CLEANUP_UNUSED_DAYS=9\n' >"${R}/etc/ficus/nix-store-cleanup.env"
+MODE='' run_cleanup --dry-run
+expect_eq 'a manual dry run uses and reports the settings of the machine, and still deletes nothing' \
+  "$(status mode) $(status result) $(left) $(grep -c 'at least 9 day' "${R}/log")" "auto dry-run ${ALL} 1"
+rm -r "${R}/etc/ficus"
+run_cleanup --dry-run
 expect_eq 'the report names the largest packages and who mentions them' \
   "$(status largest)" "[{'name': 'go', 'bytes': $((1700 * 1048576 + 1000)), 'paths': 3, 'mentionedIn': ['box/box_aaaaaaaaaaaa']}, {'name': 'shared', 'bytes': $((9 * 1048576)), 'paths': 1, 'mentionedIn': []}, {'name': 'new', 'bytes': $((7 * 1048576)), 'paths': 1, 'mentionedIn': []}]"
 
@@ -433,6 +440,73 @@ expect_eq 'then nothing is unused' "$(wc -l <"$(STATE)/unused" | tr -d ' ')" 0
 rm -rf "${R}/home/operator"
 run_cleanup --dry-run
 expect_eq 'only the home that is gone is forgotten' "$(roots home/operator) $(roots home/+srv+app) $(roots home/+root)" ' m i'
+
+# --- directories that are links, and mounts ---------------------------------------------
+new_host
+mkdir -p "${R}/data/srv" "${R}/data/app/bin" "${R}/data/tools" "${R}/opt"
+ln -s "/nix/store/$(pkg m new-1.0)" "${R}/data/srv/new"
+ln -s "${R}/data/srv" "${R}/srv"
+# A link inside a directory of the machine, to one that leads on to a file.
+printf '#!/nix/store/%s/bin/sh\n' "$(pkg g go-1.25)" >"${R}/data/tools/run"
+chmod +x "${R}/data/tools/run"
+ln -s "${R}/data/tools/run" "${R}/data/app/bin/run"
+ln -s "${R}/data/app" "${R}/opt/app"
+ln -s "${R}" "${R}/opt/host"
+run_cleanup
+age_unused
+run_cleanup
+expect_eq 'what a linked directory of the machine names is kept' "$(left) $(status result) $(roots machine/host)" "${ALL} dry-run gkm"
+rm "${R}/srv"
+ln -s "${R}/data/missing-disk" "${R}/srv"
+run_cleanup --dry-run
+expect_eq 'a link that leads nowhere makes the run incomplete' "$(status result) $(status incomplete | grep -c 'host: .*/srv does not lead to a directory')" 'incomplete 1'
+rm "${R}/srv"
+
+# A directory an owner did not have before is read completely, whatever its age.
+# The clock runs ahead, so that the file is older than the last scan.
+new_host
+real_date=$(command -v date)
+printf '#!/bin/sh\n[ "$*" = +%%s ] || exec %s "$@"\necho $(($(%s +%%s) + $(cat "$FICUS_HOST_ROOT/ahead")))\n' "${real_date}" "${real_date}" >"${TMP}/bin/date"
+chmod +x "${TMP}/bin/date"
+echo 500 >"${R}/ahead"
+mkdir -p "${R}/data/late"
+printf '#!/nix/store/%s/bin/sh\n' "$(pkg m new-1.0)" >"${R}/data/late/run"
+chmod +x "${R}/data/late/run"
+run_cleanup
+ln -s "${R}/data/late" "${R}/opt/late"
+echo 1000 >"${R}/ahead"
+run_cleanup --dry-run
+rm "${TMP}/bin/date"
+expect_eq 'a newly linked directory is read completely' "$(roots machine/host)" km
+
+for place in srv/disk var/lib/ficus/box-tmp/box_aaaaaaaaaaaa/tmp/disk usr/local/lib/disk home/operator/disk; do
+  new_host
+  mkdir -p "${R}/${place}"
+  run_cleanup
+  age_unused
+  echo "2 1 0:50 / ${R}/${place} rw - ext4 /dev/y rw" >>"${R}/proc/self/mountinfo"
+  run_cleanup
+  expect_eq "a mount at ${place} stops the deletion and is named" \
+    "$(left) $(status result) $(status incomplete | grep -c "a mounted file system is not read: ${R}/${place}")" "${ALL} incomplete 1"
+done
+new_host
+mkdir -p "${R}/opt/ficus/cache/nix"
+touch "${R}/etc/resolv.conf"
+{
+  echo "2 1 0:50 / ${R}/opt/ficus/archive rw - ext4 /dev/y rw"
+  echo "3 1 0:51 / ${R}/opt/ficus/cache/nix rw - ext4 /dev/z rw"
+  echo "4 1 0:52 / ${R}/etc/resolv.conf rw - ext4 /dev/z rw"
+  echo "5 1 0:53 / ${R}/home/box_aaaaaaaaaaaa rw - ext4 /dev/z rw"
+} >>"${R}/proc/self/mountinfo"
+run_cleanup
+expect_eq 'mounted archives, cache, single files and whole homes are read or left out on purpose' "$(status result) $(status incompleteCount)" 'dry-run 0'
+mv "${R}/opt/ficus/archive" "${R}/archive-disk"
+ln -s "${R}/archive-disk" "${R}/opt/ficus/archive"
+run_cleanup --dry-run
+expect_eq 'archives behind a link are read' "$(status archives) $(roots archive/box_bbbbbbbbbbbb-1000.tar.gz)" '1 f'
+rm -r "${R}/archive-disk"
+run_cleanup --dry-run
+expect_eq 'archives that are missing behind a link make the run incomplete' "$(status result) $(roots archive/box_bbbbbbbbbbbb-1000.tar.gz)" 'incomplete f'
 
 # --- interruption ----------------------------------------------------------------------
 new_host

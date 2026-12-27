@@ -43,7 +43,7 @@ export const DETAIL_SEGMENTS = 5
 const prefix = (seconds: number) => `sudo -n timeout -k 5s ${seconds}s nice -n 19 ionice -c 3 xargs -0 -r -n 1 sh -c`
 const PREFIX = prefix(CHUNK_TIMEOUT_SECONDS)
 /** The df reading, then (after \\1) the machine's Nix store status, which only its cleanup writes. */
-const DF = `export LC_ALL=C; df -B1 --output=used,size /home; printf '\\001'; head -c 16384 ${NIX_STORE_STATUS_PATH} 2>/dev/null; printf '\\0';`
+const DF = `export LC_ALL=C; df -B1 --output=used,size /home; printf '\\001'; sudo -n head -c 16384 ${NIX_STORE_STATUS_PATH} 2>/dev/null; printf '\\0';`
 
 /** Enters "$1", and fails unless that is where the kernel says it is (/home itself may be a link). */
 const ENTER =

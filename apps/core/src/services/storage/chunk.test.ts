@@ -48,7 +48,7 @@ describe('chunk protocol', () => {
     expect(TOTAL_SSH_TIMEOUT_MS).toBe((180 + 5 + 15) * 1000)
     expect(TOTAL_COMMAND).toBe(
       'export LC_ALL=C; df -B1 --output=used,size /home; ' +
-        "printf '\\001'; head -c 16384 /var/lib/ficus/nix-store-cleanup/status.json 2>/dev/null; printf '\\0'; " +
+        "printf '\\001'; sudo -n head -c 16384 /var/lib/ficus/nix-store-cleanup/status.json 2>/dev/null; printf '\\0'; " +
         'sudo -n timeout -k 5s 180s nice -n 19 ionice -c 3 xargs -0 -r -n 1 sh -c ' +
         '\'cd -P -- "$1" 2>/dev/null && here="$(/bin/pwd -P; echo x)" && ' +
         '[ "${here%?x}" = "$(cd -P /home && /bin/pwd -P)${1#/home}" ] && ' +
@@ -79,6 +79,28 @@ describe('chunk protocol', () => {
       [false, null, 0],
     ])
     expect(parseChunkOutput('', 1).paths[0]!.complete).toBe(false)
+  })
+
+  test('a refused sudo or a missing status leaves the disk reading intact', () => {
+    const bin = mkdtempSync(join(tmpdir(), 'storage-sudo-'))
+    try {
+      const df = "#!/bin/sh\necho '  Used 1B-blocks'; echo '10 20'\n"
+      writeFileSync(join(bin, 'df'), df, { mode: 0o755 })
+      for (const sudo of [
+        'echo "sudo: a password is required" >&2; exit 1',
+        'shift; [ "$1" = head ] && exec "$@"; exit 1',
+      ]) {
+        writeFileSync(join(bin, 'sudo'), `#!/bin/sh\n${sudo}\n`, { mode: 0o755 })
+        const result = Bun.spawnSync(['sh', '-c', TOTAL_COMMAND], { env: { PATH: `${bin}:${process.env.PATH}` } })
+        expect(parseChunkOutput(result.stdout.toString(), 1)).toMatchObject({
+          disk: { usedBytes: 10, totalBytes: 20 },
+          nixStore: null,
+          paths: [{ complete: false }],
+        })
+      }
+    } finally {
+      rmSync(bin, { recursive: true, force: true })
+    }
   })
 
   test('the Nix store status travels with the df reading and never disturbs it', () => {

@@ -53,6 +53,11 @@ The Docker runtime is separate: each sandbox has its own store there, and
      everything in `.devbox`, `.ficus` and `.config`. The first run reads all of
      them, later runs only what changed, and every 30 days all again;
    - for an archive, its whole unpacked content, once.
+
+   A directory of the machine that is itself a link is read where it leads. So is
+   what links inside machine directories and other homes lead to elsewhere, such as
+   `/srv/app` on a data disk. Links out of a box home are not followed.
+
 3. **GC roots.** Gives each owner real roots in
    `/nix/var/nix/gcroots/ficus/<box|home|machine|archive>/<name>/`. New roots are
    added before outdated ones are removed. Nix then also keeps everything those
@@ -68,8 +73,8 @@ The Docker runtime is separate: each sandbox has its own store there, and
 - The mode is `auto`, and the run is not a manual `--dry-run`.
 - Every reference in step 2 could be read in this run. One home or recent archive
   that cannot be read stops the deletion for the whole machine. So does a file
-  system mounted inside a home, which is not read. The status and the log name the
-  box or path, so that one box does not stop a machine unnoticed. Such a run still
+  system mounted inside anything that is read, because it is not read itself. The report and the log name
+  the box or path, so that one box does not stop a machine unnoticed. Such a run still
   makes the report, marked as incomplete, but nothing it finds counts towards the
   days below.
 - The disk of `/nix` is at least 80% full, and at least 1 GiB can go.
@@ -101,10 +106,20 @@ the Devbox state of every box is read once more.
 
 ## Restored boxes
 
-An archive keeps its packages for as long as the archive exists. If a home is
-restored after that, or on another machine, provisioning runs `devbox install`
-from the `devbox.json` and lock file in the home, which downloads the packages
-again.
+An archive on the machine keeps its packages for as long as the archive exists.
+What happens after that depends on what is restored:
+
+- **Core's restore and a migration to another machine** carry only `workspace`
+  and `.private`. The new box has a new `~/.ficus`, so Core installs its own
+  Devbox set there from scratch. Nothing in the archive is needed for that.
+- **A project in `workspace` with its own Devbox or Nix files** is not installed by
+  provisioning. The next `devbox` command in that project downloads what is
+  missing; programs and Python environments built with a package that is gone have
+  to be built again.
+- **A whole home unpacked by hand** from `/opt/ficus/archive` brings the old
+  `~/.ficus/devbox/.seeded`. Core takes that as "already installed" and skips the
+  installation. If the packages are gone, run `devbox install` in `~/.ficus/devbox`
+  as the box user.
 
 ## Box archives
 
@@ -128,14 +143,16 @@ Defaults apply without any file. To change them on a machine, write
 | `FICUS_NIX_CLEANUP_UNUSED_DAYS`  | `3`       | How long a package must have been unused (at least 1)                |
 | `FICUS_ARCHIVE_RETENTION_DAYS`   | `14`      | Age after which the cleanup deletes a box archive                    |
 
-An invalid value means the default.
+An invalid value means the default. A manual `--dry-run` uses the same file, but
+never deletes.
 
 ## Checking a machine
 
 `ficus system storage` has a `nixStore` entry per machine: size of the store,
 how much is unused, the last check and its result, what made it incomplete, the
 largest unused packages and who mentions them, the last deletion, and the box
-archives. It is read with the disk usage during a storage scan. As root on
+archives. It is read with the disk usage during a storage scan. Only root can read
+the file on the machine, because it can name paths inside homes. As root on
 the machine:
 
 ```bash
