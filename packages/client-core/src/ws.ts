@@ -1,3 +1,5 @@
+import { isAccessClose } from '@ficus/shared'
+
 /**
  * Minimal reconnecting WebSocket client shared across hosts.
  *
@@ -14,7 +16,10 @@ export interface WsClientOptions {
   onOpen?: () => void
   onClose?: (info: { code: number; reason: string }) => void
   onError?: (error: unknown) => void
-  /** Auto-reconnect with exponential backoff (default true). */
+  /**
+   * Auto-reconnect with exponential backoff (default true). Never after the server ended the
+   * access behind the URL (`isAccessClose`): `onClose` gets the reason to show instead.
+   */
   reconnect?: boolean
   reconnectDelayMs?: number
   maxReconnectDelayMs?: number
@@ -76,7 +81,7 @@ export function createWsClient(options: WsClientOptions): WsClient {
     ws.onerror = (err: unknown) => onError?.(err)
     ws.onclose = (event: CloseEvent) => {
       onClose?.({ code: event.code, reason: event.reason })
-      if (!closedByUser && reconnect) scheduleReconnect()
+      if (!closedByUser && reconnect && !isAccessClose(event.code)) scheduleReconnect()
     }
   }
 

@@ -12,6 +12,7 @@ import type {
   MessageSearchResponse,
   MessageSearchScope,
 } from '@ficus/shared'
+import { isHttpResponseError } from '../errors'
 import { parseSSEStream, type SSECallbacks } from '../sse'
 import type { Transport } from '../transport'
 
@@ -162,6 +163,14 @@ function openReconnectableAgentStream(
       }
     } catch (err) {
       if (controller.signal.aborted) return
+      // Signed out, or no longer allowed to read this agent: asking again cannot help.
+      if (reconnecting && isHttpResponseError(err) && (err.status === 401 || err.status === 403)) {
+        callbacks.onError?.(
+          new Error(err.status === 401 ? 'You were signed out.' : 'You no longer have access to this conversation.')
+        )
+        callbacks.onDone?.()
+        return
+      }
       if (retries < maxRetries) {
         reconnecting = true
         callbacks.onDisconnect?.()

@@ -4,10 +4,16 @@ import { requestUpdateCheck } from '../lib/serviceWorker'
 import { SocketLivenessTracker, watchSocketLiveness } from '../lib/socketLiveness'
 import { createSocketHeartbeat, type SocketHeartbeatOptions } from '../lib/socketHeartbeat'
 import { useStableRef } from '../hooks/useStableRef'
+import { ACCESS_ENDED_CLOSE_CODE } from '@ficus/shared'
 
 interface WebSocketProviderProps {
   /** Resolve the WS URL per connection (mints a fresh single-use ticket each time). */
   getUrl: () => Promise<string>
+  /**
+   * The server ended the session behind the socket, with a reason to show. A page still signed in
+   * (another tab signed in again) stays mounted and reconnects.
+   */
+  onAccessEnded?: (reason: string) => void
   /** Heartbeat timing and timers; a test seam, the defaults are the product. */
   heartbeat?: Partial<Pick<SocketHeartbeatOptions, 'intervalMs' | 'timeoutMs' | 'schedule' | 'cancel'>>
   children: ReactNode
@@ -28,10 +34,16 @@ const RECONNECT_BACKOFF = 1.5
 const HEARTBEAT_INTERVAL_MS = 15_000
 const HEARTBEAT_TIMEOUT_MS = 10_000
 
-export function WebSocketProvider({ getUrl, heartbeat: heartbeatOptions, children }: WebSocketProviderProps) {
+export function WebSocketProvider({
+  getUrl,
+  onAccessEnded,
+  heartbeat: heartbeatOptions,
+  children,
+}: WebSocketProviderProps) {
   const [isConnected, setIsConnected] = useState(false)
   const [lastReconnect, setLastReconnect] = useState<{ gapMs: number } | null>(null)
   const heartbeatOptionsRef = useStableRef(heartbeatOptions)
+  const onAccessEndedRef = useStableRef(onAccessEnded)
   // When the page last saw life on the previous connection, for the gap a reconnect reports.
   const lastSeenAtRef = useRef<number | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
@@ -178,6 +190,7 @@ export function WebSocketProvider({ getUrl, heartbeat: heartbeatOptions, childre
         })
         if (!mountedRef.current) return
         setIsConnected(false)
+        if (event.code === ACCESS_ENDED_CLOSE_CODE) onAccessEndedRef.current?.(event.reason)
         reconnectDelayRef.current = Math.min(delay * RECONNECT_BACKOFF, MAX_RECONNECT_DELAY)
 
         reconnectTimeoutRef.current = setTimeout(() => {
@@ -224,7 +237,7 @@ export function WebSocketProvider({ getUrl, heartbeat: heartbeatOptions, childre
       }
       wsRef.current?.close()
     }
-  }, [getUrl, heartbeatOptionsRef])
+  }, [getUrl, heartbeatOptionsRef, onAccessEndedRef])
 
   // Internal implementation — the type safety comes from the overloaded
   // signatures declared on WebSocketContextValue.

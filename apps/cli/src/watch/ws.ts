@@ -1,4 +1,5 @@
 import { createWsClient } from '@ficus/client-core'
+import { isAccessClose } from '@ficus/shared'
 import { config } from '../config'
 
 /** Collection topics whose invalidation hints cover the user's attention surface. */
@@ -29,6 +30,8 @@ export interface HintSocket {
 export function openAttentionSocket(opts: {
   onHint: () => void
   onError: (message: string) => void
+  /** The server ended the access behind the token; nothing will arrive any more. */
+  onEnded: (reason: string) => void
 }): HintSocket | null {
   const token = config.password
   if (!token) return null
@@ -42,6 +45,9 @@ export function openAttentionSocket(opts: {
       }
     },
     onOpen: () => opts.onHint(),
+    onClose: ({ code, reason }) => {
+      if (isAccessClose(code)) opts.onEnded(reason || 'Access to Ficus ended.')
+    },
     onError: (error) => opts.onError(error instanceof Error ? error.message : String(error)),
   })
   return { close: () => client.close() }

@@ -32,6 +32,20 @@ describe('LoginPage auth modes', () => {
     expect(html).not.toContain('Register with Passkey')
   })
 
+  test('says why the server signed the page out, on both sign-in screens', () => {
+    for (const mode of ['passkey', 'password'] as const) {
+      const auth = {
+        authStatus: { authEnabled: true, mode, hasUsers: true, hasAdminUser: true },
+        isAuthenticated,
+        login: async () => {},
+        loginWithToken: async () => {},
+      }
+      const reason = 'Your session ended. Sign in again.'
+      expect(renderToStaticMarkup(<LoginPage auth={{ ...auth, signedOutReason: reason }} />)).toContain(reason)
+      expect(renderToStaticMarkup(<LoginPage auth={auth} />)).not.toContain('role="status"')
+    }
+  })
+
   test('first-run requires the bootstrap password step when mode is password', async () => {
     // Hosted per-tenant instances report mode:'password' (a FICUS_PASSWORD bootstrap
     // credential is provisioned) with no admin yet — the setup UI must gate on it.
