@@ -207,6 +207,14 @@ test('saving a Telegram bot token creates a validated connection with discovered
   expect(JSON.stringify(await db.select().from(secrets))).not.toContain('111:good')
 })
 
+test('an own Slack app can be saved when a connected workspace already uses the name Slack', async () => {
+  const connections = make({ authority: 'platform_broker' })
+  await createManagedSlackConnection(connections.plugins, { displayName: 'Slack' })
+  await connections.configure('slack', { botToken: 'xoxb-good', signingSecret: 'synthetic-signing' }, 'test')
+  const rows = await db.select().from(integrationConnections).where(eq(integrationConnections.providerKey, 'slack'))
+  expect(rows.map((row) => row.displayName).sort()).toEqual(['Slack', 'Slack (2)'])
+})
+
 test('a rejected credential is kept for the card to explain but never served to the transport', async () => {
   const connections = make()
   const view = await connections.configure(

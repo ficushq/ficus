@@ -3,7 +3,7 @@ import type { DecisionAnswer, DecisionQuestions, DeliverySuggestion } from '@fic
 import { db, executions, messages, workStreams } from '../../db'
 import type { DecideOptions, DecisionOutcome } from '../decisions/service'
 import { isAcknowledgement } from '../routing/assistant-routing'
-import { notReplacedMessageSql } from '../../entities/message-time'
+import { fewNotReplacedMessagesSql, notReplacedMessageSql } from '../../entities/message-time'
 
 /*
  * The composer's Interrupt / Follow-up suggestion. Agents handle queued work well, so the question
@@ -169,7 +169,7 @@ export async function buildComposerDeliveryState(
             and(
               eq(messages.agentId, agentId),
               eq(messages.role, 'human'),
-              notReplacedMessageSql,
+              fewNotReplacedMessagesSql(),
               lte(messages.createdAt, new Date(execution.startedAt.getTime() + 5_000))
             )
           )

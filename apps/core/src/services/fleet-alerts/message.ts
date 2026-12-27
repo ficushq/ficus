@@ -180,7 +180,9 @@ function stalledLines(details: Record<string, unknown>, names: FleetIncidentName
     const agentRef = agent ? agentLink(agent, item.agentId!) : undefined
     return [
       `- ${[agentRef, streamLink].filter(Boolean).join(' on ')}: no progress since ${utcMinute(item.since)} (${formatFleetDuration(now.getTime() - item.since.getTime())})` +
-        (item.toolName ? `, in a \`${item.toolName}\` call far past its time limit` : '') +
+        (item.toolName
+          ? `, in a \`${item.toolName}\` call ${item.noAnswer ? 'whose command no longer answers from its sandbox' : 'far past its time limit'}`
+          : '') +
         (item.items ? `, ${item.items} work items` : ''),
     ]
   })

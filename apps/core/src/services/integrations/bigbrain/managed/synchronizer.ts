@@ -21,6 +21,7 @@
 import { and, desc, eq, inArray } from 'drizzle-orm'
 import { MANAGED_BIGBRAIN_UPSTREAM_COMMIT, type ManagedBigbrainCapabilities } from '@ficus/shared/managed-bigbrain'
 import { db, integrationAuditEvents } from '../../../../db'
+import { getPostgresError } from '../../../../db/errors'
 import { createLogger } from '../../../../lib/infra/logger'
 import { isPlatformManaged } from '../../../secrets/managed'
 import type { IntegrationConnectionRecord } from '../../connection-repository'
@@ -291,7 +292,7 @@ function syncErrorCode(error: unknown): string {
     if (!(candidate instanceof Error)) continue
     const validation = /^Integration authentication failed: ([a-z0-9_]{1,48})$/.exec(candidate.message)?.[1]
     if (validation) return validation
-    if ((candidate as { code?: unknown }).code === '23505') return 'connection_conflict'
   }
+  if (getPostgresError(error)?.code === '23505') return 'connection_conflict'
   return 'sync_failed'
 }

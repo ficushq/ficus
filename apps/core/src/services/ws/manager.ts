@@ -13,6 +13,7 @@ import {
 } from '@ficus/shared'
 import type { Identity } from '../rbac'
 import { createLogger, type ScopedLogger } from '../../lib/infra/logger'
+import { ReadGeneration } from '../../lib/infra/read-generation'
 import { getAccessibleSquadIds, hasPermission } from '../rbac'
 import { invalidatePermissionCache } from '../rbac/permissions'
 import { assistantInboxOwner } from '../assistant-inbox'
@@ -20,6 +21,7 @@ import type { ClientMessage, ServerMessage } from './types'
 import { isValidTopic } from './types'
 import { agentChatTypingScope, agentTopicScope, eventSquadId, topicScope, type TopicScope } from './topic-scope'
 import { AgentChatTypingRegistry } from './agent-chat-typing'
+import type { SquadActivityAccess } from '../squad/activity'
 import { loadActivityRowFacts, type ActivityRowFacts } from '../squad-activity/row-context'
 import {
   PresenceRegistry,
@@ -117,6 +119,8 @@ export class WebSocketManager {
   private readonly pendingFarm = new Set<Promise<unknown>>()
   /** Who is typing in which agent's chat (people only; in memory, never stored). */
   private readonly agentChatTyping: AgentChatTypingRegistry
+  /** Raised by every access change, so nothing read before one is cached or acted on after it. */
+  private readonly accessReads = new ReadGeneration()
 
   private readonly log: Pick<ScopedLogger, 'info' | 'warn' | 'error'>
   private readonly now: () => number
@@ -233,13 +237,11 @@ export class WebSocketManager {
 
     if (PEOPLE_TOPICS.has(topic)) {
       // People only, who may see the farm (farm:read); see routes/farm-chat.ts.
-      if (client.identity.type !== 'user' || !(await hasPermission(client.identity, 'farm:read'))) {
-        this.send(client.ws, { type: 'error', code: 'FORBIDDEN_TOPIC', topic, message: 'Forbidden topic' })
-        return
-      }
-      client.subscriptions.add(topic)
-      this.send(client.ws, { type: 'subscribed', topic })
-      if (topic === 'presence') await this.sendPresenceSnapshot(client)
+      const subscribed = await this.withCurrentAccess(
+        async () => client.identity.type === 'user' && hasPermission(client.identity, 'farm:read'),
+        (allowed) => this.answerSubscription(client, topic, allowed)
+      )
+      if (topic === 'presence' && subscribed) await this.sendPresenceSnapshot(client)
       return
     }
 
@@ -273,29 +275,57 @@ export class WebSocketManager {
         return
       }
       const generation = Symbol()
-      const epoch = client.activityAccessEpoch
       client.activityTopicGenerations.set(topic, generation)
-      let access
-      try {
-        access = await this.resolveActivityAccess(client.identity, squadId)
-      } catch (error) {
-        if (client.activityTopicGenerations.get(topic) === generation) client.activityTopicGenerations.delete(topic)
-        throw error
-      }
-      if (!this.isCurrentActivityGeneration(client, topic, generation, epoch)) return
+      let epoch: symbol
+      let access: SquadActivityAccess | null
+      do {
+        epoch = client.activityAccessEpoch
+        try {
+          access = await this.resolveActivityAccess(client.identity, squadId)
+        } catch (error) {
+          if (client.activityTopicGenerations.get(topic) === generation) client.activityTopicGenerations.delete(topic)
+          throw error
+        }
+        if (!this.isCurrentActivityGeneration(client, topic, generation)) return
+        // Access changed during the lookup: ask again, so the page still gets an answer.
+      } while (client.activityAccessEpoch !== epoch)
       if (!access) {
         client.activityTopicGenerations.delete(topic)
         this.send(client.ws, { type: 'error', code: 'FORBIDDEN_TOPIC', topic, message: 'Forbidden topic' })
         return
       }
       client.activityAccessSignatures.set(topic, activityAccessSignature(client.identity, squadId, access))
-    } else if (!(await this.canSubscribe(client, topic))) {
-      this.send(client.ws, { type: 'error', code: 'FORBIDDEN_TOPIC', topic, message: 'Forbidden topic' })
+      this.answerSubscription(client, topic, true)
       return
     }
 
+    await this.withCurrentAccess(
+      () => this.canSubscribe(client, topic),
+      (allowed) => this.answerSubscription(client, topic, allowed)
+    )
+  }
+
+  private answerSubscription(client: Client, topic: Topic, allowed: boolean): boolean {
+    if (!allowed) {
+      this.send(client.ws, { type: 'error', code: 'FORBIDDEN_TOPIC', topic, message: 'Forbidden topic' })
+      return false
+    }
     client.subscriptions.add(topic)
     this.send(client.ws, { type: 'subscribed', topic })
+    return true
+  }
+
+  /**
+   * Checks access and acts on the answer. When access changes while the check is running (see
+   * {@link invalidateAccessCache}), its answer may be from before the change, so it is asked again.
+   * `act` runs in the same tick as the last look at the generation: no change can come in between.
+   */
+  private async withCurrentAccess<T, R>(check: () => Promise<T>, act: (answer: T) => R | Promise<R>): Promise<R> {
+    for (;;) {
+      const isCurrent = this.accessReads.start()
+      const answer = await check()
+      if (isCurrent()) return act(answer)
+    }
   }
 
   unsubscribe(clientId: string, topic: string): void {
@@ -309,12 +339,9 @@ export class WebSocketManager {
     this.send(client.ws, { type: 'unsubscribed', topic })
   }
 
-  private isCurrentActivityGeneration(client: Client, topic: string, generation: symbol, epoch: symbol): boolean {
-    return (
-      this.clients.get(client.id) === client &&
-      client.activityTopicGenerations.get(topic) === generation &&
-      client.activityAccessEpoch === epoch
-    )
+  /** Whether the client's subscription (or its pending request) is still the one `generation` stands for. */
+  private isCurrentActivityGeneration(client: Client, topic: string, generation: symbol): boolean {
+    return this.clients.get(client.id) === client && client.activityTopicGenerations.get(topic) === generation
   }
 
   private isActiveSubscriber(client: Client, topic: Topic): boolean {
@@ -417,22 +444,24 @@ export class WebSocketManager {
       candidates.map(async (client) => {
         if (!this.isActiveSubscriber(client, topic)) return
 
-        const authorized = privateRecipient
-          ? await this.canAccessInboxRecipient(privateRecipient, client)
-          : await this.canReceive(client, topic, scope, currentTopicScope)
-        if (!authorized) return
-        // Even timing-only CI invalidation follows the list fact's read permissions.
-        if (
-          topic === 'workStreamPendingCi' &&
-          (!scope ||
-            scope === 'global' ||
-            !(await hasPermission(client.identity, 'workstreams:read', scope)) ||
-            !(await hasPermission(client.identity, 'integrations:read:github', scope)))
+        await this.withCurrentAccess(
+          async () => {
+            const authorized = privateRecipient
+              ? await this.canAccessInboxRecipient(privateRecipient, client)
+              : await this.canReceive(client, topic, scope, currentTopicScope)
+            if (!authorized || topic !== 'workStreamPendingCi') return authorized
+            // Even timing-only CI invalidation follows the list fact's read permissions.
+            return (
+              !!scope &&
+              scope !== 'global' &&
+              (await hasPermission(client.identity, 'workstreams:read', scope)) &&
+              (await hasPermission(client.identity, 'integrations:read:github', scope))
+            )
+          },
+          (allowed) => {
+            if (allowed && this.isActiveSubscriber(client, topic)) client.ws.send(json)
+          }
         )
-          return
-        if (!this.isActiveSubscriber(client, topic)) return
-
-        client.ws.send(json)
       })
     )
   }
@@ -444,9 +473,8 @@ export class WebSocketManager {
         if (client.subscriptions.has(targetedTopic)) client.activityTopicGenerations.set(targetedTopic, Symbol())
         else client.activityTopicGenerations.delete(targetedTopic)
       } else {
+        // Lookups still running, for a subscription or an event, notice the new epoch and ask again.
         client.activityAccessEpoch = Symbol()
-        for (const topic of client.activityTopicGenerations.keys())
-          if (!client.subscriptions.has(topic)) client.activityTopicGenerations.delete(topic)
       }
     }
     await Promise.all(
@@ -458,7 +486,12 @@ export class WebSocketManager {
             const generation = client.activityTopicGenerations.get(topic)!
             const epoch = client.activityAccessEpoch
             const access = await this.resolveActivityAccess(client.identity, subscribedSquadId)
-            if (!this.isCurrentActivityGeneration(client, topic, generation, epoch) || !client.subscriptions.has(topic))
+            // A newer revalidation answers for this one.
+            if (
+              !this.isCurrentActivityGeneration(client, topic, generation) ||
+              client.activityAccessEpoch !== epoch ||
+              !client.subscriptions.has(topic)
+            )
               return
             const previous = client.activityAccessSignatures.get(topic)
             if (!access) {
@@ -515,13 +548,19 @@ export class WebSocketManager {
       [...this.clients.values()].map(async (client) => {
         if (!this.isActiveSubscriber(client, topic)) return
         const generation = client.activityTopicGenerations.get(topic)!
-        const epoch = client.activityAccessEpoch
-        const access = await this.resolveActivityAccess(client.identity, data.squadId)
-        if (
-          !this.isActiveSubscriber(client, topic) ||
-          !this.isCurrentActivityGeneration(client, topic, generation, epoch)
-        )
-          return
+        let epoch: symbol
+        let access: SquadActivityAccess | null
+        let facts: ActivityRowFacts | undefined
+        do {
+          epoch = client.activityAccessEpoch
+          ;[access, facts] = await Promise.all([
+            this.resolveActivityAccess(client.identity, data.squadId),
+            factsPromise,
+          ])
+          if (!this.isActiveSubscriber(client, topic) || !this.isCurrentActivityGeneration(client, topic, generation))
+            return
+          // Access changed during the lookup: ask again, so the row is neither sent on old access nor lost.
+        } while (client.activityAccessEpoch !== epoch)
         if (!access) {
           client.subscriptions.delete(topic)
           client.activityAccessSignatures.delete(topic)
@@ -545,14 +584,7 @@ export class WebSocketManager {
           })
           if (data.operation === 'delete') return
         }
-        if (!activityEventVisible(access, data) || !this.isActiveSubscriber(client, topic)) return
-        const facts = needsFacts ? await factsPromise : undefined
-        if (
-          needsFacts &&
-          (!this.isActiveSubscriber(client, topic) ||
-            !this.isCurrentActivityGeneration(client, topic, generation, epoch))
-        )
-          return
+        if (!activityEventVisible(access, data)) return
         this.send(client.ws, {
           type: 'event',
           topic,
@@ -612,9 +644,15 @@ export class WebSocketManager {
     }
   }
 
+  /**
+   * Call after a change to access (roles, assignments, scopes) has committed. The next check reads the
+   * new state instead of waiting for a cache's TTL, and a check already running is asked again.
+   * Sockets, and every write that changes roles, live in the API process, so no other process needs
+   * to announce one here. The worker's own permission cache follows within its short TTL.
+   */
   invalidateAccessCache(): void {
-    // Access changed (roles, assignments): re-read permissions now, not after the cache's TTL.
     invalidatePermissionCache()
+    this.accessReads.invalidate()
     for (const client of this.clients.values()) client.accessCache = undefined
     void this.revalidateActivitySubscriptions().catch((error) =>
       console.error('[ws] Activity subscription revalidation failed:', error)
@@ -634,29 +672,35 @@ export class WebSocketManager {
           (client) =>
             this.presence.isAnnounced(client.id) || [...PEOPLE_TOPICS].some((t) => client.subscriptions.has(t))
         )
-        .map(async (client) => {
-          const [reads, talks] = await Promise.all([
-            client.identity.type === 'user' && hasPermission(client.identity, 'farm:read'),
-            this.mayTalk(client),
-          ])
-          if (this.clients.get(client.id) !== client) return
-          if (!reads) {
-            for (const topic of ['presence', 'farmChat'] as const)
-              if (client.subscriptions.delete(topic)) this.send(client.ws, { type: 'unsubscribed', topic })
-          }
-          if (!talks) {
-            const change = this.presence.withdraw(client.id)
-            if (change) await this.deliverPresence(change)
-          }
-        })
+        .map((client) =>
+          this.withCurrentAccess(
+            () =>
+              Promise.all([
+                client.identity.type === 'user' && hasPermission(client.identity, 'farm:read'),
+                this.mayTalk(client),
+              ]),
+            async ([reads, talks]) => {
+              if (this.clients.get(client.id) !== client) return
+              if (!reads) {
+                for (const topic of ['presence', 'farmChat'] as const)
+                  if (client.subscriptions.delete(topic)) this.send(client.ws, { type: 'unsubscribed', topic })
+              }
+              if (!talks) {
+                const change = this.presence.withdraw(client.id)
+                if (change) await this.deliverPresence(change)
+              }
+            }
+          )
+        )
     )
   }
 
   private async getAccessible(client: Client): Promise<string[] | 'all'> {
     const now = Date.now()
     if (client.accessCache && client.accessCache.expires > now) return client.accessCache.value
+    const isCurrent = this.accessReads.start()
     const value = await getAccessibleSquadIds(client.identity)
-    client.accessCache = { value, expires: now + ACCESS_CACHE_TTL_MS }
+    if (isCurrent()) client.accessCache = { value, expires: now + ACCESS_CACHE_TTL_MS }
     return value
   }
 
@@ -764,15 +808,20 @@ export class WebSocketManager {
     bucket.tokens -= 1
     const userId = client.identity.userId
     client.presenceChain = (client.presenceChain ?? Promise.resolve())
-      .then(async () => {
-        if (!(await this.mayTalk(client))) {
-          this.send(client.ws, { type: 'error', message: 'You can’t appear on the farm' })
-          return
-        }
-        if (this.clients.get(client.id) !== client) return
-        const person = this.presence.announce(client.id, userId, parsed.focus)
-        if (person) await this.deliverPresence({ person })
-      })
+      .then(() =>
+        this.withCurrentAccess(
+          () => this.mayTalk(client),
+          async (allowed) => {
+            if (!allowed) {
+              this.send(client.ws, { type: 'error', message: 'You can’t appear on the farm' })
+              return
+            }
+            if (this.clients.get(client.id) !== client) return
+            const person = this.presence.announce(client.id, userId, parsed.focus)
+            if (person) await this.deliverPresence({ person })
+          }
+        )
+      )
       .catch((error) => console.error('[ws] presence delivery failed:', error))
     void this.track(client.presenceChain)
   }
@@ -809,21 +858,26 @@ export class WebSocketManager {
   /** Everyone else on the farm, for a person who just subscribed to presence. */
   private async sendPresenceSnapshot(client: Client): Promise<void> {
     const self = client.identity.type === 'user' ? client.identity.userId : null
-    const people = await Promise.all(
-      this.presence
-        .people()
-        .filter((person) => person.userId !== self)
-        .map(async (person) =>
-          this.personFor(
-            client,
-            person,
-            await presenceProfile(person.userId),
-            person.focus ? await this.focusScope(person.focus) : null
-          )
-        )
+    await this.withCurrentAccess(
+      () =>
+        Promise.all(
+          this.presence
+            .people()
+            .filter((person) => person.userId !== self)
+            .map(async (person) =>
+              this.personFor(
+                client,
+                person,
+                await presenceProfile(person.userId),
+                person.focus ? await this.focusScope(person.focus) : null
+              )
+            )
+        ),
+      (people) => {
+        if (this.isActiveSubscriber(client, 'presence'))
+          this.send(client.ws, { type: 'event', topic: 'presence', event: 'presence.snapshot', data: { people } })
+      }
     )
-    if (this.isActiveSubscriber(client, 'presence'))
-      this.send(client.ws, { type: 'event', topic: 'presence', event: 'presence.snapshot', data: { people } })
   }
 
   /** Tells everyone else subscribed to presence that someone moved, arrived or left. */
@@ -852,11 +906,20 @@ export class WebSocketManager {
       person.focus ? this.focusScope(person.focus) : null,
     ])
     await Promise.all(
-      audience.map(async (client) => {
-        const data = { person: await this.personFor(client, person, profile, scope) }
-        if (this.isActiveSubscriber(client, 'presence'))
-          this.send(client.ws, { type: 'event', topic: 'presence', event: 'presence.updated', data })
-      })
+      audience.map((client) =>
+        this.withCurrentAccess(
+          () => this.personFor(client, person, profile, scope),
+          (visible) => {
+            if (this.isActiveSubscriber(client, 'presence'))
+              this.send(client.ws, {
+                type: 'event',
+                topic: 'presence',
+                event: 'presence.updated',
+                data: { person: visible },
+              })
+          }
+        )
+      )
     )
   }
 
@@ -988,19 +1051,20 @@ export class WebSocketManager {
     if (!scope) return
     const profile = typing ? await presenceProfile(userId) : null
     await Promise.all(
-      audience.map(async (client) => {
-        if (!(await this.canAccessTopicScope(client, scope))) return
-        const data: AgentChatTypingEventData = profile
-          ? {
-              agentId,
-              userId,
-              typing: true,
-              name: personName(profile, await hasPermission(client.identity, 'users:read')),
-            }
-          : { agentId, userId, typing: false }
-        if (this.isActiveSubscriber(client, topic))
-          this.send(client.ws, { type: 'event', topic, event: 'agentChat.typing', data })
-      })
+      audience.map((client) =>
+        this.withCurrentAccess(
+          async (): Promise<AgentChatTypingEventData | null> => {
+            if (!(await this.canAccessTopicScope(client, scope))) return null
+            if (!profile) return { agentId, userId, typing: false }
+            const name = personName(profile, await hasPermission(client.identity, 'users:read'))
+            return { agentId, userId, typing: true, name }
+          },
+          (data) => {
+            if (data && this.isActiveSubscriber(client, topic))
+              this.send(client.ws, { type: 'event', topic, event: 'agentChat.typing', data })
+          }
+        )
+      )
     )
   }
 

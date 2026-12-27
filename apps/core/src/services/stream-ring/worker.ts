@@ -16,6 +16,7 @@ import { WorkStream } from '../../entities/WorkStream'
 import { completeWithTier } from '../model-tiers/light-completion-runtime'
 import { lateDictationGuardMs } from './protocol'
 import { streamContext, type Complete } from './context'
+import { fewNotReplacedMessagesSql } from '../../entities/message-time'
 import { deliver, refresh, seal, unseal, type Grant } from './sandbar'
 
 type Turn = typeof turns.$inferSelect
@@ -122,12 +123,12 @@ export async function replyFor(t: Pick<Turn, 'id' | 'agentId'>) {
       SELECT m.content FROM messages m WHERE m.agent_id=prompt.agent_id AND m.role='assistant'
         AND m.metadata->>'executionId'=prompt.metadata->>'executionId'
         AND m.metadata->>'streamGroupId'=prompt.metadata->>'streamGroupId'
-        AND m.metadata->>'replacedAt' IS NULL AND NOT m.pending AND trim(m.content)<>''
+        AND ${fewNotReplacedMessagesSql(sql`m.metadata`)} AND NOT m.pending AND trim(m.content)<>''
       ORDER BY m.created_at DESC,m.enqueue_order DESC LIMIT 1
     ) response ON true
     WHERE receipt.agent_id=${t.agentId} AND receipt.client_id=${t.id}
       AND prompt.role='human' AND NOT prompt.pending AND prompt.metadata->>'consumedAt' IS NOT NULL
-      AND prompt.metadata->>'replacedAt' IS NULL
+      AND ${fewNotReplacedMessagesSql(sql`prompt.metadata`)}
       AND e.status IN ('completed','stopped','failed')`)
   if (!row) return null
   if (row.status !== 'completed' || !row.answer) throw new Error('No answer')

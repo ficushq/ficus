@@ -20,7 +20,7 @@ import { decide, isDecisionFeatureEnabled, type DecideOptions, type DecisionOutc
 import { withinScope } from '../entity-search'
 import { getAccessibleSquadIds, resolveActingUser, resolvePermissionSquadScope, type Identity } from '../rbac'
 import { scoreKeywordOverlap, suggestSquadsByPurpose } from './squad-suggester'
-import { notReplacedMessageSql } from '../../entities/message-time'
+import { fewNotReplacedMessagesSql, notReplacedMessageSql } from '../../entities/message-time'
 
 const log = createLogger('assistant-routing')
 
@@ -385,7 +385,7 @@ export async function findInheritedRouting(
         eq(messages.agentId, message.agentId),
         eq(messages.role, 'human'),
         lt(messages.createdAt, message.createdAt),
-        notReplacedMessageSql,
+        fewNotReplacedMessagesSql(),
         sql`${jsonbObjectRecovered(messages.metadata)} -> 'assistantRouting' IS NOT NULL`
       )
     )

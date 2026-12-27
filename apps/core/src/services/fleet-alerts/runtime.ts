@@ -8,6 +8,7 @@ import { readAccountStore } from '../agent/account-store'
 import { providerHealth } from '../provider-health/registry'
 import { buildProviderChains } from './provider-chains'
 export { buildProviderChains } from './provider-chains'
+import { listRunActivity } from '../execution/session-state'
 import { getSquadDemandSnapshots } from './demand'
 import { reconcileDeadFleet } from './dead-fleet'
 import { FleetIncidentNotifier } from './notifier'
@@ -76,7 +77,7 @@ export class FleetAlertRuntime {
     this.now = deps.now ?? (() => new Date())
     this.getEnabledChains = deps.getEnabledChains ?? getEnabledProviderChains
     this.getHealth = deps.getHealth ?? (() => ({ records: providerHealth.snapshotRecords() }))
-    this.getDemand = deps.getDemand ?? getSquadDemandSnapshots
+    this.getDemand = deps.getDemand ?? ((input) => getSquadDemandSnapshots({ ...input, runs: listRunActivity() }))
     this.reconcileProvider = deps.reconcileProvider ?? reconcileProviderHealthRecords
     this.reconcileDeadFleetFn = deps.reconcileDeadFleet ?? reconcileDeadFleet
     this.reconcileSandboxOverloadFn = deps.reconcileSandboxOverload ?? ((input) => reconcileSandboxOverload(input))

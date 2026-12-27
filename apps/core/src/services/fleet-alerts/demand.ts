@@ -19,7 +19,8 @@ import {
   type FlowMessageMetadata,
 } from '../workflows/flow-message'
 import { agentsOfParkedFlowsSql, heldByParkedStreamSql } from '../work-streams/parked-crew'
-import { findOverdueToolCalls } from './overdue-tool-calls'
+import { judgeLiveRuns, type LiveRuns } from './live-runs'
+import { findOverdueToolCalls, readSavedSteps } from './overdue-tool-calls'
 import { SnapshotTimeLimit } from './snapshot-time-limit'
 import { FOREGROUND_PROGRESS_WINDOW_MS, stalledWorkBefore, type StalledWork, type UnlistedWork } from './stalled-work'
 
@@ -188,21 +189,34 @@ const heldByWaitSql = sql`(message.metadata->>'source'
   OR (message.metadata->>'source' = 'workflow-wait-resolution' AND message.metadata->>'recoveryId' IS NOT NULL))`
 
 /**
- * The base read of the snapshot. It runs every minute, so its work must follow the active streams and
- * unfinished work, not the agents, executions and messages a squad has collected. Every step therefore
- * starts from such rows and looks agents up by ID. `OFFSET 0` keeps Postgres from turning a lookup into a
- * join over the whole table, which it otherwise picks when it overestimates the rows of an earlier step.
+ * The active squad with this ID, as a LATERAL item. Joined to `active_squads` directly, Postgres may start
+ * from the squads, when it expects only one, and read the open work again for each of them.
  */
-export function squadDemandQuery(input: { now: Date }): SQL {
+function activeSquadSql(squadId: SQL): SQL {
+  return sql`(SELECT id, manager_agent_id FROM active_squads WHERE id = ${squadId} OFFSET 0)`
+}
+
+/**
+ * The base read of the snapshot. It runs every minute, so its work must follow the active streams and
+ * unfinished work, not the agents, executions and messages a squad has collected, nor the number of squads.
+ * Every step therefore starts from such rows and looks agents and squads up by ID. `OFFSET 0` keeps Postgres
+ * from turning a lookup into a join, which could read a whole table or repeat the earlier steps. What the
+ * last step joins to each squad is `MATERIALIZED` for the same reason: it is read once, however often it is
+ * joined.
+ */
+export function squadDemandQuery(input: {
+  now: Date
+  /** Running executions that are at work without a recent saved step. */
+  atWork?: ReadonlySet<string>
+}): SQL {
   const now = input.now.toISOString()
   const progressCutoff = new Date(input.now.getTime() - FOREGROUND_PROGRESS_WINDOW_MS).toISOString()
   const activityCutoff = new Date(input.now.getTime() - SUPERVISED_ACTIVITY_WINDOW_MS).toISOString()
   // Only an agent of an active squad has a readmission clock.
   const slotReadyAt = (agentId: SQL) => sql`(SELECT MAX(waiter.ended_at)
     FROM slot_waiters AS waiter
-    JOIN slot_pools AS pool ON pool.id = waiter.pool_id
+    CROSS JOIN LATERAL (SELECT squad_id FROM active_squad_pools WHERE id = waiter.pool_id OFFSET 0) AS pool
     JOIN agents AS owner ON owner.id = waiter.owner_agent_id AND owner.squad_id = pool.squad_id
-    JOIN active_squads AS owner_squad ON owner_squad.id = owner.squad_id
     WHERE waiter.owner_agent_id = ${agentId}
       AND waiter.status IN ('granted', 'canceled') AND waiter.ended_at <= ${now}::timestamptz)`
   const scheduleTargetId = sql`(CASE WHEN schedule.action->'target'->>'type' = 'agent'
@@ -221,6 +235,10 @@ export function squadDemandQuery(input: { now: Date }): SQL {
               OR maintenance.platform_lease_expires_at > ${now}::timestamptz
             )
         )
+    ), active_squad_pools AS MATERIALIZED (
+      SELECT pool.id, pool.squad_id
+      FROM slot_pools AS pool
+      CROSS JOIN LATERAL ${activeSquadSql(sql`pool.squad_id`)} AS squad
     ), paused_agents AS MATERIALIZED (
       -- From the few paused streams to their agents, never from every agent to the streams.
       SELECT DISTINCT member.agent_id AS id
@@ -238,16 +256,18 @@ export function squadDemandQuery(input: { now: Date }): SQL {
       ${agentsOfParkedFlowsSql()}
     ), progressing_executions AS (
       -- An actual claimed start gives a bounded grace period. Afterwards only
-      -- persisted assistant steps belonging to THIS execution prove progress.
+      -- persisted assistant steps belonging to THIS execution prove progress,
+      -- or its own live session (live-runs.ts).
       -- Lease/worker heartbeats, inbox traffic and box activity are not progress.
       SELECT execution.id, execution.agent_id
       FROM executions AS execution
       CROSS JOIN LATERAL (SELECT squad_id FROM agents WHERE id = execution.agent_id OFFSET 0) AS owner
-      JOIN active_squads AS squad ON squad.id = owner.squad_id
+      CROSS JOIN LATERAL ${activeSquadSql(sql`owner.squad_id`)} AS squad
       WHERE execution.status IN ('running', 'stopping')
         AND execution.run_started_at IS NOT NULL
         AND execution.run_started_at <= ${now}::timestamptz
-        AND (execution.run_started_at > ${progressCutoff}::timestamptz OR EXISTS (
+        AND (execution.run_started_at > ${progressCutoff}::timestamptz
+          OR execution.id = ANY(${`{${[...(input.atWork ?? [])].join(',')}}`}::uuid[]) OR EXISTS (
           SELECT 1 FROM messages AS message
           WHERE message.agent_id = execution.agent_id AND message.role = 'assistant'
             AND message.metadata->>'executionId' = execution.id::text
@@ -269,7 +289,7 @@ export function squadDemandQuery(input: { now: Date }): SQL {
         SELECT id, squad_id, status, pending_dormancy_at FROM agents
         WHERE id = ${uuidOrNullSql(sql`message.recipient_id`)} OFFSET 0
       ) AS agent
-      JOIN active_squads AS squad ON squad.id = agent.squad_id
+      CROSS JOIN LATERAL ${activeSquadSql(sql`agent.squad_id`)} AS squad
       WHERE message.recipient_type = 'agent'
         AND message.read_at IS NULL
         AND message.delivered_at IS NULL
@@ -293,6 +313,11 @@ export function squadDemandQuery(input: { now: Date }): SQL {
             AND question.status = 'answered'
             AND question.answer_delivery_status IN ('pending', 'delivering')
           OFFSET 0))
+    ), unresolved_schedules AS MATERIALIZED (
+      -- Schedules whose last work stream is still open, collected once and only when a due schedule asks.
+      SELECT DISTINCT metadata->>'scheduleId' AS schedule_id
+      FROM work_streams
+      WHERE status IN ('active', 'queued') AND metadata->>'scheduleId' IS NOT NULL
     ), demand AS (
       SELECT agent.squad_id, execution.started_at AS demanded_at, agent.id AS agent_id,
         GREATEST(execution.started_at, ${slotReadyAt(sql`agent.id`)},
@@ -308,7 +333,7 @@ export function squadDemandQuery(input: { now: Date }): SQL {
       CROSS JOIN LATERAL (
         SELECT id, squad_id, status, pending_dormancy_at FROM agents WHERE id = execution.agent_id OFFSET 0
       ) AS agent
-      JOIN active_squads AS squad ON squad.id = agent.squad_id
+      CROSS JOIN LATERAL ${activeSquadSql(sql`agent.squad_id`)} AS squad
       WHERE execution.status = 'queued'
         AND (execution.startup_retry_at IS NULL OR execution.startup_retry_at <= ${now}::timestamptz)
         -- Match pickup's lifecycle gates, not merely the existence of a row.
@@ -334,11 +359,10 @@ export function squadDemandQuery(input: { now: Date }): SQL {
         SELECT squad_id, status FROM agents
         WHERE schedule.scope_type = 'agent' AND id = schedule.scope_id OFFSET 0
       ) AS scoped_agent ON true
-      JOIN active_squads AS squad
-        ON squad.id = CASE
-          WHEN schedule.scope_type = 'agent' THEN scoped_agent.squad_id
-          ELSE schedule.scope_id
-        END
+      CROSS JOIN LATERAL ${activeSquadSql(sql`CASE
+        WHEN schedule.scope_type = 'agent' THEN scoped_agent.squad_id
+        ELSE schedule.scope_id
+      END`)} AS squad
       WHERE schedule.enabled = true
         AND schedule.next_trigger_at IS NOT NULL
         AND schedule.next_trigger_at <= ${now}::timestamptz
@@ -369,15 +393,10 @@ export function squadDemandQuery(input: { now: Date }): SQL {
             )
           )
           AND schedule.schedule->>'skipIfUnresolved' IS DISTINCT FROM 'false'
-          AND EXISTS (
-            SELECT 1
-            FROM work_streams AS prior
-            WHERE prior.metadata->>'scheduleId' = schedule.id::text
-              AND prior.status IN ('active', 'queued')
-          )
+          AND EXISTS (SELECT 1 FROM unresolved_schedules WHERE schedule_id = schedule.id::text)
         )
 
-    ), aggregate_demand AS (
+    ), aggregate_demand AS MATERIALIZED (
       SELECT squad_id, count(*)::integer AS count, min(demanded_at) AS first_demand_at, min(unserved_since) AS unserved_since,
         array_agg(DISTINCT agent_id) FILTER (WHERE agent_id IS NOT NULL) AS agent_ids,
         jsonb_agg(jsonb_build_object('agentId', agent_id, 'since', unserved_since)) FILTER (WHERE agent_id IS NOT NULL) AS agent_demand,
@@ -389,7 +408,7 @@ export function squadDemandQuery(input: { now: Date }): SQL {
       SELECT stream.id, stream.squad_id, stream.agent_ids, stream.created_at, stream.last_admitted_at, stream.metadata,
         flow.created_at AS flow_created_at, flow.version, flow.activated, flow.state, flow.attempt_agents
       FROM work_streams AS stream
-      JOIN active_squads AS squad ON squad.id = stream.squad_id
+      CROSS JOIN LATERAL ${activeSquadSql(sql`stream.squad_id`)} AS squad
       LEFT JOIN LATERAL (
         SELECT * FROM work_stream_flow_runs WHERE work_stream_id = stream.id OFFSET 0
       ) AS flow ON true
@@ -444,7 +463,7 @@ export function squadDemandQuery(input: { now: Date }): SQL {
         jsonb_agg(agent_id ORDER BY agent_id) FILTER (WHERE available AND NOT waiting) AS participants
       FROM stream_crew
       GROUP BY stream_id
-    ), squad_streams AS (
+    ), squad_streams AS MATERIALIZED (
       SELECT stream.squad_id, jsonb_agg(jsonb_build_object(
         'id', stream.id, 'createdAt', stream.created_at, 'lastAdmittedAt', stream.last_admitted_at, 'flowCreatedAt', stream.flow_created_at,
         'flowVersion', stream.version, 'metadata', stream.metadata,
@@ -459,7 +478,7 @@ export function squadDemandQuery(input: { now: Date }): SQL {
       FROM active_streams AS stream
       LEFT JOIN stream_crews AS crew ON crew.stream_id = stream.id
       GROUP BY stream.squad_id
-    ), squad_messages AS (
+    ), squad_messages AS MATERIALIZED (
       SELECT message.squad_id, jsonb_agg(${flowMessageSql} || jsonb_build_object(
         'createdAt', message.created_at, 'readyAt', GREATEST(
           ${slotReadyAt(sql`message.recipient_id::uuid`)},
@@ -505,9 +524,18 @@ export function squadDemandQuery(input: { now: Date }): SQL {
 export async function getSquadDemandSnapshots(input: {
   now: Date
   timeLimitMs?: number
+  /** What the worker's runs are doing. Without it, only saved steps show that a run is at work. */
+  runs?: LiveRuns
 }): Promise<Map<string, SquadDemandSnapshot>> {
   const limit = new SnapshotTimeLimit(input.timeLimitMs)
-  const rows = await limit.read<DemandRow>(squadDemandQuery(input))
+  const steps = await readSavedSteps(input.now, limit)
+  const { atWork, noAnswer } = judgeLiveRuns(steps, input.runs ?? new Map(), input.now)
+  const overdueCalls = findOverdueToolCalls(steps, input.now)
+  const stuckCalls = [
+    ...overdueCalls,
+    ...noAnswer.filter((call) => !overdueCalls.some((overdue) => overdue.executionId === call.executionId)),
+  ]
+  const rows = await limit.read<DemandRow>(squadDemandQuery({ now: input.now, atWork }))
 
   // Use delivery's authoritative policy for integration subscriptions, question
   // origins, and attempt gates. Never inspect payloads or mutate inbox history.
@@ -532,7 +560,6 @@ export async function getSquadDemandSnapshots(input: {
     }
   }
   const clocks = await getStreamDemandClocks([...routesByStream.values()].flat(), input.now, limit)
-  const overdueCalls = await findOverdueToolCalls(input.now, limit)
   const stalledCutoff = new Date(input.now.getTime() - FOREGROUND_PROGRESS_WINDOW_MS)
   const snapshots = new Map<string, SquadDemandSnapshot>()
   for (const row of rows) {
@@ -556,10 +583,13 @@ export async function getSquadDemandSnapshots(input: {
           clock.slotWaiting ||
           Boolean(
             clock.running &&
-            clock.progressAt &&
-            new Date(clock.progressAt).getTime() > input.now.getTime() - FOREGROUND_PROGRESS_WINDOW_MS
+            ((clock.executionId && atWork.has(clock.executionId)) ||
+              (clock.progressAt &&
+                new Date(clock.progressAt).getTime() > input.now.getTime() - FOREGROUND_PROGRESS_WINDOW_MS))
           )
-        group.clocks.push(new Date(clock.unservedSince).getTime())
+        // A long call or answer saves no step at its end, so the run itself knows better when it last did something.
+        const run = clock.running && clock.executionId ? input.runs?.get(clock.executionId) : undefined
+        group.clocks.push(Math.max(new Date(clock.unservedSince).getTime(), run?.lastActivityAt.getTime() ?? 0))
         if (route.agentId) group.agentIds.push(route.agentId)
         groups.set(route.attemptId, group)
       }
@@ -577,8 +607,8 @@ export async function getSquadDemandSnapshots(input: {
     }
     // A run stuck in a tool call still looks busy to every other source, and an agent without a stream
     // has no other source at all. Count it unless its stream is already listed as stalled.
-    const overdue = overdueCalls.filter((call) => call.squadId === row.squadId)
-    const overdueAlone = overdue.filter(
+    const stuck = stuckCalls.filter((call) => call.squadId === row.squadId)
+    const stuckAlone = stuck.filter(
       (call) =>
         !waiting.some((item) => item.workStreamId && item.agentId === call.agentId && item.since <= stalledCutoff)
     )
@@ -586,7 +616,7 @@ export async function getSquadDemandSnapshots(input: {
     const dates = [
       ...streams.map((stream) => new Date(stream.createdAt).getTime()),
       ...messages.map((message) => new Date(message.createdAt).getTime()),
-      ...overdueAlone.map((call) => call.since.getTime()),
+      ...stuckAlone.map((call) => call.since.getTime()),
     ]
     if (row.firstDemandAt) dates.push(new Date(row.firstDemandAt).getTime())
     const messageClocks = messages.map((message) => ({
@@ -598,17 +628,18 @@ export async function getSquadDemandSnapshots(input: {
     const unservedTimes = [
       ...streamClocks.values(),
       ...messageClocks.map((message) => message.since.getTime()),
-      ...overdueAlone.map((call) => call.since.getTime()),
+      ...stuckAlone.map((call) => call.since.getTime()),
     ]
     // Everything counted that belongs to an agent or a stream, so the alert can account for all of it.
     const work: StalledWork[] = [
       ...waiting,
       ...messageClocks,
-      ...overdue.map((call) => ({
+      ...stuck.map((call) => ({
         agentId: call.agentId,
         since: call.since,
         toolName: call.toolName,
-        ...(overdueAlone.includes(call) ? {} : { items: 0 }),
+        ...(call.noAnswer ? { noAnswer: call.noAnswer } : {}),
+        ...(stuckAlone.includes(call) ? {} : { items: 0 }),
       })),
     ]
     const stalled = stalledWorkBefore(stalledCutoff, work)
@@ -618,12 +649,12 @@ export async function getSquadDemandSnapshots(input: {
     // An undispatched stream or a schedule may still need routing/spawning.
     // Keep its demand, but do not invent a provider explanation for it.
     snapshots.set(row.squadId, {
-      count: Number(row.count) + messages.length + streams.length + overdueAlone.length,
+      count: Number(row.count) + messages.length + streams.length + stuckAlone.length,
       firstDemandAt: dates.length ? new Date(Math.min(...dates)) : null,
       unservedSince: unservedTimes.length ? new Date(Math.min(...unservedTimes)) : null,
       ...(stalled.length ? { stalled } : {}),
       ...(recent || schedules ? { unlisted: { recent, schedules } } : {}),
-      ...(!row.unknownRoutes && streams.length === 0 && overdueAlone.length === 0 && dates.length > 0
+      ...(!row.unknownRoutes && streams.length === 0 && stuckAlone.length === 0 && dates.length > 0
         ? { agentIds: [...new Set([...(row.agentIds ?? []), ...messages.map((message) => message.recipientId)])] }
         : {}),
     })

@@ -22,8 +22,8 @@ import { createLogger } from '../../lib/infra/logger'
 import { readAccountStore } from '../agent/account-store'
 import { publishDeviceTokenRevocation } from '../auth/device-token-events'
 import { DEFAULT_USER_ROLE_SLUGS } from '../rbac/default-roles'
-import { invalidatePermissionCache } from '../rbac/permissions'
 import { openWait } from '../work-streams/waits'
+import { wsManager } from '../ws/manager'
 import { DEMO_REVIEWER_EMAIL, DEMO_REVIEWER_ROLE_SLUG } from './access'
 
 const log = createLogger('demo-seed')
@@ -278,7 +278,7 @@ export async function seedDemoInstance(): Promise<DemoSeedSummary> {
     )
     .returning({ id: roleAssignments.id })
   if (stripped.length) {
-    invalidatePermissionCache()
+    wsManager.invalidateAccessCache()
     created.push('removed default roles from the demo account')
   }
   const [assignment] = await db
@@ -297,6 +297,7 @@ export async function seedDemoInstance(): Promise<DemoSeedSummary> {
       .insert(roleAssignments)
       .values({ subjectType: 'user', subjectId: user.id, roleId: role.id, scope: 'system' })
       .onConflictDoNothing()
+    wsManager.invalidateAccessCache()
     created.push(`role ${role.slug}`)
   }
   const sender = { userId: user.id, name: user.displayName || user.email }

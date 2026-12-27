@@ -9,7 +9,10 @@
  *
  * It never judges a running tool or a model that is thinking: while a tool runs, during a compaction,
  * and from the moment a request that carries the results goes out, nothing is being watched.
+ *
+ * The squad stall check asks it what the run is doing right now ({@link RunActivity}).
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import type { AgentSession, AgentSessionEvent, SessionManager, ToolDefinition } from '@earendil-works/pi-coding-agent'
 import type { ToolResultMessage } from '@earendil-works/pi-ai'
 import { scheduleTimeout, type Schedule } from '../lib/infra/deadline'
@@ -42,9 +45,36 @@ export type ToolAbortOutcome =
   | { code: 'results_lost' }
   | { code: 'no_tool_running' }
 
+/** What a run is doing, as the worker that runs it sees it. */
+export interface RunActivity {
+  /** When the model last sent something, or a tool call last began or returned. */
+  lastActivityAt: Date
+  /** The tool calls that have not returned, by ID. */
+  runningCalls: ReadonlyMap<string, RunningCallState>
+}
+
+export interface RunningCallState {
+  startedAt: Date
+  /**
+   * Since when no box answers for the call's command: its connection was lost, it was given up or has
+   * ended, or the box never sent a byte. Absent while the box answers, and for a call without one.
+   */
+  noAnswerSince?: Date
+}
+
 interface RunningCall {
   toolName: string
+  startedAt: number
+  noAnswerSince?: () => number | undefined
   abort(): void
+}
+
+const currentCall = new AsyncLocalStorage<RunningCall>()
+
+/** The tool call that runs now waits for a command in a box; `noAnswerSince` tells since when none answers. */
+export function followCommand(noAnswerSince: () => number | undefined): void {
+  const call = currentCall.getStore()
+  if (call) call.noAnswerSince = noAnswerSince
 }
 
 export class ToolCallTracker {
@@ -58,6 +88,8 @@ export class ToolCallTracker {
   /** The session was given up: its results were lost, or it did not answer to a stop. */
   private lost = false
   private lastActivityAt: number
+  /** Unlike `lastActivityAt`, moved only by the model and by calls that begin or return, not by a tool's output. */
+  private lastProgressAt: number
   private cancelTimer = () => {}
 
   constructor(
@@ -65,7 +97,25 @@ export class ToolCallTracker {
     private readonly schedule: Schedule = scheduleTimeout,
     private readonly now: () => number = () => Date.now()
   ) {
-    this.lastActivityAt = now()
+    this.lastActivityAt = this.lastProgressAt = now()
+  }
+
+  activity(): RunActivity {
+    return {
+      lastActivityAt: new Date(this.lastProgressAt),
+      runningCalls: new Map(
+        [...this.running].map(([toolCallId, call]) => {
+          const noAnswerSince = call.noAnswerSince?.()
+          return [
+            toolCallId,
+            {
+              startedAt: new Date(call.startedAt),
+              ...(noAnswerSince === undefined ? {} : { noAnswerSince: new Date(noAnswerSince) }),
+            },
+          ]
+        })
+      ),
+    }
   }
 
   /** True once the results were reported lost: nothing of this run may reach a model or the session file. */
@@ -86,6 +136,7 @@ export class ToolCallTracker {
         let cancelAbortTimer = () => {}
         const call: RunningCall = {
           toolName: tool.name,
+          startedAt: this.now(),
           abort: () => {
             if (controller.signal.aborted) return
             controller.abort(new Error('Command aborted'))
@@ -102,11 +153,12 @@ export class ToolCallTracker {
         }
         args[2] = caller instanceof AbortSignal ? AbortSignal.any([caller, controller.signal]) : controller.signal
         this.running.set(toolCallId, call)
+        this.lastProgressAt = call.startedAt
         this.active()
         const finished = (content: ToolResult['content'], details: ReturnedToolCall['details'], isError: boolean) =>
           this.returned.set(toolCallId, { toolCallId, toolName: tool.name, content, details, isError })
         try {
-          const result = await Promise.race([execute(...args), unanswered.promise])
+          const result = await Promise.race([currentCall.run(call, () => execute(...args)), unanswered.promise])
           finished(
             result?.content ?? [],
             result?.details as ReturnedToolCall['details'],
@@ -119,6 +171,7 @@ export class ToolCallTracker {
         } finally {
           cancelAbortTimer()
           this.running.delete(toolCallId)
+          this.lastProgressAt = this.now()
           this.active()
         }
       },
@@ -126,6 +179,9 @@ export class ToolCallTracker {
   }
 
   observe(event: AgentSessionEvent): void {
+    // Text, thinking and the arguments of a tool call all arrive as updates. A failed request sends none,
+    // so retries alone never look like progress.
+    if (event.type === 'message_update') this.lastProgressAt = this.now()
     if (event.type === 'message_end' && event.message.role === 'assistant') {
       const calls = event.message.content.flatMap((part) => (part.type === 'toolCall' ? [part] : []))
       const { stopReason } = event.message
