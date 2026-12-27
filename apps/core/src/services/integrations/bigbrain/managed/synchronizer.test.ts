@@ -8,6 +8,7 @@ import {
   type ManagedBigbrainReadHandoff,
 } from '@ficus/shared/managed-bigbrain'
 import { db, integrationAuditEvents, integrationConnections, managedBigbrainVaults, users } from '../../../../db'
+import { IntegrationConnectionNameTakenError } from '../../connection-names'
 import type { IntegrationConnectionRecord } from '../../connection-repository'
 import { clearManagedBigbrainCapabilities } from './availability'
 import { managedVaultStore as store } from './store'
@@ -542,8 +543,11 @@ test('a failing import is recorded with a safe code and retried with backoff, no
     connections: {
       ...working.connections,
       create: async () => {
-        throw Object.assign(new Error('duplicate key value violates unique constraint "secret detail"'), {
+        const cause = Object.assign(new Error('duplicate key value violates unique constraint "secret detail"'), {
           code: '23505',
+        })
+        throw new IntegrationConnectionNameTakenError('secret detail', {
+          cause: new Error('query failed', { cause }),
         })
       },
     },

@@ -13,6 +13,7 @@ import type {
 } from '../connection-repository'
 import { DbIntegrationConnectionRepository } from '../db-connection-repository'
 import { DbIntegrationAuditRecorder } from '../db-audit'
+import { firstFreeConnectionName } from '../connection-names'
 import { pluginOffersOAuth } from '../oauth-plugin-view'
 import type { IntegrationSetupStatus } from '../plugin'
 import { credentialSetupStatus } from '../setup-status'
@@ -663,13 +664,15 @@ export class ChannelConnections {
       }
       return
     }
+    // The form has no name field, so a workspace that already uses the provider's name must not block the save.
+    const taken = (await this.#repository.list(provider)).map((row) => row.displayName)
     let createdId: string | undefined
     try {
       createdId = (
         await this.#service.create({
           providerKey: provider,
           adapterVersion: 1,
-          displayName: plugin.presentation.label,
+          displayName: firstFreeConnectionName(plugin.presentation.label, taken),
           configuration: material.configuration,
           credential: plugin.connection.credential.serialize(material.credential),
           actor,
