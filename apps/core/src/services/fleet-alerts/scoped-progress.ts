@@ -43,7 +43,10 @@ export function streamDemandClocksQuery(routes: StreamDemandRoute[], now: Date) 
         ${route.attemptId ?? null}::integer, ${route.stepId ?? null}::text, ${route.deliveryVersion ?? null}::int, ${route.responseRequestId ?? null}::uuid, ${route.readyAt.toISOString()}::timestamptz)`
       ),
       sql`, `
-    )}), open_stream_members AS MATERIALIZED (
+    )}), pools AS MATERIALIZED (
+      -- Every squad has pools, and Postgres scans so small a table for each lookup. Read it once instead.
+      SELECT id, squad_id, disabled_at, unregistered_at FROM slot_pools
+    ), open_stream_members AS MATERIALIZED (
       SELECT stream.id AS stream_id, member.agent_id
       FROM work_streams AS stream
       LEFT JOIN LATERAL (
@@ -74,7 +77,7 @@ export function streamDemandClocksQuery(routes: StreamDemandRoute[], now: Date) 
         -- an abnormally long capacity wait is the separate slot_capacity_wait
         -- incident (slot-capacity.ts), which names the pool and its queue.
         SELECT 1 FROM slot_waiters AS waiter
-        JOIN slot_pools AS pool ON pool.id = waiter.pool_id
+        CROSS JOIN LATERAL (SELECT * FROM pools WHERE id = waiter.pool_id OFFSET 0) AS pool
         JOIN agents AS owner ON owner.id = waiter.owner_agent_id AND owner.squad_id = pool.squad_id
         JOIN work_stream_flow_runs AS flow ON flow.work_stream_id = route.stream_id
           AND flow.activated AND flow.state->>'status' = 'running'
@@ -112,7 +115,7 @@ export function streamDemandClocksQuery(routes: StreamDemandRoute[], now: Date) 
     ) AS closed_wait ON true
     LEFT JOIN LATERAL (
       SELECT MAX(waiter.ended_at) AS ready_at FROM slot_waiters AS waiter
-      JOIN slot_pools AS pool ON pool.id = waiter.pool_id
+      CROSS JOIN LATERAL (SELECT squad_id FROM pools WHERE id = waiter.pool_id OFFSET 0) AS pool
       JOIN agents AS owner ON owner.id = route.agent_id AND owner.squad_id = pool.squad_id
       WHERE waiter.owner_agent_id = route.agent_id AND waiter.status IN ('granted', 'canceled')
         AND waiter.ended_at <= ${now.toISOString()}::timestamptz
