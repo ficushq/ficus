@@ -83,10 +83,11 @@ export async function setupTestDatabase(ciDatabaseUrl: string | undefined): Prom
    */
   function resetTestData(url: string): void {
     const sql =
-      `DO $$ DECLARE r RECORD; BEGIN ` +
-      `FOR r IN (SELECT tablename FROM pg_tables WHERE schemaname = 'public') LOOP ` +
-      `EXECUTE 'TRUNCATE TABLE public.' || quote_ident(r.tablename) || ' CASCADE'; ` +
-      `END LOOP; END $$;`
+      // One statement for all tables: with one each, CASCADE empties the same tables and their indexes
+      // again and again, which takes longer than the timeout below.
+      `DO $$ DECLARE tables text; BEGIN ` +
+      `SELECT string_agg('public.' || quote_ident(tablename), ', ') INTO tables FROM pg_tables WHERE schemaname = 'public'; ` +
+      `IF tables IS NOT NULL THEN EXECUTE 'TRUNCATE TABLE ' || tables || ' CASCADE'; END IF; END $$;`
     // Fatal, not a warning: this function's entire reason to exist is to stop
     // `drizzle-kit push --force` below from hitting its unsuppressable
     // interactive "truncate this table? y/n" prompt, which hangs the whole
@@ -553,6 +554,9 @@ export async function setupTestDatabase(ciDatabaseUrl: string | undefined): Prom
       verifySchemaApplied(TEST_DATABASE_URL)
       console.log('Reused verified test schema (identical source and live DDL)')
     } else {
+      // An externally provided database keeps the rows of earlier test files, and with rows present
+      // push stops at the prompt that resetTestData describes, with exit code 0 and nothing applied.
+      if (useExternalDb) resetTestData(TEST_DATABASE_URL)
       // The paradedb image installs this in `public`. push wants to drop the extension's views, because
       // schema.ts does not declare them, cannot, and stops there: after the tables, before every index
       // and foreign key, and still exits 0. Tests do not use the extension.

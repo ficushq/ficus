@@ -19,6 +19,12 @@ const RENAMED_TABLES: Record<string, string> = {
   workflows: 'work_styles', // migration 0169
 }
 
+/**
+ * Left on the shared table by `ensureLegacyWorkStreamFixtureSchema`, which gives fixture tests the
+ * column from before the work stream assignment migration. Present only when such a file ran earlier.
+ */
+const FIXTURE_LEFTOVERS = new Set(['work_streams.work_streams_assignee_agent_id_fkey'])
+
 const databaseName = `schema_parity_${crypto.randomUUID().replaceAll('-', '')}`
 const urlFor = (name: string) => {
   const url = new URL(getDirectConnectionString())
@@ -92,7 +98,7 @@ test('the test database has the indexes and constraints of a migrated production
   const actual = await definitions(shared)
   expect(production.size).toBeGreaterThan(500)
   const differences = [...new Set([...production.keys(), ...actual.keys()])]
-    .filter((key) => production.get(key) !== actual.get(key))
+    .filter((key) => production.get(key) !== actual.get(key) && !FIXTURE_LEFTOVERS.has(key))
     .sort()
     .map((key) => `${key}: production has ${production.get(key) ?? 'none'}, test has ${actual.get(key) ?? 'none'}`)
   expect(differences).toEqual([])

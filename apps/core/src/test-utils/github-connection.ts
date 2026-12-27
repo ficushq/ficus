@@ -46,7 +46,8 @@ export async function createTestGitHubConnection(
       adapterVersion: 1,
       clientAuthority: resolveOAuthAuthority(),
       authorizationKind: 'oauth2',
-      displayName: options.login ?? 'testbot',
+      // Unique per provider; the product adds a suffix to a name that is taken.
+      displayName: `${options.login ?? 'testbot'} ${id}`,
       configuration: { version: 1, userId: 123, login: options.login ?? 'testbot' },
       credentialRef,
       materialRevision: revision,

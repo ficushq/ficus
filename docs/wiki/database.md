@@ -405,8 +405,9 @@ never probe Docker or require a test database. Setup handles:
 
 `db/test-schema-parity.test.ts` migrates an empty database and fails when its indexes or constraints
 differ from those of the test database. If it fails, make `schema.ts` and the migrations agree, or
-restore an index that an earlier test file dropped. The only accepted difference is the name prefix of
-constraints on the four tables that a migration renamed, listed in that file.
+restore an index that an earlier test file dropped. The file lists the accepted differences with their
+reasons: the name prefix of constraints on four tables that a migration renamed, and one foreign key
+that a fixture helper adds.
 
 Multiple worktrees can run tests in parallel — each gets its own isolated container and port.
 
