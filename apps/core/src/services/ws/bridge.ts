@@ -315,10 +315,13 @@ export function setupEventBridge(
     })()
   }
   return eventEmitter.onAny((event, data) => {
-    if (event === 'agent.deleted' || event === 'agent.updated' || event === 'squad.archived') {
+    const agentChanged = event === 'agent.deleted' || event === 'agent.updated'
+    if (agentChanged || event === 'squad.archived') {
+      // An agent's row decides only what agents may see. What people and system tokens may see comes
+      // from roles and scopes; changes to those call `invalidateAccessCache`.
       const squadId = 'squadId' in data && typeof data.squadId === 'string' ? data.squadId : undefined
       void manager
-        .revalidateActivitySubscriptions(squadId)
+        .revalidateActivitySubscriptions(squadId, agentChanged ? 'agent' : undefined)
         .catch((err) => console.error('[ws] Activity subscription revalidation failed:', err))
     }
     const entry = { event, data } as EventEntry
