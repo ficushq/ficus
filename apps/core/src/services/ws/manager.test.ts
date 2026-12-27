@@ -1305,9 +1305,9 @@ describe('WebSocketManager', () => {
     })
 
     test.each([
-      { change: 'still held', access: full, events: ['squadActivity.projected'] },
-      { change: 'taken away', access: null, events: ['squadActivity.accessRevoked'] },
-    ])('an Activity row being delivered follows access that was $change', async ({ access, events }) => {
+      { change: 'still held', access: full, event: 'squadActivity.projected' },
+      { change: 'taken away', access: null, event: 'squadActivity.accessRevoked' },
+    ])('an Activity row being delivered follows access that was $change', async ({ access, event }) => {
       const { activity, lookups, asked, ws, client } = activityManager()
       const subscription = activity.subscribe(client, activityTopic)
       lookups[0]!.resolve(full)
@@ -1337,7 +1337,7 @@ describe('WebSocketManager', () => {
       lookups[3]!.resolve(access)
       await delivery
       lookups[2]!.resolve(access)
-      expect(sent(ws).map((frame) => frame.event)).toEqual(events)
+      expect(sent(ws).map((frame) => frame.event)).toEqual([event])
     })
   })
 

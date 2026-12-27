@@ -50,7 +50,7 @@ function socket() {
   return { readyState: WebSocket.OPEN, send: mock((_data: string) => 0) } as any
 }
 
-type Frame = { type: string; event?: string; data?: any; code?: string; message?: string }
+type Frame = { type: string; topic?: string; event?: string; data?: any; code?: string; message?: string }
 const frames = (ws: ReturnType<typeof socket>): Frame[] =>
   ws.send.mock.calls.map((call: [string]) => JSON.parse(call[0]))
 const events = (ws: ReturnType<typeof socket>, event: string) => frames(ws).filter((frame) => frame.event === event)
