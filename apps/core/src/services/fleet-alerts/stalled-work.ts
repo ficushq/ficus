@@ -9,7 +9,7 @@ export interface StalledWork {
   since: Date
   /** The tool call that is far past its limit, when that is what it is stuck in. */
   toolName?: string
-  /** How many counted items this stands for, when it is not one. */
+  /** How many counted items this stands for, when it is not one. Zero for something counted elsewhere. */
   items?: number
 }
 

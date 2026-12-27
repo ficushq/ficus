@@ -542,8 +542,7 @@ export async function getSquadDemandSnapshots(input: {
     const messages = eligible.filter(
       (message) => message.agentStatus !== 'dormant' || wakingAgents.has(message.recipientId)
     )
-    const streams: StreamDemand[] = []
-    const streamClocks: number[] = []
+    const streamClocks = new Map<StreamDemand, number>()
     const waiting: StalledWork[] = (row.agentDemand ?? []).map((item) => ({
       agentId: item.agentId,
       since: new Date(item.since),
@@ -566,15 +565,15 @@ export async function getSquadDemandSnapshots(input: {
       }
       // Any alternative can serve one route. Only independent runnable routes
       // compete for the oldest unserved clock; a stale sibling remains visible.
-      const unserved = [...groups.values()].flatMap((group) => {
-        if (group.busy) return []
-        const since = Math.max(...group.clocks)
+      const unserved = [...groups.values()]
+        .filter((group) => !group.busy)
         // Alternatives for one route are equally able to serve it; naming the first is enough.
-        waiting.push({ workStreamId: stream.id, agentId: group.agentIds[0], since: new Date(since) })
-        return [since]
-      })
-      if (unserved.length) streams.push(stream)
-      streamClocks.push(...unserved)
+        .map((group) => ({ agentId: group.agentIds[0], since: Math.max(...group.clocks) }))
+        .sort((a, b) => a.since - b.since)
+      if (unserved[0]) streamClocks.set(stream, unserved[0].since)
+      // Every attempt is named, but a stream is one counted item, however many of its attempts wait.
+      for (const [index, { agentId, since }] of unserved.entries())
+        waiting.push({ workStreamId: stream.id, agentId, since: new Date(since), ...(index ? { items: 0 } : {}) })
     }
     // A run stuck in a tool call still looks busy to every other source, and an agent without a stream
     // has no other source at all. Count it unless its stream is already listed as stalled.
@@ -583,6 +582,7 @@ export async function getSquadDemandSnapshots(input: {
       (call) =>
         !waiting.some((item) => item.workStreamId && item.agentId === call.agentId && item.since <= stalledCutoff)
     )
+    const streams = [...streamClocks.keys()]
     const dates = [
       ...streams.map((stream) => new Date(stream.createdAt).getTime()),
       ...messages.map((message) => new Date(message.createdAt).getTime()),
@@ -596,7 +596,7 @@ export async function getSquadDemandSnapshots(input: {
       ),
     }))
     const unservedTimes = [
-      ...streamClocks,
+      ...streamClocks.values(),
       ...messageClocks.map((message) => message.since.getTime()),
       ...overdueAlone.map((call) => call.since.getTime()),
     ]
@@ -618,7 +618,7 @@ export async function getSquadDemandSnapshots(input: {
     // An undispatched stream or a schedule may still need routing/spawning.
     // Keep its demand, but do not invent a provider explanation for it.
     snapshots.set(row.squadId, {
-      count: Number(row.count) + messages.length + streamClocks.length + overdueAlone.length,
+      count: Number(row.count) + messages.length + streams.length + overdueAlone.length,
       firstDemandAt: dates.length ? new Date(Math.min(...dates)) : null,
       unservedSince: unservedTimes.length ? new Date(Math.min(...unservedTimes)) : null,
       ...(stalled.length ? { stalled } : {}),

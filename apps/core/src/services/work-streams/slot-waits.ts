@@ -12,12 +12,13 @@ import { rankedSlotWaiters } from '../slots/queue-order'
  *
  * - It was made during a turn of this attempt.
  * - The attempt's assignment is still undelivered. Acceptance refuses it until the agent is queued for
- *   nothing (`lockFlowInboxDelivery`), so the attempt cannot start before then.
+ *   nothing (`lockFlowInboxDelivery`), so the attempt cannot start before then, whatever turn or stream the
+ *   subscription was made in.
  * - It was made after the assignment was sent, in a turn that names no attempt, or one of this stream that
  *   has ended: the agent found the assignment during that turn and marked it read, so none was started for it.
  *
- * A subscription left over from an earlier attempt does not cover an assignment the agent has received, and
- * a turn of another stream or of a parallel attempt never lends its wait.
+ * Once the agent has the assignment, a subscription left over from an earlier attempt, or made in a turn of
+ * another stream or of a parallel attempt, does not cover it.
  */
 export function slotWaitOfAttemptSql(ref: Record<'waiter' | 'streamId' | 'attemptId' | 'stepId' | 'agentId', SQL>) {
   const { waiter, streamId, attemptId, stepId, agentId } = ref

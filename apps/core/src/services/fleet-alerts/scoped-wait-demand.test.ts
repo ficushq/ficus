@@ -447,6 +447,28 @@ describe('route-scoped slot waiting and alternative participant clocks', () => {
     expect(result.notices).toEqual([])
   })
 
+  test('a stream with two stuck attempts is one work item, and names both agents', async () => {
+    const state = createWorkflowRun(definition)
+    state.attempts.push({ ...state.attempts[0]!, id: 2 })
+    await db
+      .update(workStreamFlowRuns)
+      .set({ state, attemptAgents: { '1': owner, '2': sibling } })
+      .where(eq(workStreamFlowRuns.workStreamId, streamId))
+    await db
+      .update(workStreams)
+      .set({ agentIds: [owner, sibling] })
+      .where(eq(workStreams.id, streamId))
+    await run(owner, 5, 1)
+    await run(sibling, 3, 2)
+    const { snapshot } = await observe()
+    expect(snapshot).toMatchObject({ count: 1, unservedSince: at(3) })
+    expect(snapshot.stalled).toEqual([
+      { agentId: sibling, workStreamId: streamId, since: at(3) },
+      { agentId: owner, workStreamId: streamId, since: at(5) },
+    ])
+    expect(snapshot.unlisted).toBeUndefined()
+  })
+
   test('every counted item is in the list or accounted for', async () => {
     await run()
     const mail = (recipientId: string, minutes: number) => ({
