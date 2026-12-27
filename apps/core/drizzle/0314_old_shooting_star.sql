@@ -1,0 +1,1 @@
+ALTER TABLE "slot_claims" ADD COLUMN "renewal_count" integer DEFAULT 0 NOT NULL;

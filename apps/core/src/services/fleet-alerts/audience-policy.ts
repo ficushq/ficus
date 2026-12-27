@@ -39,7 +39,7 @@ export function planSandboxOverloadAlert(hasValidManager: boolean): FleetAlertAu
 }
 
 /**
- * A long slot queue goes to the squad manager first, who can check the squad's
+ * A slot line that does not move goes to the squad manager first, who can check the squad's
  * own holders; humans hear after the standard fallback if it persists.
  */
 export function planSlotCapacityAlert(hasValidManager: boolean): FleetAlertAudiencePlan {

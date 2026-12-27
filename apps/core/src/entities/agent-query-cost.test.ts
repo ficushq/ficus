@@ -3,7 +3,7 @@ import { eq, sql } from 'drizzle-orm'
 import { db } from '../db'
 import { agents, squads } from '../db/schema'
 import { agentListQuery, listAgentRows } from './agent-queries'
-import { ensureQueryIndex } from '../test-utils/message-query-indexes'
+import { withShadowTables } from '../test-utils/query-plans'
 
 const squadIds: string[] = []
 afterEach(async () => {
@@ -11,9 +11,6 @@ afterEach(async () => {
 })
 
 test('top-level live and addressable lists stay selective with historical agents, including generic plans', async () => {
-  await ensureQueryIndex('idx_agents_parent_agent_id')
-  await ensureQueryIndex('idx_agents_squad_id')
-  await ensureQueryIndex('idx_agents_top_level_squad_status_created')
   const [squad] = await db
     .insert(squads)
     .values({ name: `agent-cost-${crypto.randomUUID()}`, purpose: 'test' })
@@ -30,7 +27,6 @@ test('top-level live and addressable lists stay selective with historical agents
       jsonb_build_object('test',repeat(md5(n::text),30)),
       '2026-01-01'::timestamp + n * interval '1 second'
     FROM generate_series(1,12000) n`)
-  await db.execute(sql`ANALYZE agents`)
   const live = await listAgentRows({ squadId: squad.id, topLevelOnly: true, live: true })
   const addressable = await listAgentRows({ squadId: squad.id, topLevelOnly: true, addressable: true })
   expect(live).toHaveLength(40)
@@ -39,37 +35,43 @@ test('top-level live and addressable lists stay selective with historical agents
   expect(addressable.map((row) => row.createdAt.getTime())).toEqual(
     addressable.map((row) => row.createdAt.getTime()).sort((a, b) => a - b)
   )
-  for (const mode of ['force_custom_plan', 'force_generic_plan']) {
-    for (const filter of [{ live: true }, { addressable: true }]) {
-      const compiled = agentListQuery({ squadId: squad.id, topLevelOnly: true, ...filter }).toSQL()
-      expect(compiled.params).toEqual([squad.id, 2147483647])
-      const statementName = `agent_cost_${crypto.randomUUID().replaceAll('-', '')}`
-      await db.transaction(async (tx) => {
-        await tx.execute(sql.raw(`SET LOCAL plan_cache_mode=${mode}`))
-        await tx.execute(sql.raw(`PREPARE ${statementName}(uuid,int) AS ${compiled.sql}`))
-        try {
-          const [explained] = await tx.execute(
-            sql.raw(`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) EXECUTE ${statementName}('${squad.id}',2147483647)`)
-          )
-          const plan = (explained['QUERY PLAN'] as any)[0].Plan
-          expect(JSON.stringify(plan)).toContain('idx_agents_top_level_squad_status_created')
-          expect(plan['Shared Hit Blocks'] + plan['Shared Read Blocks']).toBeLessThan(150)
-        } finally {
-          await tx.execute(sql.raw(`DEALLOCATE ${statementName}`))
-        }
-      })
+  // Plans over a copy that holds this squad alone: agents that earlier tests left behind change what
+  // the planner expects of the shared table.
+  await withShadowTables([agents], async (session) => {
+    await session.execute(sql`INSERT INTO pg_temp.agents SELECT * FROM public.agents WHERE squad_id=${squad.id}::uuid`)
+    await session.execute(sql`ANALYZE pg_temp.agents`)
+    for (const mode of ['force_custom_plan', 'force_generic_plan']) {
+      for (const filter of [{ live: true }, { addressable: true }]) {
+        const compiled = agentListQuery({ squadId: squad.id, topLevelOnly: true, ...filter }).toSQL()
+        expect(compiled.params).toEqual([squad.id, 2147483647])
+        const statementName = `agent_cost_${crypto.randomUUID().replaceAll('-', '')}`
+        await session.transaction(async (tx) => {
+          await tx.execute(sql.raw(`SET LOCAL plan_cache_mode=${mode}`))
+          await tx.execute(sql.raw(`PREPARE ${statementName}(uuid,int) AS ${compiled.sql}`))
+          try {
+            const [explained] = await tx.execute(
+              sql.raw(`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) EXECUTE ${statementName}('${squad.id}',2147483647)`)
+            )
+            const plan = (explained['QUERY PLAN'] as any)[0].Plan
+            expect(JSON.stringify(plan)).toContain('idx_agents_top_level_squad_status_created')
+            expect(plan['Local Hit Blocks'] + plan['Local Read Blocks']).toBeLessThan(150)
+          } finally {
+            await tx.execute(sql.raw(`DEALLOCATE ${statementName}`))
+          }
+        })
+      }
     }
-  }
-  const rollback = new Error('restore agent list index')
-  await expect(
-    db.transaction(async (tx) => {
-      await tx.execute(sql`DROP INDEX idx_agents_top_level_squad_status_created`)
-      const [explained] = await tx.execute(sql`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) SELECT * FROM agents
+    const rollback = new Error('restore agent list index')
+    await expect(
+      session.transaction(async (tx) => {
+        await tx.execute(sql`DROP INDEX idx_agents_top_level_squad_status_created`)
+        const [explained] = await tx.execute(sql`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) SELECT * FROM agents
       WHERE squad_id=${squad.id} AND parent_agent_id IS NULL AND status IN ('idle','active','waiting-input','compacting','resetting')
       ORDER BY created_at,id LIMIT 2147483647`)
-      const plan = (explained['QUERY PLAN'] as any)[0].Plan
-      expect(plan['Shared Hit Blocks'] + plan['Shared Read Blocks']).toBeGreaterThan(150)
-      throw rollback
-    })
-  ).rejects.toBe(rollback)
+        const plan = (explained['QUERY PLAN'] as any)[0].Plan
+        expect(plan['Local Hit Blocks'] + plan['Local Read Blocks']).toBeGreaterThan(150)
+        throw rollback
+      })
+    ).rejects.toBe(rollback)
+  })
 })

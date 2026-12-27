@@ -256,6 +256,43 @@ describe('fleet incident messages', () => {
     expect(JSON.stringify(message)).not.toContain(SQUAD_ID)
   })
 
+  test('a slot alert names holders only when its readers may see them', () => {
+    const holder = '8feeb6aa-7f95-4686-a92f-56095edd2660'
+    const gone = '9feeb6aa-7f95-4686-a92f-56095edd2660'
+    const slots = claim({
+      incidentKind: 'slot_capacity_wait',
+      causeCode: 'slot-held-by-squad',
+      causeSummary: "All 2 units of heavy-work are held by this squad's agents.",
+      remediation: undefined,
+      details: {
+        poolKey: 'heavy-work',
+        queuedCount: 1,
+        stillSince: ago(60).toISOString(),
+        claimTimeoutMs: 45 * 60_000,
+        capacity: 7,
+        activeCount: 7,
+        holderCount: 7,
+        holders: [
+          { agentId: holder, since: ago(130).toISOString(), renewals: 1 },
+          { agentId: gone, since: ago(60).toISOString(), renewals: 0 },
+          { agentId: 'not-an-id', since: 'never', renewals: 'many' },
+        ],
+      },
+    })
+    const seen = renderFleetIncidentMessage(slots, { slotAgents: new Map([[holder, 'Alder [x]']]) }, NOW)
+    expect(seen.content).toEndWith(
+      '\n\nHeld by this squad:\n' +
+        `- [Alder \\[x\\] 8feeb6aa](ficus:agent:${holder}): since 2026-09-23 09:50 UTC (2h 10m), renewed once\n` +
+        '- An agent that can no longer be looked up: since 2026-09-23 11:00 UTC (1h)\n' +
+        '- and 5 claims more, held for less time'
+    )
+    const withheld = renderFleetIncidentMessage(slots, {}, NOW)
+    expect(withheld.content).toEndWith(
+      '\n\nHeld by this squad: 7 claims, not named because not every reader may see who holds them'
+    )
+    expect(withheld.content).not.toContain(holder.slice(0, 8))
+  })
+
   describe('overloaded sandboxes', () => {
     const AGENT_ID = '8feeb6aa-7f95-4686-a92f-56095edd2660'
     const squadRemediation = `Find and stop the runaway job with \`ficus squad sandbox-ps ${SQUAD_ID}\` (or Workspace settings → Processes), then \`ficus squad sandbox-kill\` / \`sandbox-stop-container\`.`

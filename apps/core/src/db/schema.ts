@@ -2663,7 +2663,7 @@ export type FleetIncidentKind =
   | 'squad_dead_fleet'
   | 'sandbox_degraded'
   | 'sandbox_overloaded'
-  /** A slot pool's queue has waited far past its claim timeout (one episode per pool). */
+  /** A slot pool's line is not moving, or passes one waiter over (one episode per pool). */
   | 'slot_capacity_wait'
 
 export const fleetIncidents = pgTable(
@@ -5461,6 +5461,8 @@ export const slotClaims = pgTable(
     status: slotClaimStatusEnum('status').notNull().default('active'),
     claimedAt: timestamp('claimed_at', { withTimezone: true }).notNull().defaultNow(),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    // How often the holder extended it; shown when the pool's line is not moving.
+    renewalCount: integer('renewal_count').notNull().default(0),
     endedAt: timestamp('ended_at', { withTimezone: true }),
     terminalReason: varchar('terminal_reason', { length: 64 }),
   },

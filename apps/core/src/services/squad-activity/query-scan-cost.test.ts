@@ -1,12 +1,9 @@
 import { afterEach, expect, test } from 'bun:test'
-import { eq, getTableName, sql, type SQL } from 'drizzle-orm'
-import { getTableConfig, type PgTable } from 'drizzle-orm/pg-core'
-import { drizzle } from 'drizzle-orm/postgres-js'
+import { eq, sql, type SQL } from 'drizzle-orm'
 import { db } from '../../db'
-import { createPostgresConnection, getDirectConnectionString } from '../../db/connection'
-import { agents, executions, messages, squadActivity, squads, inbox, users } from '../../db/schema'
-import * as schema from '../../db/schema'
+import { agentQuestions, agents, executions, messages, squadActivity, squads, inbox, users } from '../../db/schema'
 import { ensureQueryIndex, generatedIndexStatement } from '../../test-utils/message-query-indexes'
+import { mostRowsRead, planNodes, withShadowTables, type Session } from '../../test-utils/query-plans'
 import { relatedInboxPageSql } from './event-handlers'
 import { chatSourcePageSql } from './source-loaders'
 import { workStreamRuntimesSql } from '../../entities/WorkStream'
@@ -34,14 +31,10 @@ async function fixtureAgent() {
   const [agent] = await db.insert(agents).values({ squadId: squad.id, agentTypeId: 'engineer' }).returning()
   return agent
 }
-type Session = Pick<typeof db, 'execute' | 'transaction'>
 
 async function explain(query: SQL, session: Session = db) {
   const [row] = await session.execute(sql`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ${query}`)
   return (row['QUERY PLAN'] as any)[0].Plan
-}
-function planNodes(plan: any): any[] {
-  return [plan, ...(plan.Plans ?? []).flatMap(planNodes)]
 }
 /** Blocks read through shared buffers and, for a temporary table, local ones. */
 function buffers(plan: any): number {
@@ -63,49 +56,6 @@ async function withoutIndex(index: string, query: SQL, session: Session = db) {
     })
   ).rejects.toBe(rollback)
   return plan
-}
-
-/**
- * Runs `fn` on one dedicated session that holds a temporary copy of `table` shadowing the shared
- * one (pg_temp is searched first), with every index the schema declares for it built from the
- * generated production DDL, so a change to those indexes fails here.
- *
- * Index-only plans depend on the visibility map, and VACUUM marks a page all-visible only once no
- * session's snapshot could still miss its rows. On the shared table any other session holding an
- * older snapshot (an autoanalyze, a transaction left open by an earlier test file) keeps VACUUM from
- * marking the fixture all-visible, and the planner then rightly prefers a heap plan, so the
- * assertion depended on what else ran at that moment. VACUUM on a temporary table only waits for
- * this session's own snapshots, so the fixture is reliably all-visible, as settled history becomes
- * under normal autovacuum. The fixture also leaves nothing behind in the shared table.
- */
-async function withShadowTable<T>(table: PgTable, fn: (session: Session) => Promise<T>): Promise<T> {
-  const name = getTableName(table)
-  // One direct connection that is never recycled, never through a transaction pooler: the temporary
-  // table lives in this one backend. Fixture writes name pg_temp explicitly, so they can never land
-  // in the shared table.
-  const client = createPostgresConnection(getDirectConnectionString(), {
-    max: 1,
-    idle_timeout: 0,
-    max_lifetime: 0,
-    onnotice: () => {},
-  })
-  try {
-    const session = drizzle(client, { schema })
-    await session.execute(
-      sql.raw(`CREATE TEMP TABLE "${name}" (LIKE public."${name}" INCLUDING DEFAULTS INCLUDING GENERATED)`)
-    )
-    const indexes = getTableConfig(table).indexes.map((index) => index.config.name!)
-    expect(indexes.length).toBeGreaterThan(0)
-    for (const index of indexes) {
-      const statement = generatedIndexStatement(index)
-      const temp = statement.replace(` ON "${name}" `, ` ON pg_temp."${name}" `)
-      expect(temp).not.toBe(statement)
-      await session.execute(sql.raw(temp))
-    }
-    return await fn(session)
-  } finally {
-    await client.end()
-  }
 }
 
 test('inbox work-stream pages seek the requested stream and cursor', async () => {
@@ -133,7 +83,7 @@ test('inbox work-stream pages seek the requested stream and cursor', async () =>
 })
 
 test('chat repair pages use an execution cursor without rescanning full message history', async () => {
-  await withShadowTable(messages, async (session) => {
+  await withShadowTables([messages], async (session) => {
     const agentId = crypto.randomUUID()
     const executionPrefix = crypto.randomUUID().slice(0, 24)
     await session.execute(sql`INSERT INTO pg_temp.messages(agent_id,role,content,metadata,created_at)
@@ -169,7 +119,7 @@ test('chat repair pages use an execution cursor without rescanning full message 
 })
 
 test('runtime aggregation reads a covering index rather than wide execution rows', async () => {
-  await withShadowTable(executions, async (session) => {
+  await withShadowTables([executions], async (session) => {
     const agentId = crypto.randomUUID()
     await session.execute(sql`INSERT INTO pg_temp.executions(agent_id,status,started_at,ended_at,usage)
       SELECT ${agentId}::uuid,'completed','2026-01-01'::timestamp+n*interval '1 minute',
@@ -191,37 +141,37 @@ test('runtime aggregation reads a covering index rather than wide execution rows
 })
 
 test('the stale cap probes only long executions and stops at their newest message', async () => {
-  await ensureQueryIndex('idx_executions_agent_run_runtime')
-  await ensureQueryIndex('idx_messages_agent_id_role_created_at')
-  const agent = await fixtureAgent()
-  // 2000 short settled runs, then one run that has been open for a week with 6000 messages
-  // early in it and a system notice at the end.
-  await db.execute(sql`INSERT INTO executions(agent_id,status,started_at,run_started_at,ended_at)
-    SELECT ${agent.id}::uuid,'completed','2026-01-01'::timestamp+n*interval '1 minute',
+  await withShadowTables([executions, messages], async (session) => {
+    const agentId = crypto.randomUUID()
+    // 2000 short settled runs, then one run that has been open for a week with 6000 messages
+    // early in it and a system notice at the end.
+    await session.execute(sql`INSERT INTO pg_temp.executions(agent_id,status,started_at,run_started_at,ended_at)
+    SELECT ${agentId}::uuid,'completed','2026-01-01'::timestamp+n*interval '1 minute',
       '2026-01-01'::timestamptz+n*interval '1 minute','2026-01-01'::timestamp+n*interval '1 minute'+interval '1 second'
     FROM generate_series(1,2000) n`)
-  const started = new Date(Date.now() - 7 * 24 * 3_600_000)
-  await db.execute(sql`INSERT INTO executions(agent_id,status,started_at,run_started_at)
-    VALUES (${agent.id}::uuid,'running',${started.toISOString()}::timestamptz,${started.toISOString()}::timestamptz)`)
-  await db.execute(sql`INSERT INTO messages(agent_id,role,content,created_at)
-    SELECT ${agent.id}::uuid,'assistant',repeat(md5(n::text),10),${started.toISOString()}::timestamptz + n * interval '100 milliseconds'
+    const started = new Date(Date.now() - 7 * 24 * 3_600_000)
+    await session.execute(sql`INSERT INTO pg_temp.executions(agent_id,status,started_at,run_started_at)
+    VALUES (${agentId}::uuid,'running',${started.toISOString()}::timestamptz,${started.toISOString()}::timestamptz)`)
+    await session.execute(sql`INSERT INTO pg_temp.messages(agent_id,role,content,created_at)
+    SELECT ${agentId}::uuid,'assistant',repeat(md5(n::text),10),${started.toISOString()}::timestamptz + n * interval '100 milliseconds'
     FROM generate_series(1,6000) n`)
-  await db.execute(sql`INSERT INTO messages(agent_id,role,content,created_at)
-    VALUES (${agent.id}::uuid,'assistant','[System] Agent was interrupted.',now())`)
-  await db.execute(sql`VACUUM (ANALYZE) executions`)
-  await db.execute(sql`VACUUM (ANALYZE) messages`)
-  const query = workStreamRuntimesSql([{ wsId: crypto.randomUUID(), agentIds: [agent.id] }])
-  const [total] = await db.execute(query)
-  // 2000 one-second runs plus the long run up to its last real message (600s in).
-  expect(Number(total.total_ms)).toBe(2000 * 1000 + 600_000)
-  expect(Number(total.working_count)).toBe(0)
-  const plan = await explain(query)
-  if (process.env.CORE_DB_PRINT_EXPLAIN === '1') console.log('stale cap plan', JSON.stringify(plan))
-  const probes = planNodes(plan).filter((node) => node['Index Name'] === 'idx_messages_agent_id_role_created_at')
-  expect(probes).toHaveLength(1)
-  // Probed once, for the one long execution, not for every short one.
-  expect(probes[0]['Actual Loops']).toBe(1)
-  expect(buffers(plan)).toBeLessThan(500)
+    await session.execute(sql`INSERT INTO pg_temp.messages(agent_id,role,content,created_at)
+    VALUES (${agentId}::uuid,'assistant','[System] Agent was interrupted.',now())`)
+    await session.execute(sql`VACUUM (ANALYZE) pg_temp.executions`)
+    await session.execute(sql`VACUUM (ANALYZE) pg_temp.messages`)
+    const query = workStreamRuntimesSql([{ wsId: crypto.randomUUID(), agentIds: [agentId] }])
+    const [total] = await session.execute(query)
+    // 2000 one-second runs plus the long run up to its last real message (600s in).
+    expect(Number(total.total_ms)).toBe(2000 * 1000 + 600_000)
+    expect(Number(total.working_count)).toBe(0)
+    const plan = await explain(query, session)
+    if (process.env.CORE_DB_PRINT_EXPLAIN === '1') console.log('stale cap plan', JSON.stringify(plan))
+    // Probed once, for the one long execution and not for every short one, and past the notice only.
+    // Which of the newest-first indexes on the agent's messages serves the probe does not matter.
+    expect(planNodes(plan).filter((node) => node['Relation Name'] === 'messages')).toHaveLength(1)
+    expect(mostRowsRead(plan, 'messages')).toBeLessThanOrEqual(2)
+    expect(localBuffers(plan)).toBeLessThan(500)
+  })
 })
 
 test('Active work last events probe each participant once instead of scanning its history', async () => {
@@ -419,52 +369,72 @@ test('Activity filtered to a settled count (GET /api/activity?settled=) seeks th
   for (const plan of plans) expectKindSeek(plan)
 })
 
-test("a squad's People actions probe the by-user indexes, not the squad's message or question history", async () => {
-  for (const index of [
-    'idx_messages_agent_chat_sender',
-    'idx_agent_questions_squad_decided',
-    'idx_work_stream_waits_resolved_by_user',
-    'idx_work_stream_review_changes_approved_by_user',
-    'idx_recovery_decisions_user_created',
-  ])
-    await ensureQueryIndex(index)
-  const agent = await fixtureAgent()
-  const [person] = await db
-    .insert(users)
-    .values({ email: `scan-cost-${crypto.randomUUID()}@test.local` })
-    .returning()
-  try {
-    // Long agent transcripts and many open questions; the person's few actions are recent.
-    await db.execute(sql`INSERT INTO messages(agent_id,role,content,metadata,created_at)
-      SELECT ${agent.id}::uuid,'assistant',repeat(md5(n::text),20),'{}'::jsonb,now()-interval '1 day'+n*interval '1 second'
-      FROM generate_series(1,12000) n`)
-    await db.execute(sql`INSERT INTO messages(agent_id,role,content,metadata,created_at)
-      SELECT ${agent.id}::uuid,'human','idea '||n,
-        jsonb_build_object('source','user_chat','sender',jsonb_build_object('userId',${person.id}::text,'name','P')),
-        now()-n*interval '1 minute'
-      FROM generate_series(1,3) n`)
-    await db.execute(sql`INSERT INTO agent_questions(agent_id,squad_id,question_data,status)
-      SELECT ${agent.id}::uuid,${agent.squadId}::uuid,jsonb_build_object('questions',jsonb_build_array(jsonb_build_object('question',repeat(md5(n::text),10)))),'open'
-      FROM generate_series(1,8000) n`)
-    await db.execute(sql`INSERT INTO agent_questions(agent_id,squad_id,question_data,status,answer,answered_by_user_id,answered_at)
-      VALUES (${agent.id}::uuid,${agent.squadId}::uuid,'{"questions":[]}'::jsonb,'answered','yes',${person.id}::uuid,now())`)
-    await db.execute(sql`ANALYZE messages`)
-    await db.execute(sql`ANALYZE agent_questions`)
-    const query = personActionsSql({
-      squadId: agent.squadId!,
-      since: new Date(Date.now() - 7 * 86_400_000),
-      limit: 500,
+// The planner's choice depends on what its statistics know, and on a live database that is anything
+// from nothing to everything. What the query reads must not: with fresh statistics it once walked
+// every message of the window through idx_messages_agent_visible.
+for (const { size, transcript, questions } of [
+  { size: 'small', transcript: 3000, questions: 2000 },
+  { size: 'large', transcript: 40000, questions: 8000 },
+])
+  for (const statistics of ['missing', 'stale', 'fresh'] as const)
+    test(`a squad's People actions read the person's side, not the squad's message or question history (${size} tables, ${statistics} statistics)`, async () => {
+      const agent = await fixtureAgent()
+      const [person] = await db
+        .insert(users)
+        .values({ email: `scan-cost-${crypto.randomUUID()}@test.local` })
+        .returning()
+      const deliveries = 300
+      const chats = 3
+      try {
+        await withShadowTables([messages, agentQuestions], async (session) => {
+          const analyze = async () => {
+            await session.execute(sql`ANALYZE pg_temp.messages`)
+            await session.execute(sql`ANALYZE pg_temp.agent_questions`)
+          }
+          const addTranscript = (rows: number, newest: SQL) =>
+            session.execute(sql`INSERT INTO pg_temp.messages(agent_id,role,content,metadata,created_at)
+              SELECT ${agent.id}::uuid,'assistant',repeat(md5(n::text),5),'{}'::jsonb,${newest}-n*interval '1 second'
+              FROM generate_series(1,${rows}::int) n`)
+          // History from before the window: all that stale statistics have seen.
+          await addTranscript(3000, sql`now()-interval '30 days'`)
+          if (statistics === 'stale') await analyze()
+          // In the window: a long transcript and many open questions, some deliveries that share the
+          // person's role, and the person's few actions.
+          await addTranscript(transcript, sql`now()`)
+          await session.execute(sql`INSERT INTO pg_temp.messages(agent_id,role,content,metadata,created_at)
+            SELECT ${agent.id}::uuid,'human','delivery '||n,'{"source":"inbox"}'::jsonb,now()-n*interval '1 minute'
+            FROM generate_series(1,${deliveries}::int) n`)
+          await session.execute(sql`INSERT INTO pg_temp.messages(agent_id,role,content,metadata,created_at)
+            SELECT ${agent.id}::uuid,'human','idea '||n,
+              jsonb_build_object('source','user_chat','sender',jsonb_build_object('userId',${person.id}::text,'name','P')),
+              now()-n*interval '1 minute'
+            FROM generate_series(1,${chats}::int) n`)
+          await session.execute(sql`INSERT INTO pg_temp.agent_questions(agent_id,squad_id,question_data,status)
+            SELECT ${agent.id}::uuid,${agent.squadId}::uuid,jsonb_build_object('questions',jsonb_build_array(jsonb_build_object('question',repeat(md5(n::text),10)))),'open'
+            FROM generate_series(1,${questions}::int) n`)
+          await session.execute(sql`INSERT INTO pg_temp.agent_questions(agent_id,squad_id,question_data,status,answer,answered_by_user_id,answered_at)
+            VALUES (${agent.id}::uuid,${agent.squadId}::uuid,'{"questions":[]}'::jsonb,'answered','yes',${person.id}::uuid,now())`)
+          if (statistics === 'fresh') await analyze()
+
+          const query = personActionsSql({
+            squadId: agent.squadId!,
+            since: new Date(Date.now() - 7 * 86_400_000),
+            limit: 500,
+          })
+          const rows = await session.execute(query)
+          expect(rows.map((row) => row.kind).sort()).toEqual(['chat', 'chat', 'chat', 'question_answered'])
+          const plan = await explain(query, session)
+          if (process.env.CORE_DB_PRINT_EXPLAIN === '1') console.log('people plan', JSON.stringify(plan))
+          // Never the transcript. idx_messages_agent_chat_sender finds the chats alone; the planner may
+          // take idx_messages_agent_id_role_created_at instead, which adds only the deliveries.
+          expect(mostRowsRead(plan, 'messages')).toBeLessThanOrEqual(chats + deliveries)
+          // Only the decided question, never the open ones.
+          expect(JSON.stringify(plan)).toContain('idx_agent_questions_squad_decided')
+          expect(mostRowsRead(plan, 'agent_questions')).toBe(1)
+          const old = await withoutIndex('idx_agent_questions_squad_decided', query, session)
+          expect(mostRowsRead(old, 'agent_questions')).toBeGreaterThan(questions)
+        })
+      } finally {
+        await db.delete(users).where(eq(users.id, person.id))
+      }
     })
-    const rows = await db.execute(query)
-    expect(rows.map((row) => row.kind).sort()).toEqual(['chat', 'chat', 'chat', 'question_answered'])
-    const plan = await explain(query)
-    const text = JSON.stringify(plan)
-    expect(text).toContain('idx_messages_agent_chat_sender')
-    expect(text).toContain('idx_agent_questions_squad_decided')
-    for (const node of planNodes(plan))
-      if (node['Node Type'] === 'Seq Scan') expect(['messages', 'agent_questions']).not.toContain(node['Relation Name'])
-    expect(buffers(plan)).toBeLessThan(buffers(await withoutIndex('idx_agent_questions_squad_decided', query)))
-  } finally {
-    await db.delete(users).where(eq(users.id, person.id))
-  }
-})

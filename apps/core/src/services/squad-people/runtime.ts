@@ -11,7 +11,7 @@ import { db } from '../../db'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { completeWithTier } from '../model-tiers/light-completion-runtime'
-import { personActionsSql, personChatMessagesSql, squadSharedAgentsSql } from './actions'
+import { decidedQuestionsSql, personActionsSql, personChatMessagesSql, squadSharedAgentsSql } from './actions'
 import type { PersonSummaryChat, PersonSummaryQuestion, PersonSummaryWork } from './prompt'
 import {
   PERSON_SUMMARY_MIN_INTERVAL_MS,
@@ -79,7 +79,6 @@ export async function loadPersonSummaryInput(
   userId: string,
   since: Date
 ): Promise<PersonSummaryInput> {
-  const sinceIso = since.toISOString()
   const [messages, questions, work] = await Promise.all([
     db.execute(sql`
       WITH shared_agents AS MATERIALIZED (${squadSharedAgentsSql(squadId)})
@@ -90,12 +89,9 @@ export async function loadPersonSummaryInput(
     db.execute(sql`
       WITH shared_agents AS MATERIALIZED (${squadSharedAgentsSql(squadId)})
       SELECT q.question_data, CASE WHEN q.answered_by_user_id IS NOT NULL THEN q.answer END answer
-      FROM agent_questions q
+      FROM (${decidedQuestionsSql({ squadId, since })}) q
       JOIN shared_agents sa ON sa.id=q.agent_id
-      WHERE q.squad_id=${squadId}::uuid
-        AND (q.answered_by_user_id IS NOT NULL OR q.dismissed_by_user_id IS NOT NULL)
-        AND COALESCE(q.answered_at, q.dismissed_at AT TIME ZONE 'UTC')>=${sinceIso}::timestamptz AT TIME ZONE 'UTC'
-        AND COALESCE(q.answered_by_user_id, q.dismissed_by_user_id)=${userId}::uuid
+      WHERE COALESCE(q.answered_by_user_id, q.dismissed_by_user_id)=${userId}::uuid
       ORDER BY COALESCE(q.answered_at, q.dismissed_at AT TIME ZONE 'UTC') DESC LIMIT ${INPUT_QUESTIONS}`),
     db.execute(sql`
       WITH touched AS (
