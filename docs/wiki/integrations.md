@@ -31,6 +31,12 @@ validation, uncertain health, invalid authentication, unknown versions, or a
 missing assignment fail closed. Disable/removal retain authoritative impact
 confirmation for assigned squads.
 
+Account names are unique per provider. Ficus numbers a name that the provider
+supplies when it is taken (`Acme (2)`). A reconnect keeps the current name,
+unless the account was renamed at the provider and the new name is free; a name
+never makes a reconnect fail. When a person types a name that is taken, creation
+returns HTTP 409 with the code `name_taken` and adds no account.
+
 **BigBrain uses an explicitly declared local vault on the self-hosted Core
 machine, not an API base and bearer-token form.** See [BigBrain local vault
 connections](bigbrain.md) for the implementation contract, upstream pin and

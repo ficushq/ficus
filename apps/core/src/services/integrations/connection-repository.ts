@@ -107,6 +107,7 @@ export type GuardedConnectionMutation<T = undefined> =
   { status: 'updated'; value: T } | { status: 'not_found' } | { status: 'in_use'; usage: IntegrationConnectionUsage }
 
 export interface IntegrationConnectionRepository {
+  /** Throws `IntegrationConnectionNameTakenError` when another account of the provider has the name. */
   createPending<C>(input: CreatePendingConnection<C>): Promise<IntegrationConnectionRecord<C>>
   get(id: string): Promise<IntegrationConnectionRecord | null>
   list(providerKey: string): Promise<readonly IntegrationConnectionRecord[]>
@@ -152,6 +153,7 @@ export interface IntegrationConnectionRepository {
     configuration: unknown
     credentialRef: string
     materialRevision: string
+    /** The wanted name. When another account of the provider has it, the current name stays. */
     displayName: string
     updatedByUserId: string
     clientAuthority: OAuthAuthority

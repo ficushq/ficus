@@ -9,9 +9,18 @@ import {
 import type { IntegrationConnectionRecord } from '../connection-repository'
 import { IntegrationConnectionCreateCommittedError } from '../connection-service'
 import { revocationArtifactLeaseResource } from '../authorization/connection-lease'
+import {
+  firstFreeConnectionName,
+  IntegrationConnectionNameTakenError,
+  normalizeConnectionName,
+  reconnectedConnectionName,
+} from '../connection-names'
 
 type OAuthGrant<C> = AuthorizationGrant<C, OAuthCredentialBundleV1>
 type OAuthPlugin<C> = IntegrationPluginV1<C, OAuthCredentialBundleV1>
+
+/** Accounts connected at the same moment can pick the same free name; each round, one of them gets it. */
+const MAX_NAME_ATTEMPTS = 10
 
 export class AuthorizationGrantAbandonedError extends Error {
   readonly code: string
@@ -226,7 +235,7 @@ export class OAuthConnectionAuthorizer<C> {
       return
     }
     await this.#installReconnect(
-      { id: target.id, configuration: targetConfiguration },
+      { id: target.id, displayName: target.displayName, configuration: targetConfiguration },
       grant,
       input.intent,
       input.userId,
@@ -397,7 +406,7 @@ export class OAuthConnectionAuthorizer<C> {
     authorizationFlowId?: string,
     stagedCredentialRef?: string
   ): Promise<void> {
-    const displayName = await this.#uniqueDisplayName(grant.displayName)
+    let displayName = await this.#uniqueDisplayName(grant.displayName)
     if (stagedCredentialRef) {
       try {
         await this.#stageLocalRevocationArtifact(stagedCredentialRef, grant)
@@ -408,19 +417,29 @@ export class OAuthConnectionAuthorizer<C> {
     }
     let createdId: string | null = null
     try {
-      const created = await this.#dependencies.connectionService.create({
-        providerKey: this.#dependencies.plugin.key,
-        adapterVersion: this.#dependencies.plugin.adapterVersion,
-        displayName,
-        configuration: grant.configuration,
-        credential: this.#dependencies.plugin.connection.credential.serialize(grant.credential),
-        actor: `user:${userId}`,
-        authorizationGrant: true,
-        authorizationKind: 'oauth2',
-        clientAuthority: this.#dependencies.transport.authority,
-        authorizationFlowId,
-        stagedCredentialRef,
-      })
+      const create = (name: string) =>
+        this.#dependencies.connectionService.create({
+          providerKey: this.#dependencies.plugin.key,
+          adapterVersion: this.#dependencies.plugin.adapterVersion,
+          displayName: name,
+          configuration: grant.configuration,
+          credential: this.#dependencies.plugin.connection.credential.serialize(grant.credential),
+          actor: `user:${userId}`,
+          authorizationGrant: true,
+          authorizationKind: 'oauth2',
+          clientAuthority: this.#dependencies.transport.authority,
+          authorizationFlowId,
+          stagedCredentialRef,
+        })
+      let created: { id: string } | null = null
+      for (let attempt = 1; !created; attempt += 1) {
+        try {
+          created = await create(displayName)
+        } catch (error) {
+          if (!(error instanceof IntegrationConnectionNameTakenError) || attempt >= MAX_NAME_ATTEMPTS) throw error
+          displayName = await this.#uniqueDisplayName(grant.displayName)
+        }
+      }
       createdId = created.id
       await this.#dependencies.connectionService.enable(created.id, `user:${userId}`, authorizationFlowId)
     } catch (error) {
@@ -450,7 +469,7 @@ export class OAuthConnectionAuthorizer<C> {
     }
   }
   async #installReconnect(
-    target: { id: string; configuration: C },
+    target: { id: string; displayName: string; configuration: C },
     grant: OAuthGrant<C>,
     intent: OAuthStateRecord,
     userId: string,
@@ -491,7 +510,7 @@ export class OAuthConnectionAuthorizer<C> {
         configuration: grant.configuration,
         credentialRef,
         materialRevision,
-        displayName: grant.displayName,
+        displayName: reconnectedConnectionName(target, grant.displayName),
         updatedByUserId: userId,
         clientAuthority: this.#dependencies.transport.authority,
         authorizationFlowId,
@@ -556,17 +575,11 @@ export class OAuthConnectionAuthorizer<C> {
   }
 
   async #uniqueDisplayName(candidate: string): Promise<string> {
-    const normalized = candidate.trim().slice(0, 200) || this.#dependencies.plugin.presentation.label
-    const existing = new Set(
-      (await this.#dependencies.repository.list(this.#dependencies.plugin.key)).map((row) => row.displayName)
+    const existing = await this.#dependencies.repository.list(this.#dependencies.plugin.key)
+    return firstFreeConnectionName(
+      normalizeConnectionName(candidate) || this.#dependencies.plugin.presentation.label,
+      existing.map((row) => row.displayName)
     )
-    if (!existing.has(normalized)) return normalized
-    for (let suffix = 2; suffix < 10_000; suffix += 1) {
-      const ending = ` (${suffix})`
-      const value = `${normalized.slice(0, 200 - ending.length)}${ending}`
-      if (!existing.has(value)) return value
-    }
-    throw new Error('Connection display name unavailable')
   }
 
   async #rollbackStagedGrant(
