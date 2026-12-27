@@ -21,6 +21,8 @@ import type {
   IntegrationConnectionUsage,
 } from './connection-repository'
 import { insertIntegrationAuditEvent } from './db-audit'
+import { IntegrationConnectionNameTakenError, isConnectionNameTaken } from './connection-names'
+import { isDeadlockError } from '../../db/errors'
 
 // The worker polls once a minute; waiting until expiry creates a predictable
 // authorization outage on every cycle. Leave two polling intervals for refresh,
@@ -46,7 +48,7 @@ export class DbIntegrationConnectionRepository
     if (input.authorizationFlowId && (await this.getByAuthorizationFlow(input.authorizationFlowId))) {
       throw new Error('Authorization flow already owns a connection')
     }
-    return db.transaction(async (tx) => {
+    const created = db.transaction(async (tx) => {
       const { adoptStagedRevocationRef, ...connection } = input
       if (adoptStagedRevocationRef && adoptStagedRevocationRef !== input.credentialRef) {
         throw new Error('Staged revocation artifact reference mismatch')
@@ -75,6 +77,11 @@ export class DbIntegrationConnectionRepository
         if (adopted.length !== 1) throw new Error('Staged revocation artifact is not adoptable')
       }
       return map(row) as IntegrationConnectionRecord<C>
+    })
+    return created.catch((error) => {
+      if (isConnectionNameTaken(error))
+        throw new IntegrationConnectionNameTakenError(input.displayName, { cause: error })
+      throw error
     })
   }
 
@@ -911,6 +918,7 @@ export class DbIntegrationConnectionRepository
           clientAuthority: integrationConnections.clientAuthority,
           authorizationKind: integrationConnections.authorizationKind,
           authorizationFlowId: integrationConnections.authorizationFlowId,
+          displayName: integrationConnections.displayName,
         })
         .from(integrationConnections)
         .where(eq(integrationConnections.id, input.id))
@@ -990,7 +998,6 @@ export class DbIntegrationConnectionRepository
       await tx
         .update(integrationConnections)
         .set({
-          displayName: input.displayName,
           configuration: input.configuration,
           credentialRef: input.credentialRef,
           materialRevision: input.materialRevision,
@@ -1043,6 +1050,21 @@ export class DbIntegrationConnectionRepository
             updatedAt: sql`transaction_timestamp()`,
           })
           .where(eq(integrationAuthorizationFlowReceipts.localFlowId, receipt.localFlowId))
+      }
+      if (input.displayName !== connection.displayName) {
+        // A name is only a label, so it must never cost the person the new authorization. The
+        // savepoint undoes just the rename when another account has the name, or when two renames
+        // wait for each other's name and Postgres picks this one as the deadlock victim.
+        try {
+          await tx.transaction((rename) =>
+            rename
+              .update(integrationConnections)
+              .set({ displayName: input.displayName })
+              .where(eq(integrationConnections.id, input.id))
+          )
+        } catch (error) {
+          if (!isConnectionNameTaken(error) && !isDeadlockError(error)) throw error
+        }
       }
       return { status: 'updated' }
     })

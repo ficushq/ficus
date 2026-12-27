@@ -34,6 +34,7 @@ import {
   type IntegrationConnectionService,
   type SafeIntegrationConnection,
 } from '../services/integrations/connection-service'
+import { IntegrationConnectionNameTakenError } from '../services/integrations/connection-names'
 import type {
   IntegrationAssignmentActor,
   IntegrationConnectionSummary,
@@ -315,6 +316,8 @@ export function createIntegrationsRouter(service: IntegrationRoutesService): Hon
         try {
           return c.json(await service.localBigbrain.create(c.req.valid('json'), identityActor(c.get('identity'))), 201)
         } catch (error) {
+          if (error instanceof IntegrationConnectionNameTakenError)
+            return c.json({ error: error.message, code: error.code }, 409)
           if (error instanceof BigbrainError)
             return c.json(
               {
@@ -741,6 +744,8 @@ export function createIntegrationsRouter(service: IntegrationRoutesService): Hon
         )
       } catch (error) {
         if (error instanceof IntegrationManualCredentialNotAllowedError) return c.json({ error: error.message }, 400)
+        if (error instanceof IntegrationConnectionNameTakenError)
+          return c.json({ error: error.message, code: error.code }, 409)
         throw error
       }
     })
