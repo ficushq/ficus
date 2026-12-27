@@ -18,6 +18,8 @@ interface ClockRow extends Record<string, unknown> {
   key: string
   unservedSince: Date | string
   progressAt: Date | string | null
+  /** The execution the clock was read from. */
+  executionId: string | null
   running: boolean
   slotWaiting: boolean
 }
@@ -70,7 +72,7 @@ export function streamDemandClocksQuery(routes: StreamDemandRoute[], now: Date) 
     SELECT route.key,
       GREATEST(route.ready_at, dispatch.created_at, receipt.created_at, closed_wait.closed_at,
         admission.ready_at, progress.at) AS "unservedSince",
-      progress.at AS "progressAt", COALESCE(execution.status IN ('running', 'stopping'), false) AS running,
+      progress.at AS "progressAt", execution.id AS "executionId", COALESCE(execution.status IN ('running', 'stopping'), false) AS running,
       EXISTS (
         -- The same rule as the status of the stream (slotWaitOfAttemptSql).
         -- A queued attempt waits for capacity, which is not a stall at any age:

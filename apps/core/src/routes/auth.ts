@@ -40,6 +40,7 @@ import { identityMiddleware } from '../middleware/identity'
 import { requirePermission } from '../middleware/require-permission'
 import { resolvePermissions, resolveRoleSummaries, type Identity } from '../services/rbac'
 import { createWsTicket } from '../services/auth/ws-ticket'
+import { wsManager } from '../services/ws/manager'
 import { consumeWebHandoff, createWebHandoff } from '../services/auth/web-handoff'
 import { hasAdminUsers, adminHasPasskey, pendingAdminSetup } from '../services/auth/admin-users'
 import { createPairingCode, claimPairingCode } from '../services/auth/pairing'
@@ -131,7 +132,7 @@ async function holdsBootstrapSession(c: Context): Promise<boolean> {
  */
 async function assignFirstAdminIfNone(userId: string): Promise<boolean> {
   if (await hasAdminUsers()) return false
-  return db.transaction(async (tx) => {
+  const granted = await db.transaction(async (tx) => {
     // Serialize concurrent first-user bootstraps so two simultaneous
     // registrations can't both become system admin under READ COMMITTED
     // (the per-subject unique indexes don't stop two distinct users each
@@ -155,6 +156,9 @@ async function assignFirstAdminIfNone(userId: string): Promise<boolean> {
     })
     return true
   })
+  // The account may already be signed in, with its access from before this cached.
+  if (granted) wsManager.invalidateAccessCache()
+  return granted
 }
 
 function normalizeDisplayName(displayName: string | undefined): string | undefined {

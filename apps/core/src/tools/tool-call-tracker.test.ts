@@ -8,6 +8,7 @@ import { manualSchedule } from '../test-utils/manual-schedule'
 import {
   LOST_RESULTS_ON_ABORT_MS,
   LOST_RESULTS_SILENCE_MS,
+  followCommand,
   TOOL_ABORT_SETTLE_MS,
   saveReturnedToolCalls,
   ToolCallTracker,
@@ -162,6 +163,49 @@ describe('finished tool calls whose results go nowhere', () => {
     expect(clock.pending).toBe(1)
     tracker.requested([{ role: 'toolResult', toolCallId: 'a' }])
     expect(clock.pending).toBe(0)
+  })
+})
+
+describe('what a run is doing', () => {
+  test('a running call has its start and what its command says, and a noisy one makes no progress', async () => {
+    const command = Promise.withResolvers<any>()
+    let noAnswerSince: number | undefined = undefined
+    const agent = await run({
+      squad_bash: async (_id, _params, _signal, onUpdate) => {
+        await Promise.resolve()
+        followCommand(() => noAnswerSince)
+        onUpdate(text('line'))
+        return command.promise
+      },
+    })
+    expect(agent.tracker.activity()).toEqual({ lastActivityAt: new Date(0), runningCalls: new Map() })
+    await agent.advance(1000)
+    agent.replyWithTools(0, calls)
+    await agent.commandStarted
+    await agent.clock.settle()
+    await agent.advance(HOUR)
+    agent.tracker.observe({ type: 'tool_execution_update' } as never)
+    const startedAt = new Date(1000)
+    // The read has returned; only the command still runs.
+    expect(agent.tracker.activity()).toEqual({
+      lastActivityAt: startedAt,
+      runningCalls: new Map([['call-bash', { startedAt }]]),
+    })
+    noAnswerSince = 5000
+    expect(agent.tracker.activity().runningCalls.get('call-bash')).toEqual({ startedAt, noAnswerSince: new Date(5000) })
+
+    command.resolve(text('done'))
+    await agent.waitForRequest(2)
+    const returned = { lastActivityAt: new Date(1000 + HOUR), runningCalls: new Map() }
+    expect(agent.tracker.activity()).toEqual(returned)
+    // Retries of a request that brings nothing are not progress; the first words or thoughts are.
+    await agent.advance(HOUR)
+    agent.tracker.observe({ type: 'auto_retry_start' } as never)
+    expect(agent.tracker.activity()).toEqual(returned)
+    agent.tracker.observe({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta' } } as never)
+    expect(agent.tracker.activity().lastActivityAt).toEqual(new Date(1000 + 2 * HOUR))
+    agent.reply(1)
+    await agent.prompt
   })
 })
 

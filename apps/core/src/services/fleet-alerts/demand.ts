@@ -19,7 +19,8 @@ import {
   type FlowMessageMetadata,
 } from '../workflows/flow-message'
 import { agentsOfParkedFlowsSql, heldByParkedStreamSql } from '../work-streams/parked-crew'
-import { findOverdueToolCalls } from './overdue-tool-calls'
+import { judgeLiveRuns, type LiveRuns } from './live-runs'
+import { findOverdueToolCalls, readSavedSteps } from './overdue-tool-calls'
 import { SnapshotTimeLimit } from './snapshot-time-limit'
 import { FOREGROUND_PROGRESS_WINDOW_MS, stalledWorkBefore, type StalledWork, type UnlistedWork } from './stalled-work'
 
@@ -203,7 +204,11 @@ function activeSquadSql(squadId: SQL): SQL {
  * last step joins to each squad is `MATERIALIZED` for the same reason: it is read once, however often it is
  * joined.
  */
-export function squadDemandQuery(input: { now: Date }): SQL {
+export function squadDemandQuery(input: {
+  now: Date
+  /** Running executions that are at work without a recent saved step. */
+  atWork?: ReadonlySet<string>
+}): SQL {
   const now = input.now.toISOString()
   const progressCutoff = new Date(input.now.getTime() - FOREGROUND_PROGRESS_WINDOW_MS).toISOString()
   const activityCutoff = new Date(input.now.getTime() - SUPERVISED_ACTIVITY_WINDOW_MS).toISOString()
@@ -251,7 +256,8 @@ export function squadDemandQuery(input: { now: Date }): SQL {
       ${agentsOfParkedFlowsSql()}
     ), progressing_executions AS (
       -- An actual claimed start gives a bounded grace period. Afterwards only
-      -- persisted assistant steps belonging to THIS execution prove progress.
+      -- persisted assistant steps belonging to THIS execution prove progress,
+      -- or its own live session (live-runs.ts).
       -- Lease/worker heartbeats, inbox traffic and box activity are not progress.
       SELECT execution.id, execution.agent_id
       FROM executions AS execution
@@ -260,7 +266,8 @@ export function squadDemandQuery(input: { now: Date }): SQL {
       WHERE execution.status IN ('running', 'stopping')
         AND execution.run_started_at IS NOT NULL
         AND execution.run_started_at <= ${now}::timestamptz
-        AND (execution.run_started_at > ${progressCutoff}::timestamptz OR EXISTS (
+        AND (execution.run_started_at > ${progressCutoff}::timestamptz
+          OR execution.id = ANY(${`{${[...(input.atWork ?? [])].join(',')}}`}::uuid[]) OR EXISTS (
           SELECT 1 FROM messages AS message
           WHERE message.agent_id = execution.agent_id AND message.role = 'assistant'
             AND message.metadata->>'executionId' = execution.id::text
@@ -517,9 +524,18 @@ export function squadDemandQuery(input: { now: Date }): SQL {
 export async function getSquadDemandSnapshots(input: {
   now: Date
   timeLimitMs?: number
+  /** What the worker's runs are doing. Without it, only saved steps show that a run is at work. */
+  runs?: LiveRuns
 }): Promise<Map<string, SquadDemandSnapshot>> {
   const limit = new SnapshotTimeLimit(input.timeLimitMs)
-  const rows = await limit.read<DemandRow>(squadDemandQuery(input))
+  const steps = await readSavedSteps(input.now, limit)
+  const { atWork, noAnswer } = judgeLiveRuns(steps, input.runs ?? new Map(), input.now)
+  const overdueCalls = findOverdueToolCalls(steps, input.now)
+  const stuckCalls = [
+    ...overdueCalls,
+    ...noAnswer.filter((call) => !overdueCalls.some((overdue) => overdue.executionId === call.executionId)),
+  ]
+  const rows = await limit.read<DemandRow>(squadDemandQuery({ now: input.now, atWork }))
 
   // Use delivery's authoritative policy for integration subscriptions, question
   // origins, and attempt gates. Never inspect payloads or mutate inbox history.
@@ -544,7 +560,6 @@ export async function getSquadDemandSnapshots(input: {
     }
   }
   const clocks = await getStreamDemandClocks([...routesByStream.values()].flat(), input.now, limit)
-  const overdueCalls = await findOverdueToolCalls(input.now, limit)
   const stalledCutoff = new Date(input.now.getTime() - FOREGROUND_PROGRESS_WINDOW_MS)
   const snapshots = new Map<string, SquadDemandSnapshot>()
   for (const row of rows) {
@@ -568,10 +583,13 @@ export async function getSquadDemandSnapshots(input: {
           clock.slotWaiting ||
           Boolean(
             clock.running &&
-            clock.progressAt &&
-            new Date(clock.progressAt).getTime() > input.now.getTime() - FOREGROUND_PROGRESS_WINDOW_MS
+            ((clock.executionId && atWork.has(clock.executionId)) ||
+              (clock.progressAt &&
+                new Date(clock.progressAt).getTime() > input.now.getTime() - FOREGROUND_PROGRESS_WINDOW_MS))
           )
-        group.clocks.push(new Date(clock.unservedSince).getTime())
+        // A long call or answer saves no step at its end, so the run itself knows better when it last did something.
+        const run = clock.running && clock.executionId ? input.runs?.get(clock.executionId) : undefined
+        group.clocks.push(Math.max(new Date(clock.unservedSince).getTime(), run?.lastActivityAt.getTime() ?? 0))
         if (route.agentId) group.agentIds.push(route.agentId)
         groups.set(route.attemptId, group)
       }
@@ -589,8 +607,8 @@ export async function getSquadDemandSnapshots(input: {
     }
     // A run stuck in a tool call still looks busy to every other source, and an agent without a stream
     // has no other source at all. Count it unless its stream is already listed as stalled.
-    const overdue = overdueCalls.filter((call) => call.squadId === row.squadId)
-    const overdueAlone = overdue.filter(
+    const stuck = stuckCalls.filter((call) => call.squadId === row.squadId)
+    const stuckAlone = stuck.filter(
       (call) =>
         !waiting.some((item) => item.workStreamId && item.agentId === call.agentId && item.since <= stalledCutoff)
     )
@@ -598,7 +616,7 @@ export async function getSquadDemandSnapshots(input: {
     const dates = [
       ...streams.map((stream) => new Date(stream.createdAt).getTime()),
       ...messages.map((message) => new Date(message.createdAt).getTime()),
-      ...overdueAlone.map((call) => call.since.getTime()),
+      ...stuckAlone.map((call) => call.since.getTime()),
     ]
     if (row.firstDemandAt) dates.push(new Date(row.firstDemandAt).getTime())
     const messageClocks = messages.map((message) => ({
@@ -610,17 +628,18 @@ export async function getSquadDemandSnapshots(input: {
     const unservedTimes = [
       ...streamClocks.values(),
       ...messageClocks.map((message) => message.since.getTime()),
-      ...overdueAlone.map((call) => call.since.getTime()),
+      ...stuckAlone.map((call) => call.since.getTime()),
     ]
     // Everything counted that belongs to an agent or a stream, so the alert can account for all of it.
     const work: StalledWork[] = [
       ...waiting,
       ...messageClocks,
-      ...overdue.map((call) => ({
+      ...stuck.map((call) => ({
         agentId: call.agentId,
         since: call.since,
         toolName: call.toolName,
-        ...(overdueAlone.includes(call) ? {} : { items: 0 }),
+        ...(call.noAnswer ? { noAnswer: call.noAnswer } : {}),
+        ...(stuckAlone.includes(call) ? {} : { items: 0 }),
       })),
     ]
     const stalled = stalledWorkBefore(stalledCutoff, work)
@@ -630,12 +649,12 @@ export async function getSquadDemandSnapshots(input: {
     // An undispatched stream or a schedule may still need routing/spawning.
     // Keep its demand, but do not invent a provider explanation for it.
     snapshots.set(row.squadId, {
-      count: Number(row.count) + messages.length + streams.length + overdueAlone.length,
+      count: Number(row.count) + messages.length + streams.length + stuckAlone.length,
       firstDemandAt: dates.length ? new Date(Math.min(...dates)) : null,
       unservedSince: unservedTimes.length ? new Date(Math.min(...unservedTimes)) : null,
       ...(stalled.length ? { stalled } : {}),
       ...(recent || schedules ? { unlisted: { recent, schedules } } : {}),
-      ...(!row.unknownRoutes && streams.length === 0 && overdueAlone.length === 0 && dates.length > 0
+      ...(!row.unknownRoutes && streams.length === 0 && stuckAlone.length === 0 && dates.length > 0
         ? { agentIds: [...new Set([...(row.agentIds ?? []), ...messages.map((message) => message.recipientId)])] }
         : {}),
     })

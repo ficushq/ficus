@@ -746,7 +746,7 @@ The current repository has these distinct lifetime controls:
     own limit when no exit code arrived, whether the request never reached the box or the
     stream stayed open. This is a `BashOutcomeUnknownError` with failure class `deadline`:
     Core asks the box to stop the command (at most 45 seconds, then "could not confirm") and
-    never runs it again. Once an exit code has arrived, it counts even if the stream does not
+    never runs it again. Stopping a command after an abort or for a restart has the same limit. Once an exit code has arrived, it counts even if the stream does not
     end within 10 seconds.
   - Every recovery accounting step around a call (the hold check, recording a failure,
     reading who decides a hold, settling a success) may take `RECOVERY_ACCOUNTING_DEADLINE_MS` (10 seconds). Past that it

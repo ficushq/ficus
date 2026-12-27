@@ -26,6 +26,7 @@ import {
   createTestRole,
   createTestUser,
 } from '../test-utils/rbac'
+import { resolvePermissions } from '../services/rbac'
 import { updateAuthSettings } from '../services/auth/email'
 import * as webauthn from '../services/auth/webauthn'
 import { PLACEHOLDER_OWNER_EMAIL } from '@ficus/shared'
@@ -1194,6 +1195,8 @@ describe('first-admin bootstrap gate (FICUS_PASSWORD provisioned)', () => {
     )
     try {
       const subject = await createTestUser()
+      const identity = { type: 'user' as const, userId: subject.id }
+      expect(await resolvePermissions(identity)).not.toContain('*')
       const res = await buildApp().request('/api/auth/register/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...bearerHeader(TEST_PASSWORD) },
@@ -1203,6 +1206,8 @@ describe('first-admin bootstrap gate (FICUS_PASSWORD provisioned)', () => {
       expect((await res.json()).firstAdmin).toBe(true)
       const granted = await db.select().from(roleAssignments).where(eq(roleAssignments.roleId, adminRole.id))
       expect(granted.map((row) => row.subjectId)).toContain(subject.id)
+      // Also for the permissions cached before the grant.
+      expect(await resolvePermissions(identity)).toContain('*')
     } finally {
       verification.mockRestore()
       await db.delete(roleAssignments).where(eq(roleAssignments.id, orphan!.id))
