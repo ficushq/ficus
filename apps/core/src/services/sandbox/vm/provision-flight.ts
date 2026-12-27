@@ -234,14 +234,15 @@ export async function coalesceVmProvision<T>(
         // spending execution retries on a cooldown: it owns the authoritative lock.
         // A remote script may still run: its host flock remains the final fence.
         const failureCount = 0
+        const abandonedAt = new Date()
         const [abandoned] = await db
           .update(attempts)
           .set({
             status: 'failed',
             failureClass: 'abandoned',
             failureCount,
-            retryAt: new Date(),
-            completedAt: new Date(),
+            retryAt: abandonedAt,
+            completedAt: abandonedAt,
           })
           .where(and(eq(attempts.id, latest.id), eq(attempts.status, 'running')))
           .returning()
@@ -315,9 +316,13 @@ export async function coalesceVmProvision<T>(
             : retryCode === 'box_stop_unverified'
               ? 1
               : current!.failureCount + 1
+        // One reading of the clock, so that a retry never lies before the completion.
+        const completedAt = new Date()
         const retryAt = placement
           ? null
-          : new Date(Date.now() + (failureCount === 0 || capacityWait ? 0 : provisionBackoffMs(failureCount)))
+          : new Date(
+              completedAt.getTime() + (failureCount === 0 || capacityWait ? 0 : provisionBackoffMs(failureCount))
+            )
         assertOwned?.()
         await db
           .update(attempts)
@@ -335,7 +340,7 @@ export async function coalesceVmProvision<T>(
             failureCount,
             capacityFailure: capacityWait ? capacityRefusalDetails(error) : null,
             retryAt,
-            completedAt: new Date(),
+            completedAt,
           })
           .where(and(eq(attempts.id, current!.id), eq(attempts.status, 'running')))
         // The turn that ran this setup waits the cooldown out like the others.

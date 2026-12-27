@@ -630,6 +630,31 @@ test('a setup that keeps failing waits longer each time, also after a capacity w
   ])
 })
 
+test('a failure is stored with one moment in time, however long the step to the database takes', async () => {
+  const id = randomUUID()
+  const failure = new VmPostProvisionSetupError(new Error('synthetic asset failure'))
+  let failed = false
+  await expect(
+    coalesceVmProvision(
+      id,
+      async () => {
+        failed = true
+        throw failure
+      },
+      async () => '',
+      {
+        // Checked between the choice of the retry time and the update.
+        withLease: (fn) =>
+          fn(() => {
+            if (failed) Bun.sleepSync(20)
+          }),
+      }
+    )
+  ).rejects.toBe(failure)
+  const [row] = await db.select().from(attempts).where(eq(attempts.sandboxId, id))
+  expect(row!.retryAt).toEqual(row!.completedAt)
+})
+
 for (const [name, causes, codes] of [
   ['the same specific cause', ['busy', 'busy', 'busy'], ['box_bash_busy', 'box_bash_busy', 'box_bash_busy']],
   [
