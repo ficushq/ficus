@@ -1,12 +1,12 @@
-import { ensureMessageQueryIndex } from '../../test-utils/message-query-indexes'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { and, eq, sql } from 'drizzle-orm'
+import { and, eq, sql, type SQL } from 'drizzle-orm'
 import { db } from '../../db'
 import { agents, agentTypes, messages, squads } from '../../db/schema'
 import { Agent } from '../../entities/Agent'
 import { AgentType } from '../../entities/AgentType'
 import { Squad } from '../../entities/Squad'
 import { messageSortAtSql, visibleMessageSql } from '../../entities/message-time'
+import { mostRowsRead, withShadowTables, type Session } from '../../test-utils/query-plans'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import {
   ACTIVITY_REFRESH_DEBOUNCE_MS,
@@ -101,8 +101,8 @@ describe('agent activity summary', () => {
     return agent
   }
 
-  async function assertSummaryMatchesOracle(agentId: string) {
-    const [oracle] = await db.execute(sql`
+  async function assertSummaryMatchesOracle(agentId: string, session: Session = db) {
+    const [oracle] = await session.execute(sql`
       SELECT MAX(${messageSortAtSql}) AS last_message_at,
         MAX(${messageSortAtSql}) FILTER (WHERE ${messages.role} = 'human') AS last_human_message_at,
         (SELECT LEFT(${messages.content}, 280) FROM ${messages}
@@ -110,7 +110,7 @@ describe('agent activity summary', () => {
           ORDER BY ${messageSortAtSql} DESC, ${messages.id} DESC LIMIT 1) AS last_message_preview
       FROM ${messages} WHERE ${messages.agentId} = ${agentId} AND ${visibleMessageSql}
     `)
-    const [summary] = await db.execute(agentActivitySummarySql(agentId))
+    const [summary] = await session.execute(agentActivitySummarySql(agentId))
     expect(summary).toEqual(oracle)
   }
 
@@ -138,40 +138,40 @@ describe('agent activity summary', () => {
     await assertSummaryMatchesOracle(agent.id)
   })
 
-  test('summary buffer cost does not scan a long assistant transcript', async () => {
-    await ensureMessageQueryIndex('idx_messages_agent_id_role_created_at')
-    const agent = await createTestAgent()
-    await db.execute(sql`INSERT INTO messages (agent_id, role, content, created_at, metadata)
-      SELECT ${agent.id}::uuid, CASE WHEN n % 120 = 0 THEN 'human' ELSE 'assistant' END::message_role,
-        repeat(md5(n::text), 20), '2026-01-01'::timestamp + n * interval '1 second',
-        CASE WHEN n % 120 = 0 THEN jsonb_build_object('consumedAt', '2026-01-01'::timestamptz + n * interval '2 seconds') END
-      FROM generate_series(1, 12000) n`)
-    await db.execute(sql`ANALYZE messages`)
-    await assertSummaryMatchesOracle(agent.id)
-    const [explained] = await db.execute(
-      sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${agentActivitySummarySql(agent.id)}`
-    )
-    const plan = (explained['QUERY PLAN'] as any)[0].Plan
-    const buffers = plan['Shared Hit Blocks'] + plan['Shared Read Blocks']
-    const [oldExplained] = await db.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
-      SELECT (SELECT MAX(${messageSortAtSql}) FROM ${messages}
-        WHERE ${messages.agentId} = ${agent.id} AND ${visibleMessageSql}),
-        (SELECT MAX(${messageSortAtSql}) FROM ${messages}
-        WHERE ${messages.agentId} = ${agent.id} AND ${messages.role} = 'human' AND ${visibleMessageSql}),
-        (SELECT LEFT(${messages.content}, 280) FROM ${messages}
-        WHERE ${messages.agentId} = ${agent.id} AND ${visibleMessageSql}
-        ORDER BY ${messageSortAtSql} DESC, ${messages.id} DESC LIMIT 1)
-    `)
-    const oldPlan = (oldExplained['QUERY PLAN'] as any)[0].Plan
-    const oldBuffers = oldPlan['Shared Hit Blocks'] + oldPlan['Shared Read Blocks']
-    // Negative control: the former production query must fail the same budget.
-    expect(oldBuffers).toBeGreaterThan(1500)
-    expect(buffers).toBeLessThan(oldBuffers / 10)
-    // The old query reads all 12,000 rows twice. A broad buffer budget, not a
-    // wall-clock deadline: one human scan plus indexed assistant/preview reads.
-    if (process.env.CORE_DB_PRINT_EXPLAIN === '1') console.log('activity summary', JSON.stringify(explained))
-    expect(buffers).toBeLessThan(1500)
-  })
+  // Whatever the statistics know: with fresh ones the query once read the whole transcript through
+  // idx_messages_agent_visible.
+  for (const statistics of ['missing', 'stale', 'fresh'] as const)
+    test(`the summary reads the human rows, not a long assistant transcript (${statistics} statistics)`, async () => {
+      await withShadowTables([messages], async (session) => {
+        const agentId = crypto.randomUUID()
+        const add = (id: string, rows: number) =>
+          session.execute(sql`INSERT INTO pg_temp.messages (agent_id, role, content, created_at, metadata)
+            SELECT ${id}::uuid, CASE WHEN n % 120 = 0 THEN 'human' ELSE 'assistant' END::message_role,
+              repeat(md5(n::text), 20), '2026-01-01'::timestamp + n * interval '1 second',
+              CASE WHEN n % 120 = 0 THEN jsonb_build_object('consumedAt', '2026-01-01'::timestamptz + n * interval '2 seconds') END
+            FROM generate_series(1, ${rows}::int) n`)
+        await add(crypto.randomUUID(), 3000)
+        if (statistics === 'stale') await session.execute(sql`ANALYZE pg_temp.messages`)
+        await add(agentId, 12000)
+        if (statistics === 'fresh') await session.execute(sql`ANALYZE pg_temp.messages`)
+        await assertSummaryMatchesOracle(agentId, session)
+        const plan = async (query: SQL) => {
+          const [explained] = await session.execute(sql`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`)
+          if (process.env.CORE_DB_PRINT_EXPLAIN === '1') console.log('activity summary', JSON.stringify(explained))
+          return (explained!['QUERY PLAN'] as any)[0].Plan
+        }
+        expect(mostRowsRead(await plan(agentActivitySummarySql(agentId)), 'messages')).toBeLessThanOrEqual(12000 / 120)
+        // Negative control: the former production query reads all of the agent's rows.
+        const old = await plan(sql`SELECT (SELECT MAX(${messageSortAtSql}) FROM ${messages}
+            WHERE ${messages.agentId} = ${agentId} AND ${visibleMessageSql}),
+          (SELECT MAX(${messageSortAtSql}) FROM ${messages}
+            WHERE ${messages.agentId} = ${agentId} AND ${messages.role} = 'human' AND ${visibleMessageSql}),
+          (SELECT LEFT(${messages.content}, 280) FROM ${messages}
+            WHERE ${messages.agentId} = ${agentId} AND ${visibleMessageSql}
+            ORDER BY ${messageSortAtSql} DESC, ${messages.id} DESC LIMIT 1)`)
+        expect(mostRowsRead(old, 'messages')).toBeGreaterThanOrEqual(12000)
+      })
+    })
 
   test('matches the correlated subquery it replaced', async () => {
     const agent = await createTestAgent()

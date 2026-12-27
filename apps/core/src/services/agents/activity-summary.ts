@@ -30,17 +30,28 @@ export function agentActivitySummarySql(agentId: string) {
       ORDER BY ${messages.createdAt} DESC LIMIT 1
     ), assistant_bucket AS MATERIALIZED (
       SELECT ${messages.id} AS id, ${messages.role} AS role, assistant_latest.sort_at
-      FROM ${messages}, assistant_latest
-      WHERE ${messages.agentId} = ${agentId}
-        AND ${messages.role} = 'assistant' AND ${visibleMessageSql}
-        AND ${messages.createdAt} >= assistant_latest.sort_at
-        AND ${messages.createdAt} < assistant_latest.sort_at + interval '1 millisecond'
+      -- LATERAL with OFFSET 0 starts from the newest time. Statistics that do not know this agent's
+      -- rows yet otherwise start the join from its messages, and every one of them is read.
+      FROM assistant_latest CROSS JOIN LATERAL (
+        SELECT * FROM ${messages}
+        WHERE ${messages.agentId} = ${agentId}
+          AND ${messages.role} = 'assistant' AND ${visibleMessageSql}
+          AND ${messages.createdAt} >= assistant_latest.sort_at
+          AND ${messages.createdAt} < assistant_latest.sort_at + interval '1 millisecond'
+        OFFSET 0
+      ) ${messages}
     ), candidates AS MATERIALIZED (
       (
+        -- OFFSET 0 keeps the visibility conditions out of the index choice. Postgres has no statistics
+        -- for a jsonb key, so it takes them to be rare and would read the whole transcript through
+        -- idx_messages_agent_visible to find the human rows.
         SELECT ${messages.id} AS id, ${messages.role} AS role, ${messageSortAtSql} AS sort_at
-        FROM ${messages}
-        WHERE ${messages.agentId} = ${agentId}
-          AND ${messages.role} = 'human' AND ${visibleMessageSql}
+        FROM (
+          SELECT * FROM ${messages}
+          WHERE ${messages.agentId} = ${agentId} AND ${messages.role} = 'human'
+          OFFSET 0
+        ) ${messages}
+        WHERE ${visibleMessageSql}
         ORDER BY ${messageSortAtSql} DESC, ${messages.id} DESC
         LIMIT 1
       )

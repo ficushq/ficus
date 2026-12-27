@@ -1,12 +1,9 @@
 import { afterEach, expect, test } from 'bun:test'
-import { eq, getTableName, sql, type SQL } from 'drizzle-orm'
-import { getTableConfig, type PgTable } from 'drizzle-orm/pg-core'
-import { drizzle } from 'drizzle-orm/postgres-js'
+import { eq, sql, type SQL } from 'drizzle-orm'
 import { db } from '../../db'
-import { createPostgresConnection, getDirectConnectionString } from '../../db/connection'
 import { agentQuestions, agents, executions, messages, squadActivity, squads, inbox, users } from '../../db/schema'
-import * as schema from '../../db/schema'
 import { ensureQueryIndex, generatedIndexStatement } from '../../test-utils/message-query-indexes'
+import { mostRowsRead, planNodes, withShadowTables, type Session } from '../../test-utils/query-plans'
 import { relatedInboxPageSql } from './event-handlers'
 import { chatSourcePageSql } from './source-loaders'
 import { workStreamRuntimesSql } from '../../entities/WorkStream'
@@ -34,14 +31,10 @@ async function fixtureAgent() {
   const [agent] = await db.insert(agents).values({ squadId: squad.id, agentTypeId: 'engineer' }).returning()
   return agent
 }
-type Session = Pick<typeof db, 'execute' | 'transaction'>
 
 async function explain(query: SQL, session: Session = db) {
   const [row] = await session.execute(sql`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ${query}`)
   return (row['QUERY PLAN'] as any)[0].Plan
-}
-function planNodes(plan: any): any[] {
-  return [plan, ...(plan.Plans ?? []).flatMap(planNodes)]
 }
 /** Blocks read through shared buffers and, for a temporary table, local ones. */
 function buffers(plan: any): number {
@@ -63,52 +56,6 @@ async function withoutIndex(index: string, query: SQL, session: Session = db) {
     })
   ).rejects.toBe(rollback)
   return plan
-}
-
-/**
- * Runs `fn` on one dedicated session that holds a temporary copy of each of `tables` shadowing the
- * shared one (pg_temp is searched first), with every index the schema declares for it built from the
- * generated production DDL, so a change to those indexes fails here. Autovacuum never touches a
- * temporary table, so its statistics are exactly what the test makes them.
- *
- * Index-only plans depend on the visibility map, and VACUUM marks a page all-visible only once no
- * session's snapshot could still miss its rows. On the shared table any other session holding an
- * older snapshot (an autoanalyze, a transaction left open by an earlier test file) keeps VACUUM from
- * marking the fixture all-visible, and the planner then rightly prefers a heap plan, so the
- * assertion depended on what else ran at that moment. VACUUM on a temporary table only waits for
- * this session's own snapshots, so the fixture is reliably all-visible, as settled history becomes
- * under normal autovacuum. The fixture also leaves nothing behind in the shared table.
- */
-async function withShadowTables<T>(tables: PgTable[], fn: (session: Session) => Promise<T>): Promise<T> {
-  // One direct connection that is never recycled, never through a transaction pooler: the temporary
-  // table lives in this one backend. Fixture writes name pg_temp explicitly, so they can never land
-  // in the shared table.
-  const client = createPostgresConnection(getDirectConnectionString(), {
-    max: 1,
-    idle_timeout: 0,
-    max_lifetime: 0,
-    onnotice: () => {},
-  })
-  try {
-    const session = drizzle(client, { schema })
-    for (const table of tables) {
-      const name = getTableName(table)
-      await session.execute(
-        sql.raw(`CREATE TEMP TABLE "${name}" (LIKE public."${name}" INCLUDING DEFAULTS INCLUDING GENERATED)`)
-      )
-      const indexes = getTableConfig(table).indexes.map((index) => index.config.name!)
-      expect(indexes.length).toBeGreaterThan(0)
-      for (const index of indexes) {
-        const statement = generatedIndexStatement(index)
-        const temp = statement.replace(` ON "${name}" `, ` ON pg_temp."${name}" `)
-        expect(temp).not.toBe(statement)
-        await session.execute(sql.raw(temp))
-      }
-    }
-    return await fn(session)
-  } finally {
-    await client.end()
-  }
 }
 
 test('inbox work-stream pages seek the requested stream and cursor', async () => {
@@ -194,37 +141,37 @@ test('runtime aggregation reads a covering index rather than wide execution rows
 })
 
 test('the stale cap probes only long executions and stops at their newest message', async () => {
-  await ensureQueryIndex('idx_executions_agent_run_runtime')
-  await ensureQueryIndex('idx_messages_agent_id_role_created_at')
-  const agent = await fixtureAgent()
-  // 2000 short settled runs, then one run that has been open for a week with 6000 messages
-  // early in it and a system notice at the end.
-  await db.execute(sql`INSERT INTO executions(agent_id,status,started_at,run_started_at,ended_at)
-    SELECT ${agent.id}::uuid,'completed','2026-01-01'::timestamp+n*interval '1 minute',
+  await withShadowTables([executions, messages], async (session) => {
+    const agentId = crypto.randomUUID()
+    // 2000 short settled runs, then one run that has been open for a week with 6000 messages
+    // early in it and a system notice at the end.
+    await session.execute(sql`INSERT INTO pg_temp.executions(agent_id,status,started_at,run_started_at,ended_at)
+    SELECT ${agentId}::uuid,'completed','2026-01-01'::timestamp+n*interval '1 minute',
       '2026-01-01'::timestamptz+n*interval '1 minute','2026-01-01'::timestamp+n*interval '1 minute'+interval '1 second'
     FROM generate_series(1,2000) n`)
-  const started = new Date(Date.now() - 7 * 24 * 3_600_000)
-  await db.execute(sql`INSERT INTO executions(agent_id,status,started_at,run_started_at)
-    VALUES (${agent.id}::uuid,'running',${started.toISOString()}::timestamptz,${started.toISOString()}::timestamptz)`)
-  await db.execute(sql`INSERT INTO messages(agent_id,role,content,created_at)
-    SELECT ${agent.id}::uuid,'assistant',repeat(md5(n::text),10),${started.toISOString()}::timestamptz + n * interval '100 milliseconds'
+    const started = new Date(Date.now() - 7 * 24 * 3_600_000)
+    await session.execute(sql`INSERT INTO pg_temp.executions(agent_id,status,started_at,run_started_at)
+    VALUES (${agentId}::uuid,'running',${started.toISOString()}::timestamptz,${started.toISOString()}::timestamptz)`)
+    await session.execute(sql`INSERT INTO pg_temp.messages(agent_id,role,content,created_at)
+    SELECT ${agentId}::uuid,'assistant',repeat(md5(n::text),10),${started.toISOString()}::timestamptz + n * interval '100 milliseconds'
     FROM generate_series(1,6000) n`)
-  await db.execute(sql`INSERT INTO messages(agent_id,role,content,created_at)
-    VALUES (${agent.id}::uuid,'assistant','[System] Agent was interrupted.',now())`)
-  await db.execute(sql`VACUUM (ANALYZE) executions`)
-  await db.execute(sql`VACUUM (ANALYZE) messages`)
-  const query = workStreamRuntimesSql([{ wsId: crypto.randomUUID(), agentIds: [agent.id] }])
-  const [total] = await db.execute(query)
-  // 2000 one-second runs plus the long run up to its last real message (600s in).
-  expect(Number(total.total_ms)).toBe(2000 * 1000 + 600_000)
-  expect(Number(total.working_count)).toBe(0)
-  const plan = await explain(query)
-  if (process.env.CORE_DB_PRINT_EXPLAIN === '1') console.log('stale cap plan', JSON.stringify(plan))
-  const probes = planNodes(plan).filter((node) => node['Index Name'] === 'idx_messages_agent_id_role_created_at')
-  expect(probes).toHaveLength(1)
-  // Probed once, for the one long execution, not for every short one.
-  expect(probes[0]['Actual Loops']).toBe(1)
-  expect(buffers(plan)).toBeLessThan(500)
+    await session.execute(sql`INSERT INTO pg_temp.messages(agent_id,role,content,created_at)
+    VALUES (${agentId}::uuid,'assistant','[System] Agent was interrupted.',now())`)
+    await session.execute(sql`VACUUM (ANALYZE) pg_temp.executions`)
+    await session.execute(sql`VACUUM (ANALYZE) pg_temp.messages`)
+    const query = workStreamRuntimesSql([{ wsId: crypto.randomUUID(), agentIds: [agentId] }])
+    const [total] = await session.execute(query)
+    // 2000 one-second runs plus the long run up to its last real message (600s in).
+    expect(Number(total.total_ms)).toBe(2000 * 1000 + 600_000)
+    expect(Number(total.working_count)).toBe(0)
+    const plan = await explain(query, session)
+    if (process.env.CORE_DB_PRINT_EXPLAIN === '1') console.log('stale cap plan', JSON.stringify(plan))
+    // Probed once, for the one long execution and not for every short one, and past the notice only.
+    // Which of the newest-first indexes on the agent's messages serves the probe does not matter.
+    expect(planNodes(plan).filter((node) => node['Relation Name'] === 'messages')).toHaveLength(1)
+    expect(mostRowsRead(plan, 'messages')).toBeLessThanOrEqual(2)
+    expect(localBuffers(plan)).toBeLessThan(500)
+  })
 })
 
 test('Active work last events probe each participant once instead of scanning its history', async () => {
@@ -421,24 +368,6 @@ test('Activity filtered to a settled count (GET /api/activity?settled=) seeks th
   expect(plans).toHaveLength(8)
   for (const plan of plans) expectKindSeek(plan)
 })
-
-/**
- * Most rows any scan of `table` produced, thrown-away rows and repeats included. A bitmap index scan
- * names only its index, so it is matched by that.
- */
-function mostRowsRead(plan: any, table: string): number {
-  const reads = planNodes(plan).filter(
-    (node) => node['Relation Name'] === table || String(node['Index Name']).startsWith(`idx_${table}_`)
-  )
-  expect(reads.length).toBeGreaterThan(0)
-  return Math.max(
-    ...reads.map(
-      (node) =>
-        (node['Actual Rows'] + (node['Rows Removed by Filter'] ?? 0) + (node['Rows Removed by Index Recheck'] ?? 0)) *
-        node['Actual Loops']
-    )
-  )
-}
 
 // The planner's choice depends on what its statistics know, and on a live database that is anything
 // from nothing to everything. What the query reads must not: with fresh statistics it once walked
