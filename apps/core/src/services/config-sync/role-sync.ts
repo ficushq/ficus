@@ -7,7 +7,7 @@ import { roles, type RoleAppliesTo } from '../../db/schema'
 import { createLogger } from '../../lib/infra/logger'
 import { CONFIG_DIR } from '../../lib/paths'
 import { backfillUserIds, DEFAULT_USER_ROLE_SLUGS, grantDefaultRoles } from '../rbac/default-roles'
-import { invalidatePermissionCache } from '../rbac/permissions'
+import { wsManager } from '../ws/manager'
 
 const log = createLogger('config-sync:roles')
 
@@ -103,6 +103,8 @@ export class RoleSync {
               updatedAt: new Date(),
             })
             .where(eq(roles.slug, roleDef.slug))
+          // The API already answers requests and sockets while its config syncs.
+          wsManager.invalidateAccessCache()
           synced++
           log.info(`Updated role: ${roleDef.slug}`)
         } else {
@@ -128,7 +130,7 @@ export class RoleSync {
         synced++
         log.info(`Created role: ${roleDef.slug}`)
         if (isDefault) {
-          invalidatePermissionCache()
+          wsManager.invalidateAccessCache()
           log.info(`Granted ${roleDef.slug} to everyone with a role`)
         }
       }

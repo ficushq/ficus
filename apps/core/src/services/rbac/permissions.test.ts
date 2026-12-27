@@ -1,4 +1,4 @@
-import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
+import { describe, test, expect, beforeAll, afterAll, spyOn } from 'bun:test'
 import {
   permissionMatches,
   resolvePermissions,
@@ -12,6 +12,7 @@ import {
   type AgentIdentity,
 } from './permissions'
 import { createTestUser, createTestRole, assignRole, cleanupTestRbac } from '../../test-utils'
+import { holdNextSelects } from '../../test-utils/held-select'
 import { db } from '../../db'
 import {
   agents,
@@ -1115,5 +1116,53 @@ describe('permission cache', () => {
     invalidatePermissionCache()
     expect(await resolvePermissions(identity)).toEqual(['agents:read'])
     await cleanup()
+  })
+
+  test.each(['taken away', 'granted'])('a read that started before a role was %s is not cached', async (change) => {
+    const user = await createTestUser({ prefix: `${PREFIX}-cache` })
+    const role = await createTestRole({ permissions: ['agents:read'], prefix: `${PREFIX}-cache` })
+    const identity = { type: 'user' as const, userId: user.id }
+    if (change === 'taken away') await assignRole({ userId: user.id, roleId: role.id, scope: 'system' })
+    invalidatePermissionCache()
+    const held = holdNextSelects()
+    try {
+      const during = resolvePermissions(identity)
+      await held.read
+      if (change === 'granted') await assignRole({ userId: user.id, roleId: role.id, scope: 'system' })
+      else await db.delete(roleAssignments).where(eq(roleAssignments.subjectId, user.id))
+      invalidatePermissionCache()
+      held.release()
+      await during
+      expect(await resolvePermissions(identity)).toEqual(change === 'granted' ? ['agents:read'] : [])
+    } finally {
+      held.release()
+      await cleanup()
+    }
+  })
+
+  test('the TTL counts from the start of the read, however long it takes', async () => {
+    const user = await createTestUser({ prefix: `${PREFIX}-cache` })
+    const role = await createTestRole({ permissions: ['agents:read'], prefix: `${PREFIX}-cache` })
+    const identity = { type: 'user' as const, userId: user.id }
+    invalidatePermissionCache()
+    const startedAt = Date.now()
+    const clock = spyOn(Date, 'now').mockImplementation(() => startedAt)
+    const held = holdNextSelects()
+    try {
+      const during = resolvePermissions(identity)
+      await held.read
+      // A change nothing announces here, as one made in the other process.
+      await db
+        .insert(roleAssignments)
+        .values({ subjectType: 'user', subjectId: user.id, roleId: role.id, scope: 'system' })
+      clock.mockImplementation(() => startedAt + 5_001)
+      held.release()
+      await during
+      expect(await resolvePermissions(identity)).toEqual(['agents:read'])
+    } finally {
+      held.release()
+      clock.mockRestore()
+      await cleanup()
+    }
   })
 })

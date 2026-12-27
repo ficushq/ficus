@@ -4,6 +4,7 @@ import { agentExtraScopes, agents, agentTypes, roleAssignments, roles, users } f
 import { eq, and, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm'
 import { isLiveAgentStatus, permissionMatches } from '@ficus/shared'
 import { narrowToMonitorPermissions } from '../auth/monitor-tokens'
+import { ReadGeneration } from '../../lib/infra/read-generation'
 
 export { permissionMatches }
 
@@ -447,13 +448,16 @@ async function resolveAgentRoleSummaries(identity: AgentIdentity, squadId?: stri
  * call {@link invalidatePermissionCache}, and the TTL bounds staleness for
  * any write path that misses it (including cross-process edits — a few
  * seconds of lag on a role change is acceptable; revocation-critical paths
- * use device/session revocation, not role edits).
+ * use device/session revocation, not role edits). The TTL counts from the start
+ * of the read, so a slow read does not stretch that bound.
  */
 const permissionCache = new Map<string, { permissions: string[]; at: number }>()
+const permissionReads = new ReadGeneration()
 const PERMISSION_CACHE_TTL_MS = 5_000
 
 export function invalidatePermissionCache(): void {
   permissionCache.clear()
+  permissionReads.invalidate()
 }
 
 function cachedPermissions(key: string): string[] | null {
@@ -491,8 +495,10 @@ export async function resolvePermissions(
       const key = `user:${identity.userId}:${squadId ?? ''}`
       const cached = cachedPermissions(key)
       if (cached) return cached
+      const at = Date.now()
+      const isCurrent = permissionReads.start()
       const permissions = await resolveUserPermissions(identity.userId, squadId)
-      permissionCache.set(key, { permissions, at: Date.now() })
+      if (isCurrent()) permissionCache.set(key, { permissions, at })
       return permissions
     }
 

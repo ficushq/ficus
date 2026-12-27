@@ -3,6 +3,7 @@ import { and, eq } from 'drizzle-orm'
 import { UNNAMED_PERSON, type FarmLook } from '@ficus/shared'
 import { db, farmPreferences, roleAssignments, squads } from '../../db'
 import { assignRole, cleanupTestRbac, createTestRole, createTestUser, type TestUser } from '../../test-utils'
+import { holdNextSelects } from '../../test-utils/held-select'
 import { WebSocketManager } from './manager'
 import { PresenceRegistry } from './presence'
 import { directRoom, ensureGeneralRoom } from '../farm-chat'
@@ -366,5 +367,81 @@ describe('farm presence over the WebSocket', () => {
     manager.handleMessage(aliceWs, JSON.stringify({ type: 'presence', focus: SQUAD }))
     await manager.settled()
     expect(events(carolWs, 'presence.updated')).toHaveLength(0)
+  })
+
+  describe('farm access that changes while a check is running', () => {
+    /** Carol, on the farm or not yet, with a way to change that. */
+    async function person(hasAccess: boolean) {
+      const carol = await createTestUser({ prefix, displayName: 'Carol' })
+      const farm = await createTestRole({ prefix, permissions: ['farm:read', 'farm:chat'] })
+      const manager = new WebSocketManager()
+      const set = async (access: boolean) => {
+        if (access) await assignRole({ userId: carol.id, roleId: farm.id, scope: 'system' })
+        else
+          await db
+            .delete(roleAssignments)
+            .where(and(eq(roleAssignments.subjectId, carol.id), eq(roleAssignments.roleId, farm.id)))
+        manager.invalidateAccessCache()
+      }
+      await set(hasAccess)
+      const ws = socket()
+      return { manager, set, ws, client: manager.addClient(ws, { type: 'user', userId: carol.id }) }
+    }
+
+    test.each([
+      { change: 'taken away', access: false },
+      { change: 'granted', access: true },
+    ])('subscribing to farm chat follows access that was $change', async ({ access }) => {
+      const { manager, set, ws, client } = await person(!access)
+      const held = holdNextSelects()
+      try {
+        const subscription = manager.subscribe(client, 'farmChat')
+        await held.read
+        await set(access)
+        held.release()
+        await subscription
+      } finally {
+        held.release()
+      }
+      expect(frames(ws)).toEqual([expect.objectContaining({ type: access ? 'subscribed' : 'error' })])
+      manager.sendFarmChat('farmChat.roomsChanged', {})
+      expect(events(ws, 'farmChat.roomsChanged')).toHaveLength(access ? 1 : 0)
+    })
+
+    test('someone who loses the farm while arriving does not appear on it', async () => {
+      const { manager, set, ws } = await person(true)
+      const aliceWs = socket()
+      await manager.subscribe(manager.addClient(aliceWs, { type: 'user', userId: alice.id }), 'presence')
+      const held = holdNextSelects()
+      try {
+        manager.handleMessage(ws, JSON.stringify({ type: 'presence', focus: null }))
+        await held.read
+        await set(false)
+        held.release()
+        await manager.settled()
+      } finally {
+        held.release()
+      }
+      expect(events(aliceWs, 'presence.updated')).toHaveLength(0)
+    })
+
+    test('access taken away and given back straight away is kept', async () => {
+      const { manager, set, ws, client } = await person(true)
+      await manager.subscribe(client, 'farmChat')
+      // The check after the removal reads farm:read and farm:chat.
+      const held = holdNextSelects(2)
+      try {
+        await set(false)
+        await held.read
+        await set(true)
+        held.release()
+        await manager.settled()
+      } finally {
+        held.release()
+      }
+      expect(frames(ws)).toEqual([{ type: 'subscribed', topic: 'farmChat' }])
+      manager.sendFarmChat('farmChat.roomsChanged', {})
+      expect(events(ws, 'farmChat.roomsChanged')).toHaveLength(1)
+    })
   })
 })
