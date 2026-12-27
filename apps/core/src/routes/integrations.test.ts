@@ -16,6 +16,7 @@ import { authzSentinel } from '../middleware/authz-sentinel'
 import { csrfProtection } from '../middleware/csrf'
 import { BigbrainSetupError } from '../services/integrations/bigbrain/local-setup'
 import { managedVaultStore } from '../services/integrations/bigbrain/managed/store'
+import { IntegrationConnectionNameTakenError } from '../services/integrations/connection-names'
 import type { Identity } from '../services/rbac'
 import { createTestGitHubConnection } from '../test-utils/github-connection'
 import {
@@ -1620,6 +1621,13 @@ test('local BigBrain endpoints require instance provider permissions before reso
     { bindingId: 'approved', displayName: 'Memory' },
     expect.any(String)
   )
+  allowed.calls.localCreate.mockRejectedValueOnce(new IntegrationConnectionNameTakenError('Memory'))
+  const taken = await post({ bindingId: 'approved', displayName: 'Memory' })
+  expect(taken.status).toBe(409)
+  expect(await taken.json()).toEqual({
+    error: 'An account named “Memory” already exists. Choose another name.',
+    code: 'name_taken',
+  })
 })
 
 describe('one-click local BigBrain setup', () => {
