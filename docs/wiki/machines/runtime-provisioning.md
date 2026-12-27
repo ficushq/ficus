@@ -266,15 +266,19 @@ Provisioning has two independent fences:
   finished and durable readiness is `ready` or `ready_degraded`. A later
   independent ensure still performs health/spec reconciliation.
 
-The advisory lease uses one reserved **direct** PostgreSQL session, never a
-transaction-pooled connection. Result queries are short main-pool operations;
+The advisory lease is held on a reserved **direct** PostgreSQL session, never a
+transaction-pooled connection. All leases of a process, for box setup and toolchain
+reconciles, share that one session (`db/advisory-session.ts`) and its one dedicated
+permit, so any number of slow boxes leaves the other permit free. PostgreSQL grants a
+lock twice to the same session, so the process refuses a key it already holds. When the
+session is lost, every setup on it loses ownership and is retried. Result queries are short main-pool operations;
 no database transaction stays open across SSH, and no second dedicated slot is
 acquired inside the lease. Permit acquisition is non-queueing: both dedicated
 permit saturation and advisory contention use bounded, signal-checked polling,
-without entering the global unbounded permit FIFO. Contended callers return the
-dedicated slot between attempts, so another box can progress; an acquisition
+without entering the global unbounded permit FIFO. An acquisition
 abort/deadline settles even if both unrelated permit owners remain held. An
-already-acquired callback still keeps its permit and lock until it settles.
+already-acquired callback still keeps its lock until it settles, and the session closes
+with its last lease.
 Idle/session-lifetime client retirement is disabled for the owned session, queries
 retain the dedicated statement budget, and a detected session loss fences late
 result publication.
@@ -330,7 +334,10 @@ error identifying the failed attempt and retry time, while the original caller
 retains its diagnostic error. Post-physical setup failures carry a
 `VmPostProvisionSetupError` with the original diagnostic cause: allowlisted causes
 keep their startup code; other setup errors become `sandbox_readiness_pending`.
-They reset the physical failure count and have no physical cooldown. Recovery
+The first one resets the physical failure count and has no cooldown. Setup failures in
+a row are counted, whatever caused each of them (they are stored as `setup:<code>`), and
+back off like physical ones, from 30 seconds. A waiting turn is retried after that
+cooldown, not inside it. Recovery
 still passes through durable invocation reconciliation; an unknown remote Bash
 outcome is never permission to blindly repeat it. Shared failures preserve the allowlisted
 startup
@@ -395,8 +402,21 @@ at 180 seconds. This leaves connection, execution and cleanup headroom:
 
 Machine-health removals use the same budget-paired removal entrypoint. A waiter
 exits on the machine before its caller's deadline; it cannot remain queued and
-later remove/restart a box after reporting a lock failure. This does not promise
-to cancel an already-acquired remote operation after SSH transport loss.
+later remove/restart a box after reporting a lock failure.
+
+Start, stop, restart, Bun adoption and operator unit control run through
+`withBoxHostLock`, which gives the whole command **one** time limit: five seconds less
+than its caller waits (25 of 30, 115 of 120). The lock wait and every `systemctl` call
+come out of it. A call to a box's own manager that is interrupted, or does not answer in
+half of what is left, is repeated once in the rest. A repeated stop or start joins the
+job systemd already runs; a restart that systemd already took up is repeated as a start,
+so a slow restart is neither begun again nor broken off. At the limit root ends the command
+on the machine, also after SSH transport loss, and the lock is free: what the command
+started does not inherit the lock's descriptor. Core reports the box, the unit and the
+reason, and retries the start like an SSH timeout. A job that systemd already accepted
+can still finish afterwards. Box processes are not paused during setup: the limit, the
+repeat and the error are enough, and nothing can be left paused. The provisioning script
+itself keeps the lock until it ends or its own steps time out.
 
 Standalone Core restart/park, migration quiesce/rollback, operator unit
 start/stop/restart and offline runtime restore/capture also hold **the same inode and FD 200** across their systemctl

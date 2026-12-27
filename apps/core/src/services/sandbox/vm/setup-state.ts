@@ -1,14 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { vmSetupLockKey } from './setup-lock'
 import { createHash } from 'crypto'
-import { and, asc, eq, inArray, isNull, lte, ne, or } from 'drizzle-orm'
+import { and, asc, eq, inArray, isNull, lte, ne, or, sql, type SQL } from 'drizzle-orm'
 import { db } from '../../../db'
-import {
-  createPostgresConnection,
-  applyDedicatedSessionSettings,
-  getDirectConnectionString,
-  tryAcquireDedicatedConnectionSlot,
-} from '../../../db/connection'
+import { tryWithAdvisoryLease } from '../../../db/advisory-session'
 import { fleetIncidents, machineBoxes, vmBoxSetupStates } from '../../../db/schema'
 import { eventEmitter } from '../../../lib/infra/event-emitter'
 import { observeSandboxDegradation, type SandboxDegradationObservation } from '../../fleet-alerts/store'
@@ -352,13 +347,38 @@ export async function markVmSetupReady(sandboxId: string, fingerprint: string, n
   return rows.length > 0
 }
 
+/** From the newest provisioning attempt of the box whose id is `sandboxId`. */
+function latestProvision(sandboxId: SQL, value: SQL): SQL {
+  return sql`(SELECT ${value} FROM vm_box_provision_attempts latest
+    WHERE latest.sandbox_id = ${sandboxId} ORDER BY latest.id DESC LIMIT 1)`
+}
+
+/** A box whose last provision failed is refused until its cooldown ends, so it
+ * must not take one of the few places of a recovery pass meanwhile. */
+function notCoolingDown(sandboxId: SQL, now: Date): SQL {
+  const coolingDown = sql`latest.status = 'failed' AND latest.retry_at > ${now.toISOString()}::timestamptz`
+  return sql`NOT COALESCE(${latestProvision(sandboxId, coolingDown)}, false)`
+}
+
+/** Boxes that failed more often come behind the others. */
+function provisionFailures(sandboxId: SQL): SQL {
+  const failures = sql`CASE WHEN latest.status = 'failed' THEN latest.failure_count ELSE 0 END`
+  return sql`COALESCE(${latestProvision(sandboxId, failures)}, 0)`
+}
+
 export async function listReadyBoxesMissingVmSetup(limit = 8): Promise<string[]> {
   const rows = await db
     .select({ sandboxId: machineBoxes.sandboxId })
     .from(machineBoxes)
     .leftJoin(vmBoxSetupStates, eq(vmBoxSetupStates.sandboxId, machineBoxes.sandboxId))
-    .where(and(eq(machineBoxes.status, 'ready'), isNull(vmBoxSetupStates.sandboxId)))
-    .orderBy(asc(machineBoxes.updatedAt))
+    .where(
+      and(
+        eq(machineBoxes.status, 'ready'),
+        isNull(vmBoxSetupStates.sandboxId),
+        notCoolingDown(sql`${machineBoxes.sandboxId}`, new Date())
+      )
+    )
+    .orderBy(provisionFailures(sql`${machineBoxes.sandboxId}`), asc(machineBoxes.updatedAt))
     .limit(Math.max(1, Math.min(limit, 32)))
   return rows.map((row) => row.sandboxId)
 }
@@ -379,13 +399,19 @@ export async function listDueVmSetups(now = new Date(), limit = 8): Promise<VmSe
     .select()
     .from(vmBoxSetupStates)
     .where(
-      or(
-        eq(vmBoxSetupStates.readiness, 'pending'),
-        and(eq(vmBoxSetupStates.readiness, 'ready_degraded'), lte(vmBoxSetupStates.nextAttemptAt, now)),
-        and(eq(vmBoxSetupStates.readiness, 'reconciling'), lte(vmBoxSetupStates.lastAttemptAt, staleBefore))
+      and(
+        or(
+          eq(vmBoxSetupStates.readiness, 'pending'),
+          and(eq(vmBoxSetupStates.readiness, 'ready_degraded'), lte(vmBoxSetupStates.nextAttemptAt, now)),
+          and(eq(vmBoxSetupStates.readiness, 'reconciling'), lte(vmBoxSetupStates.lastAttemptAt, staleBefore))
+        ),
+        notCoolingDown(sql`${vmBoxSetupStates.sandboxId}`, now)
       )
     )
-    .orderBy(asc(vmBoxSetupStates.nextAttemptAt))
+    .orderBy(
+      sql`${vmBoxSetupStates.attemptCount} + ${provisionFailures(sql`${vmBoxSetupStates.sandboxId}`)}`,
+      asc(vmBoxSetupStates.nextAttemptAt)
+    )
     .limit(Math.max(1, Math.min(limit, 32)))
   return rows.map(mapState)
 }
@@ -417,9 +443,9 @@ interface VmSetupSessionScope {
 const setupSessionScope = new AsyncLocalStorage<VmSetupSessionScope>()
 
 /** One adoption per host across API/worker processes. Reuse the ALREADY owned
- * direct setup session: never take a second dedicated permit inside a lease,
- * hold a transaction over SSH, or mistake a process-local semaphore for a host
- * bound. Contention is opportunistic deferral, not an execution failure. */
+ * direct session: never take a second dedicated permit inside a lease, hold a
+ * transaction over SSH, or mistake a process-local semaphore for a host bound.
+ * Contention is opportunistic deferral, not an execution failure. */
 export async function tryWithVmHostBunAdoption<T>(
   machineId: string,
   operation: () => Promise<T>
@@ -470,104 +496,48 @@ export async function withVmSetupLease<T>(
   let delayMs = 250
   for (;;) {
     checkWaiting()
-    const run = async () => {
-      // Recheck after taking a permit; never start work after its acquisition budget.
+    // Every setup of this process shares one direct session, so a slow box does
+    // not keep a connection that another box waits for. When both permits belong
+    // to other work, this polls like lock contention does: it never joins the
+    // unbounded permit queue, so an abort or the deadline always settles.
+    const attempt = await tryWithAdvisoryLease(key, async (lease) => {
+      // Never start work after its acquisition budget.
       checkWaiting()
-      let sessionClosed = false
       const assertOwned = () => {
-        if (sessionClosed) throw new Error(`VM setup lease ownership lost for ${sandboxId}`)
-      }
-      const connection = createPostgresConnection(getDirectConnectionString(), {
-        max: 1,
-        idle_timeout: 0,
-        max_lifetime: 0,
-        connect_timeout: 10,
-        // A reserved session does not preserve its advisory lock after a socket
-        // loss. Do not send unlock/release through postgres.js's stale reserved
-        // handle (which can write to a null socket), or publish late success.
-        onclose: () => {
-          sessionClosed = true
-        },
-      })
-      try {
-        const session = await connection.reserve()
         try {
-          await applyDedicatedSessionSettings(session, 'session')
-          const [lock] = await session<
-            { acquired: boolean }[]
-          >`select pg_try_advisory_lock(hashtextextended(${key}, 0)) as acquired`
-          if (!lock?.acquired) return { acquired: false } as const
-          try {
-            checkWaiting()
-            assertOwned()
-            // Session advisory locks are reentrant. Fence same-scope duplicate
-            // acquisition too, so concurrent callbacks cannot bypass the bound.
-            const heldHosts = new Set<string>()
-            const scope: VmSetupSessionScope = {
-              sandboxId,
-              assertOwned,
-              async withHostBunAdoption<T>(
-                machineId: string,
-                operation: () => Promise<T>
-              ): Promise<HostBunAdoptionResult<T>> {
-                assertOwned()
-                const hostKey = `vm-host-bun-adoption:${machineId}`
-                if (heldHosts.has(hostKey)) return { acquired: false }
-                heldHosts.add(hostKey)
-                let acquired = false
-                try {
-                  const [hostLock] = await session<
-                    { acquired: boolean }[]
-                  >`select pg_try_advisory_lock(hashtextextended(${hostKey}, 0)) as acquired`
-                  if (!hostLock?.acquired) return { acquired: false }
-                  acquired = true
-                  assertOwned()
-                  const value = await operation()
-                  assertOwned()
-                  return { acquired: true, value }
-                } finally {
-                  try {
-                    if (acquired && !sessionClosed)
-                      await session`select pg_advisory_unlock(hashtextextended(${hostKey}, 0))`
-                  } finally {
-                    heldHosts.delete(hostKey)
-                  }
-                }
-              },
-            }
-            const value = await setupSessionScope.run(scope, () => reconcile(assertOwned))
-            assertOwned()
-            return { acquired: true, value } as const
-          } finally {
-            if (!sessionClosed) await session`select pg_advisory_unlock(hashtextextended(${key}, 0))`
-          }
-        } finally {
-          if (!sessionClosed) session.release()
+          lease.assertOwned()
+        } catch (cause) {
+          throw new Error(`VM setup lease ownership lost for ${sandboxId}`, { cause })
         }
-      } finally {
-        await connection.end({ timeout: 5 })
       }
-    }
-    let attempt: Awaited<ReturnType<typeof run>>
-    // Never join the global unbounded permit queue: an abort/deadline must
-    // settle even if BOTH unrelated permit owners remain held. Permit
-    // contention follows the same bounded polling path as advisory contention,
-    // with no canceled queue entry that could steal ownership later.
-    const release = tryAcquireDedicatedConnectionSlot()
-    if (!release) {
-      if (wait.ifAvailable) throw new VmSetupLeaseBusyError()
-      attempt = { acquired: false }
-    } else {
-      try {
-        attempt = await run()
-      } finally {
-        release()
+      assertOwned()
+      const scope: VmSetupSessionScope = {
+        sandboxId,
+        assertOwned,
+        async withHostBunAdoption<T>(
+          machineId: string,
+          operation: () => Promise<T>
+        ): Promise<HostBunAdoptionResult<T>> {
+          assertOwned()
+          const hostKey = `vm-host-bun-adoption:${machineId}`
+          if (!(await lease.tryLock(hostKey))) return { acquired: false }
+          try {
+            assertOwned()
+            const value = await operation()
+            assertOwned()
+            return { acquired: true, value }
+          } finally {
+            await lease.unlock(hostKey)
+          }
+        },
       }
-    }
+      const value = await setupSessionScope.run(scope, () => reconcile(assertOwned))
+      assertOwned()
+      return value
+    })
     if (attempt.acquired) return attempt.value
     if (wait.ifAvailable) throw new VmSetupLeaseBusyError()
-    // A contended box must not occupy either of the two shared dedicated slots
-    // while waiting for its owner. The callback runs only once, under the lock.
+    // The callback runs only once, under the lock.
     checkWaiting()
     await sleep(Math.min(delayMs, deadline - now()))
     delayMs = Math.min(delayMs * 2, 1_000)

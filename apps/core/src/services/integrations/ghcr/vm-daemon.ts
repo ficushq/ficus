@@ -65,7 +65,7 @@ export async function loadIntoVmSquad(
     throw new Error('Invalid squad target')
   // SSH speaks a shell protocol, not argv. Quote the fixed argv and keep the only
   // expansions (the box UID and derived socket) in the static host script.
-  const { dockerSeconds } = ghcrImportBudget(image.archiveBytes)
+  const { dockerSeconds, sshTimeoutMs } = ghcrImportBudget(image.archiveBytes)
   const hostArch = image.architecture === 'amd64' ? 'x86_64' : 'aarch64'
   const command = withBoxHostLock(
     target.unixUser,
@@ -81,7 +81,8 @@ export async function loadIntoVmSquad(
       `loaded=$(/usr/bin/timeout -k 2 5 "\${docker[@]}" image inspect --format ${quote('{{.Id}}')} -- ${quote(image.localImage)} </dev/null 2>/dev/null)`,
       `[ "$loaded" = ${quote(image.manifestDigest)} ] || [ "$loaded" = ${quote(image.configDigest)} ]`,
     ].join('\n'),
-    40_000
+    40_000,
+    sshTimeoutMs
   )
   const { exitCode } = await ssh(command, image.archivePath)
   if (exitCode !== 0) throw new Error('Squad Docker import failed')

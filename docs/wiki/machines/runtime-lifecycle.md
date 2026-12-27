@@ -111,7 +111,17 @@ immediately at worker boot (before the first scheduled tick). Each tick runs
 four independently-wrapped sub-steps — one step failing (e.g. a
 machine-health probe error) logs and does **not** skip the others — guarded
 against overlap by a re-entrancy flag (a tick already in flight skips a
-concurrent invocation rather than running two passes at once):
+concurrent invocation rather than running two passes at once).
+
+Per-box work (parks, removals, setup recovery, spec reconciles, warmups) runs in
+lanes of three boxes at a time (`services/sandbox/box-task-pool.ts`). A box that
+takes longer than 20 seconds goes on in the background and gives its place to the
+next one, so it delays neither the other boxes nor the rest of the tick; later
+ticks leave it out until it is done and take it last after that. All lanes together
+run at most four boxes at once, slow ones included, and one of these places is only
+for parks. Setup
+recovery leaves out boxes in their provisioning cooldown and takes those that
+failed less often first. The steps:
 
 The same tick ends with the keep-warm sweep: it ensures the boxes of every
 agent on an active work stream that had any member active in the last 30

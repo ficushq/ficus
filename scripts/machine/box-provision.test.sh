@@ -1995,6 +1995,26 @@ exec "$0.real" "$@"'
   expect_eq 'retried removal: without a reload' "$(pid1_reloads)" 0
   rm -rf "${R}"
 
+  # A manager drop-in of another uid still names the removed box's directories:
+  # they stay for it, but nothing the box was given does.
+  make_host
+  provision --sandbox-id agent_env --unit-mode system
+  RECORDS="${R}/var/lib/ficus/box-tmp/${BOX}"
+  printf 'TOKEN=synthetic\n' >"${RECORDS}/server.env"
+  printf 'TOKEN=synthetic\n' >"${RECORDS}/server.env.tmp.4242"
+  touch "${RECORDS}/tmp/kept"
+  mkdir -p "${R}/etc/systemd/system/user@1777.service.d"
+  printf '[Service]\nBindPaths=/var/lib/ficus/box-tmp/%s/tmp:/tmp\n' "${BOX}" \
+    >"${R}/etc/systemd/system/user@1777.service.d/50-ficus-box-tmp.conf"
+  remove_run
+  expect_eq 'removal while a drop-in names the box: only its directories stay' \
+    "$PROV_RC $(ls "${RECORDS}" | paste -sd' ' -) $(ls "${RECORDS}/tmp")" '0 tmp var-tmp kept'
+  rm -rf "${R}/etc/systemd/system/user@1777.service.d"
+  remove_run
+  expect_eq 'removal once nothing names the box: everything goes' \
+    "$PROV_RC $([ -e "${RECORDS}" ] && echo present || echo gone)" '0 gone'
+  rm -rf "${R}"
+
   # A waiter that opened the lock file before a removal unlinked it must not
   # hold a lock nobody else can see: it reopens the path.
   make_host

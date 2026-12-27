@@ -1,15 +1,17 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { randomUUID } from 'crypto'
-import { eq, sql } from 'drizzle-orm'
+import { eq, inArray, sql } from 'drizzle-orm'
 import { tryAcquireDedicatedConnectionSlot } from '../../../db/connection'
 import { db } from '../../../db'
 import { eventEmitter } from '../../../lib/infra/event-emitter'
-import { machineBoxes, machines, vmBoxSetupStates } from '../../../db/schema'
+import { machineBoxes, machines, vmBoxProvisionAttempts, vmBoxSetupStates } from '../../../db/schema'
 import {
   clearVmSetupPendingInvocation,
   computeVmSetupBackoffMs,
   ensureVmSetupFingerprint,
   isVmSetupDue,
+  listDueVmSetups,
+  listReadyBoxesMissingVmSetup,
   markVmSetupPending,
   projectVmSetupIncidents,
   projectVmSetupState,
@@ -328,4 +330,74 @@ describe('host Bun admission on the existing setup session', () => {
       await first
     }
   })
+})
+
+test('due setups leave out a box in its cooldown and put boxes that failed more often last', async () => {
+  const prefix = `due-order-${randomUUID()}`
+  const id = (name: string) => `${prefix}-${name}`
+  // Older than any other row, so that the limit cannot hide these.
+  const due = new Date(0)
+  const names = ['cooling', 'failed-often', 'degraded-once', 'new']
+  const [machine] = await db
+    .insert(machines)
+    .values({
+      name: prefix,
+      provider: 'ssh',
+      sshHost: '127.0.0.1',
+      sshUser: 'test',
+      sshKeyId: 'unused',
+      sshPublicKey: 'unused',
+      status: 'ready',
+    })
+    .returning()
+  try {
+    await db.insert(machineBoxes).values(
+      names.map((name, index) => ({
+        sandboxId: id(name),
+        machineId: machine!.id,
+        unixUser: `box_due_${index}`,
+        port: 50100 + index,
+        status: 'ready' as const,
+      }))
+    )
+    await db.insert(vmBoxSetupStates).values(
+      names.map((name) => ({
+        sandboxId: id(name),
+        desiredFingerprint: 'f',
+        readiness: 'ready_degraded',
+        attemptCount: name === 'degraded-once' ? 1 : 0,
+        nextAttemptAt: due,
+      }))
+    )
+    const failed = (name: string, failureCount: number, retryAt: Date) => ({
+      sandboxId: id(name),
+      status: 'failed',
+      failureClass: 'provision',
+      failureCount,
+      retryAt,
+    })
+    await db
+      .insert(vmBoxProvisionAttempts)
+      .values([
+        failed('cooling', 1, new Date(Date.now() + 60_000)),
+        failed('failed-often', 5, due),
+        failed('new', 7, due),
+      ])
+    // Only the latest generation counts.
+    await db.insert(vmBoxProvisionAttempts).values({ sandboxId: id('new'), status: 'succeeded' })
+    const listed = (await listDueVmSetups(new Date(), 32)).map((state) => state.sandboxId)
+    expect(listed.filter((sandboxId) => sandboxId.startsWith(prefix))).toEqual(
+      ['new', 'degraded-once', 'failed-often'].map(id)
+    )
+    // The same holds for ready boxes that have no setup row yet.
+    await db.delete(vmBoxSetupStates).where(inArray(vmBoxSetupStates.sandboxId, names.map(id)))
+    const missing = (await listReadyBoxesMissingVmSetup(32)).filter((sandboxId) => sandboxId.startsWith(prefix))
+    expect(missing).not.toContain(id('cooling'))
+    expect(missing).toHaveLength(3)
+    expect(missing.at(-1)).toBe(id('failed-often'))
+  } finally {
+    await db.delete(vmBoxSetupStates).where(inArray(vmBoxSetupStates.sandboxId, names.map(id)))
+    await db.delete(vmBoxProvisionAttempts).where(inArray(vmBoxProvisionAttempts.sandboxId, names.map(id)))
+    await db.delete(machines).where(eq(machines.id, machine!.id))
+  }
 })

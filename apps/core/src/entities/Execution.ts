@@ -45,6 +45,7 @@ import {
   SANDBOX_SSH_TIMEOUT_RETRY_CODE,
   STARTUP_RETRY_DELAYS_MS,
   provisionBackoffRetryDelayMs,
+  setupCooldownRetryDelayMs,
   sshTimeoutRetryDelayMs,
   findInCauseChain,
   startupRetryCode,
@@ -1349,6 +1350,7 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
       delayMs = sshTimeoutRetryDelayMs(error, this.startupRetryCount)
     } else delayMs = delays[this.startupRetryCount]
     if (delayMs === undefined) return false
+    if (!capacityWait) delayMs = setupCooldownRetryDelayMs(error, delayMs)
     const requeued = await this.transitionTo(
       { kind: 'requeued', startupRetryDelayMs: delayMs, startupRetryMax: delays.length, capacityWait },
       { admissionLease }

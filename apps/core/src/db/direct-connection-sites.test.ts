@@ -12,7 +12,7 @@ import { withDedicatedConnectionSlot } from './connection'
 // every such connection must be bounded by the dedicated-connection slot gate
 // so a host's direct backends are deterministic.
 //
-// Two layers: a source guard over the nine sites (cheap, exhaustive) and a
+// Two layers: a source guard over the sites (cheap, exhaustive) and a
 // behavioural check against the test database with DATABASE_URL pointed at a
 // host that cannot be reached — only a site using the direct DSN succeeds.
 
@@ -25,8 +25,8 @@ const DIRECT_GATED_SITES = [
   'services/updates/run-lock.ts',
   'services/integrations/authorization/connection-lease.ts',
   'services/machines/cli-bundle.ts',
-  'services/sandbox/toolchain/state.ts',
-  'services/sandbox/vm/setup-state.ts',
+  // Box setup and toolchain installation share the session this one opens.
+  'db/advisory-session.ts',
 ]
 
 describe('session-scoped sites use the direct DSN under the slot gate (source guard)', () => {

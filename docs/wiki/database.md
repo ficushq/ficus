@@ -11,7 +11,9 @@ All database connections are centralized in `apps/core/src/db/connection.ts`.
 The API and worker each default to a four-connection query pool. Runtime operations
 that need dedicated connections share a two-connection gate per process: transactions
 that hold locks across pool work, memory writes, VM setup, toolchain reconciliation,
-and integration authorization. They queue before opening a connection and release
+and integration authorization. VM setups and toolchain reconciles last minutes, so all
+of them in a process share **one** connection (`db/advisory-session.ts`): a session can
+hold any number of advisory locks, and slow boxes never use up the gate. The others queue before opening a connection and release
 the slot only after closing it. A fresh `max: 1` pool per request does not bound the
 number of connections across concurrent requests.
 
@@ -203,7 +205,8 @@ under the two-per-process dedicated-connection gate: `db/execute-migrations.ts`
 and `waitForDbAndMigrate` (lock 42), `withDedicatedDbTransaction`, memory
 `WriteService`, `updates/run-lock.ts` (which holds its slot for the life of the
 lock via `acquireDedicatedConnectionSlot`), integration `connection-lease.ts`,
-`machines/cli-bundle.ts`, sandbox `toolchain/state.ts` and `vm/setup-state.ts`.
+`machines/cli-bundle.ts`, and `db/advisory-session.ts` for sandbox
+`toolchain/state.ts` and `vm/setup-state.ts`.
 The worker's process-liveness session is the one permanent direct connection
 and stays outside the gate. `db/direct-connection-sites.test.ts` guards the
 list. Transaction-scoped locks (`pg_try_advisory_xact_lock`) stay on the pool.

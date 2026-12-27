@@ -1,6 +1,7 @@
 import { Squad } from '../../entities/Squad'
 import { getSandboxManager, isRemoteSandboxRuntime } from './factory'
 import { buildSquadK8sSandboxOptions, isSquadSandboxIdle } from './ensure'
+import { BoxTaskPool } from './box-task-pool'
 import type { ISandboxManager, SandboxOptions } from './types'
 import { WorkspaceDotDirConflictError } from '../workspace/dot-dir'
 
@@ -27,6 +28,8 @@ interface ReconcileOptions {
    * unaffected.
    */
   squads?: Squad[]
+  /** The lifecycle loop's pool, so that a slow box holds up no other squad. */
+  boxTasks?: BoxTaskPool
 }
 
 /**
@@ -82,18 +85,18 @@ export async function reconcileSquadSandboxSpecs(log: Logger, options: Reconcile
 
   log.info(`Reconciling ${candidates.length} drifted squad sandbox(es)`)
 
-  let nextIndex = 0
-  async function reconcileNext(): Promise<void> {
-    while (nextIndex < candidates.length) {
-      const { squad, sandboxId } = candidates[nextIndex++]
+  const boxTasks = options.boxTasks ?? new BoxTaskPool({ concurrency: RECONCILE_CONCURRENCY, slowAfterMs: Infinity })
+  await boxTasks.run(
+    'spec',
+    candidates,
+    ({ sandboxId }) => sandboxId,
+    async ({ squad, sandboxId }) => {
       try {
-        await manager!.recreateSandbox!(sandboxId, buildOptions(squad))
+        await manager.recreateSandbox!(sandboxId, buildOptions(squad))
         log.info(`Reconciled sandbox spec for squad ${squad.id}`)
       } catch (err) {
         log.warn(`Sandbox spec reconcile failed for ${squad.id}:`, err)
       }
     }
-  }
-
-  await Promise.all(Array.from({ length: Math.min(RECONCILE_CONCURRENCY, candidates.length) }, () => reconcileNext()))
+  )
 }

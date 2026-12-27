@@ -10,6 +10,7 @@ import {
   collectWorkStreamAgentIds,
   type AgentActivity,
 } from './work-stream-activity'
+import { BoxTaskPool } from './box-task-pool'
 import type { BoxLivenessHintResolver } from './types'
 
 const WARMUP_CONCURRENCY = 3
@@ -73,6 +74,8 @@ interface WarmupOptions {
    * HTTP-probes — and so never wakes — a socket-activated box that has stood down.
    */
   resolveBoxLiveness?: BoxLivenessHintResolver
+  /** The lifecycle loop's pool, so that a slow box holds up no other warmup. */
+  boxTasks?: BoxTaskPool
   /** Failure backoff state (defaults to the process-wide one). */
   backoff?: WarmupBackoff
   now?: () => number
@@ -155,13 +158,15 @@ export async function warmupWorkStreamAgentSandboxes(log: Logger, options: Warmu
   if (ids.length === 0) return
 
   log.info(`Warming ${ids.length} work-stream agent sandbox(es)`)
-  let nextIndex = 0
-  async function warmNext(): Promise<void> {
-    while (nextIndex < ids.length) {
-      const id = ids[nextIndex++]
+  const boxTasks = options.boxTasks ?? new BoxTaskPool({ concurrency: WARMUP_CONCURRENCY, slowAfterMs: Infinity })
+  await boxTasks.run(
+    'warm-agents',
+    ids,
+    (id) => `agent_${id}`,
+    async (id) => {
       try {
         const agent = await loadAgent(id)
-        if (!agent || !isLiveAgentStatus(agent.status) || agent.parentAgentId != null) continue
+        if (!agent || !isLiveAgentStatus(agent.status) || agent.parentAgentId != null) return
         await ensureAgent(agent as Agent, { resolveBoxLiveness: options.resolveBoxLiveness })
         backoff.recordSuccess(id)
       } catch (err) {
@@ -172,7 +177,5 @@ export async function warmupWorkStreamAgentSandboxes(log: Logger, options: Warmu
         )
       }
     }
-  }
-
-  await Promise.all(Array.from({ length: Math.min(WARMUP_CONCURRENCY, ids.length) }, () => warmNext()))
+  )
 }

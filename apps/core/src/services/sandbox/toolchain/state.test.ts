@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
-import { eq, sql } from 'drizzle-orm'
+import { eq } from 'drizzle-orm'
 import { db } from '../../../db'
 import { sandboxToolchainActivations, sandboxToolchainProvisions, squads } from '../../../db/schema'
 import { eventEmitter } from '../../../lib/infra/event-emitter'
@@ -12,32 +12,12 @@ import {
   markReady,
   markStage,
   readToolchainReconcileSnapshot,
-  withPinnedProvisionLease,
   withProvisionLease,
 } from './state'
 
 const squadId = '11111111-1111-4111-8111-111111111119'
 const sandboxId = `squad_${squadId}`
 const fingerprint = 'a'.repeat(64)
-
-/**
- * Resolve once the lease under test is genuinely contended — i.e. a second
- * backend is waiting on an ungranted advisory lock. Returns false as soon as
- * the second lease runs anyway, so an unlocked implementation fails the
- * assertion instead of stalling until the deadline.
- */
-async function waitForBlockedAdvisoryLock(calls: string[]): Promise<boolean> {
-  const deadline = Date.now() + 10_000
-  while (Date.now() < deadline) {
-    if (calls.length > 1) return false
-    const [row] = (await db.execute(
-      sql`select count(*)::int as waiting from pg_locks where locktype = 'advisory' and not granted`
-    )) as unknown as Array<{ waiting: number }>
-    if ((row?.waiting ?? 0) > 0) return true
-    await Bun.sleep(5)
-  }
-  return false
-}
 
 describe('sandbox toolchain provision state', () => {
   beforeAll(async () => {
@@ -48,60 +28,26 @@ describe('sandbox toolchain provision state', () => {
     await db.delete(squads).where(eq(squads.id, squadId))
   })
 
-  it.each(['success', 'failure'] as const)(
-    'pins lock/reconcile/unlock to one reserved session and cleans up on %s',
-    async (outcome) => {
-      const calls: string[] = []
-      const session = {
-        query: async (strings: TemplateStringsArray) =>
-          void calls.push(strings[0].includes('unlock') ? 'unlock' : 'lock'),
-        release: () => void calls.push('release'),
-      }
-      const pool = {
-        reserve: async () => {
-          calls.push('reserve')
-          return session
-        },
-        end: async () => void calls.push('end'),
-      }
-      const operation = withPinnedProvisionLease(
-        'pinned-test',
-        async () => {
-          calls.push('reconcile')
-          if (outcome === 'failure') throw new Error('expected')
-          return 'ready'
-        },
-        pool
-      )
-      if (outcome === 'failure') await expect(operation).rejects.toThrow('expected')
-      else expect(await operation).toBe('ready')
-      expect(calls).toEqual(['reserve', 'lock', 'reconcile', 'unlock', 'release', 'end'])
-    }
-  )
-
-  it('serializes dedicated-session leases without a long database transaction', async () => {
+  it('serializes reconciles of one sandbox, not of another, and survives a failure', async () => {
     const calls: string[] = []
-    let releaseFirst!: () => void
-    const blocked = new Promise<void>((resolve) => (releaseFirst = resolve))
+    const entered = Promise.withResolvers<void>()
+    const blocked = Promise.withResolvers<void>()
     const first = withProvisionLease('lease-test', async () => {
       calls.push('first')
-      await blocked
-    })
-    while (calls.length === 0) await Bun.sleep(1)
+      entered.resolve()
+      await blocked.promise
+      throw new Error('expected')
+    }).catch((error: Error) => error.message)
+    await entered.promise
     const second = withProvisionLease('lease-test', async () => void calls.push('second'))
-
-    // Force the contended interleaving before asserting. A fixed short delay
-    // cannot do this: opening the second lease's dedicated connection alone
-    // outlasts it, so `calls` would still read ['first'] even with no lock at
-    // all. Wait until Postgres actually reports the second session parked on an
-    // ungranted advisory lock — that state is unreachable unless the lock is
-    // both taken and held across the whole reconcile window.
-    expect(await waitForBlockedAdvisoryLock(calls)).toBe(true)
-    expect(calls).toEqual(['first'])
-
-    releaseFirst()
-    await Promise.all([first, second])
-    expect(calls).toEqual(['first', 'second'])
+    // The other sandbox starts after the second reconcile asked for the lease,
+    // over the same session: the second has been refused by then.
+    await withProvisionLease('lease-test-other', async () => void calls.push('other'))
+    expect(calls).toEqual(['first', 'other'])
+    blocked.resolve()
+    expect(await first).toBe('expected')
+    await second
+    expect(calls).toEqual(['first', 'other', 'second'])
   })
 
   it('declares generated squad cascade ownership for result and activation evidence', () => {

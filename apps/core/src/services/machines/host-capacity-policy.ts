@@ -15,6 +15,29 @@ export function hostStartupLimit(cpus: number | undefined): number {
   return Math.min(MAX_STARTUP_SLOTS, Math.max(MIN_STARTUP_SLOTS, Math.floor(cpus / 2)))
 }
 
+/** A startup that takes longer than this is waiting for something, not working:
+ * ordinary ones finish well within it. */
+export const SLOW_STARTUP_MS = 3 * 60_000
+/** From this many failures in a row, a box yields its place to the others. */
+export const REPEATED_FAILURES = 2
+
+/** One live, admitted physical generation. */
+export interface RunningStartup {
+  sandboxId: string
+  /** Running for longer than {@link SLOW_STARTUP_MS}. */
+  slow?: boolean
+  /** Its box failed at least {@link REPEATED_FAILURES} times in a row. */
+  failing?: boolean
+}
+
+/** The startups that occupy a slot. One slow startup, whichever it is, does not
+ * count, so that it cannot hold up the others. Only one: the limit protects the
+ * host's memory, and limit + 1 is the most that ever runs at once. */
+export function startupsInSlots(starting: readonly RunningStartup[]): Set<string> {
+  const released = starting.find((start) => start.slow)?.sandboxId
+  return new Set(starting.map((start) => start.sandboxId).filter((id) => id !== released))
+}
+
 /** CPU quotas are ceilings, not exclusive reservations. Squads share the host. */
 export function evaluateHostCapacity(
   cpus: number | undefined,
@@ -45,17 +68,25 @@ export function evaluateHostBoxCounts(
  * retries reuse their slot; queued work and uncertain old generations do not.
  * A `background` start (a warmup, reconcile or prewarm with no execution
  * waiting on the box) never takes the last free slot: there is no queue, so
- * without this reserve a waiting turn raced every background retry for it. */
+ * without this reserve a waiting turn raced every background retry for it.
+ * A `failing` start (its box failed repeatedly) does not take it either, and
+ * such boxes together never run in more than half the slots. */
 export function withHostStartupCapacity(
   capacity: HostCapacityDecision,
-  starting: readonly string[],
+  starting: readonly RunningStartup[],
   incoming: readonly string[],
-  options: { background?: boolean } = {}
+  options: { background?: boolean; failing?: boolean } = {}
 ): HostCapacityDecision {
-  const current = new Set(starting)
-  const projected = new Set([...current, ...incoming])
-  const limit = capacity.startupLimit! - (options.background ? 1 : 0)
-  const allowed = projected.size <= current.size || projected.size <= limit
+  const total = capacity.startupLimit!
+  const running = new Set(starting.map((start) => start.sandboxId))
+  const added = new Set(incoming.filter((sandboxId) => !running.has(sandboxId)))
+  const current = startupsInSlots(starting)
+  const failing = new Set(starting.filter((start) => start.failing).map((start) => start.sandboxId))
+  const limit = total - (options.background || options.failing ? 1 : 0)
+  const allowed =
+    added.size === 0 ||
+    (current.size + added.size <= limit &&
+      (!options.failing || failing.size + added.size <= Math.max(1, Math.floor(total / 2))))
   return {
     ...capacity,
     startingBoxes: current.size,

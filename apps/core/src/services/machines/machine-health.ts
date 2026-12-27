@@ -235,6 +235,8 @@ export interface ReconcileOrphansDeps {
   removeBox?: (sandboxId: string, opts?: { archivePrivate?: boolean; archiveOwnerId?: string }) => Promise<void>
   /** Finish a pending (`removing`) removal on a ready host (default: box-manager `retryPendingBoxRemoval`). */
   retryPendingRemoval?: (sandboxId: string) => Promise<'removed' | 'skipped'>
+  /** How the boxes are worked through (default: one after the other). */
+  forEachBox?: (boxes: MachineBox[], reconcile: (box: MachineBox) => Promise<void>) => Promise<void>
   /** Clock for the pending-removal cooldown (default: `Date.now`). */
   now?: () => number
   /** Load the owning agent (default: `Agent.find`). */
@@ -320,8 +322,7 @@ export async function reconcileOrphanedBoxes(deps: ReconcileOrphansDeps = {}): P
   const retryPendingRemoval = deps.retryPendingRemoval ?? ((sandboxId: string) => retryPendingBoxRemovalReal(sandboxId))
   const now = deps.now ?? Date.now
 
-  const boxes = await listAllMachineBoxes()
-  for (const box of boxes) {
+  const reconcileOne = async (box: MachineBox): Promise<void> => {
     try {
       const machine = await getMachine(box.machineId)
       if (box.sandboxId.startsWith(UNVERIFIED_STOP_REMNANT_PREFIX)) {
@@ -329,14 +330,14 @@ export async function reconcileOrphanedBoxes(deps: ReconcileOrphansDeps = {}): P
           const originalSandboxId = originalSandboxIdFromUnverifiedStopRemnant(box.sandboxId)
           if (!originalSandboxId) {
             log.warn(`unattributable unverified-stop remnant ${box.sandboxId}; retaining for operator recovery`)
-            continue
+            return
           }
           await removeBox(box.sandboxId, {
             archivePrivate: !originalSandboxId.startsWith('squad_'),
             archiveOwnerId: originalSandboxId,
           })
         }
-        continue
+        return
       }
       if (box.status === 'removing' && machine?.status === 'ready') {
         // A removal the host refused or that failed midway (for a non-squad box,
@@ -347,7 +348,7 @@ export async function reconcileOrphanedBoxes(deps: ReconcileOrphansDeps = {}): P
         // updatedAt and is not spaced by it); every failure is logged and the row
         // stays `removing`, which the machine detail shows, until it is gone.
         const retryAt = box.updatedAt.getTime() + BOX_REMOVAL_RESUME_COOLDOWN_MS
-        if (now() < retryAt) continue
+        if (now() < retryAt) return
         try {
           if ((await retryPendingRemoval(box.sandboxId)) === 'removed') {
             log.info(`pending removal of box ${box.sandboxId} on machine ${machine.name} finished`)
@@ -360,14 +361,14 @@ export async function reconcileOrphanedBoxes(deps: ReconcileOrphansDeps = {}): P
               } minutes: ${err instanceof Error ? err.message : err}`
           )
         }
-        continue
+        return
       }
-      if (!isMachineDead(machine)) continue // healthy host → not our concern; re-ensure/teardown owns it
+      if (!isMachineDead(machine)) return // healthy host → not our concern; re-ensure/teardown owns it
 
       if (!(await isOwnerTerminated(box.sandboxId, deps))) {
         // Dead machine but a LIVE owner: leave it — ensureBox re-places it on a
         // healthy machine next run. Removing it now = data loss mid-session.
-        continue
+        return
       }
 
       // Dead machine + terminated owner → orphan. A pending removal already
@@ -409,6 +410,10 @@ export async function reconcileOrphanedBoxes(deps: ReconcileOrphansDeps = {}): P
       )
     }
   }
+
+  const boxes = await listAllMachineBoxes()
+  if (deps.forEachBox) return deps.forEachBox(boxes, reconcileOne)
+  for (const box of boxes) await reconcileOne(box)
 }
 
 // ---------------------------------------------------------------------------

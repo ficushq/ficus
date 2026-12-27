@@ -152,6 +152,12 @@ RC=0
 FICUS_HOST_ROOT="$W/host" bash "$TARGET" --unix-user root --unit-mode user --write-server-env <<<x >"$W/out" 2>&1 || RC=$?
 expect_eq 'only a box account is ever written to' "$RC" 2
 
+# A name directly in the home has no parent to create.
+fresh
+step user 'printf "%s\n" one | box_home write plain-name 0600'
+expect_eq 'a name without a parent is written as a file' "$RC $(describe "$H/plain-name") $(cat "$H/plain-name")" "0 regular file $BOX 600 1 one"
+expect_eq 'a name without a parent leaves nothing else' "$(ls -A "$H")" plain-name
+
 # --- the other provisioning steps ----------------------------------------------
 STEPS='home=$(user_home); claim_box_home "$home"; reconcile_unit_mode; ensure_dirs "$home"; write_host_env; seed_unit_server_env; install_unit "$home"'
 units=.config/systemd/user

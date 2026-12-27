@@ -228,16 +228,8 @@ test('recovery lease refuses contention immediately, never starts a delayed rest
 })
 
 test('recovery lease refuses a saturated connection gate instead of queueing', async () => {
-  const release = deferred()
-  const entered = [deferred(), deferred()]
-  const owners = entered.map((entry) =>
-    withVmSetupLease(randomUUID(), async () => {
-      entry.resolve()
-      await release.promise
-    })
-  )
+  const owners = [await acquireDedicatedConnectionSlot(), await acquireDedicatedConnectionSlot()]
   try {
-    await bounded(Promise.all(entered.map((entry) => entry.promise)))
     await expect(
       bounded(
         withVmSetupLease(
@@ -250,8 +242,28 @@ test('recovery lease refuses a saturated connection gate instead of queueing', a
       )
     ).rejects.toThrow('busy')
   } finally {
+    owners.forEach((release) => release())
+  }
+})
+
+test('several slow setups leave other setups and other dedicated work alone', async () => {
+  const release = deferred()
+  const entered = Array.from({ length: 5 }, deferred)
+  const slow = entered.map((entry) =>
+    withVmSetupLease(randomUUID(), async () => {
+      entry.resolve()
+      await release.promise
+    })
+  )
+  try {
+    await bounded(Promise.all(entered.map((entry) => entry.promise)))
+    expect(await bounded(withVmSetupLease(randomUUID(), async () => 'ready', { ifAvailable: true }))).toBe('ready')
+    const permit = tryAcquireDedicatedConnectionSlot()
+    expect(permit).not.toBeNull()
+    permit?.()
+  } finally {
     release.resolve()
-    await Promise.all(owners)
+    await Promise.all(slow)
   }
 })
 
