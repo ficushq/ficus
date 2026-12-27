@@ -13,7 +13,7 @@ import {
   type SuggestionRow,
 } from './service'
 import { replySuggestionsEnabled } from './visibility'
-import { notReplacedMessageSql } from '../../entities/message-time'
+import { fewNotReplacedMessagesSql } from '../../entities/message-time'
 
 const log = createLogger('reply-suggestions')
 
@@ -78,7 +78,7 @@ export const replySuggestionRuntimeDeps: ReplySuggestionDeps = {
     const [row] = await db
       .select(rowColumns)
       .from(messages)
-      .where(and(eq(messages.agentId, agentId), eq(messages.role, 'human'), notReplacedMessageSql))
+      .where(and(eq(messages.agentId, agentId), eq(messages.role, 'human'), fewNotReplacedMessagesSql()))
       .orderBy(desc(messages.createdAt))
       .limit(1)
     return row ? toRow(row) : null
@@ -91,7 +91,7 @@ export const replySuggestionRuntimeDeps: ReplySuggestionDeps = {
         and(
           eq(messages.agentId, agentId),
           eq(messages.role, 'human'),
-          notReplacedMessageSql,
+          fewNotReplacedMessagesSql(),
           sql`${messages.metadata}->>'source' = 'user_chat'`
         )
       )
@@ -103,7 +103,7 @@ export const replySuggestionRuntimeDeps: ReplySuggestionDeps = {
     const rows = await db
       .select(rowColumns)
       .from(messages)
-      .where(and(eq(messages.agentId, agentId), eq(messages.role, 'assistant'), notReplacedMessageSql))
+      .where(and(eq(messages.agentId, agentId), eq(messages.role, 'assistant'), fewNotReplacedMessagesSql()))
       .orderBy(desc(messages.createdAt))
       .limit(RECENT_ASSISTANT_ROWS)
     return rows.map(toRow)

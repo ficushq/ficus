@@ -72,7 +72,7 @@ import { listSearchStatement, logMessageSearch, messageSearchCondition } from '.
 import * as lifecycle from '../services/agent/lifecycle'
 import { withoutDelta } from '../services/execution/usage-delta'
 import { mapMessage } from './message-mapper'
-import { notReplacedMessageSql } from './message-time'
+import { fewNotReplacedMessagesSql, notReplacedMessageSql } from './message-time'
 import { databaseClockNow } from '../db/clock'
 import { messageEventData } from './message-event'
 import { ACTIVE_EXECUTION_STATUSES } from '../services/execution/status'
@@ -1107,7 +1107,9 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
     const startedAt = performance.now()
     const conditions: SQL[] = [eq(messages.agentId, this.id)]
     // An edit of the latest message hides the original and its reply; they stay stored.
-    if (!options?.includeReplaced) conditions.push(notReplacedMessageSql)
+    // A conversation has few human messages among its rows, so those are not looked for in all of them.
+    if (!options?.includeReplaced)
+      conditions.push(options?.role === 'human' ? fewNotReplacedMessagesSql() : notReplacedMessageSql)
 
     if (options?.role) {
       conditions.push(eq(messages.role, options.role))

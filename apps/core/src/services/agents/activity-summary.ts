@@ -1,7 +1,7 @@
 import { and, eq, sql } from 'drizzle-orm'
 import { db } from '../../db'
 import { agents, messages } from '../../db/schema'
-import { messageSortAtSql, visibleMessageSql } from '../../entities/message-time'
+import { fewNotReplacedMessagesSql, messageSortAtSql, visibleMessageSql } from '../../entities/message-time'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 
@@ -12,6 +12,9 @@ type DbHandle = typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0]
 
 /** Chars of the newest delivered message kept for the conversation preview. */
 export const ACTIVITY_PREVIEW_CHARS = 280
+
+/** visibleMessageSql for lookups that must not read the whole transcript. */
+const fewVisibleMessagesSql = and(eq(messages.pending, false), fewNotReplacedMessagesSql())!
 
 /**
  * Compare the newest human and assistant candidates, then fetch only the winning
@@ -26,7 +29,7 @@ export function agentActivitySummarySql(agentId: string) {
       SELECT date_trunc('milliseconds', ${messages.createdAt}) AS sort_at
       FROM ${messages}
       WHERE ${messages.agentId} = ${agentId}
-        AND ${messages.role} = 'assistant' AND ${visibleMessageSql}
+        AND ${messages.role} = 'assistant' AND ${fewVisibleMessagesSql}
       ORDER BY ${messages.createdAt} DESC LIMIT 1
     ), assistant_bucket AS MATERIALIZED (
       SELECT ${messages.id} AS id, ${messages.role} AS role, assistant_latest.sort_at
@@ -35,23 +38,16 @@ export function agentActivitySummarySql(agentId: string) {
       FROM assistant_latest CROSS JOIN LATERAL (
         SELECT * FROM ${messages}
         WHERE ${messages.agentId} = ${agentId}
-          AND ${messages.role} = 'assistant' AND ${visibleMessageSql}
+          AND ${messages.role} = 'assistant' AND ${fewVisibleMessagesSql}
           AND ${messages.createdAt} >= assistant_latest.sort_at
           AND ${messages.createdAt} < assistant_latest.sort_at + interval '1 millisecond'
         OFFSET 0
       ) ${messages}
     ), candidates AS MATERIALIZED (
       (
-        -- OFFSET 0 keeps the visibility conditions out of the index choice. Postgres has no statistics
-        -- for a jsonb key, so it takes them to be rare and would read the whole transcript through
-        -- idx_messages_agent_visible to find the human rows.
         SELECT ${messages.id} AS id, ${messages.role} AS role, ${messageSortAtSql} AS sort_at
-        FROM (
-          SELECT * FROM ${messages}
-          WHERE ${messages.agentId} = ${agentId} AND ${messages.role} = 'human'
-          OFFSET 0
-        ) ${messages}
-        WHERE ${visibleMessageSql}
+        FROM ${messages}
+        WHERE ${messages.agentId} = ${agentId} AND ${messages.role} = 'human' AND ${fewVisibleMessagesSql}
         ORDER BY ${messageSortAtSql} DESC, ${messages.id} DESC
         LIMIT 1
       )
