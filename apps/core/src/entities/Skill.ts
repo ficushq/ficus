@@ -1,5 +1,6 @@
 import { eq } from 'drizzle-orm'
 import { db, skills } from '../db'
+import { ReadGeneration } from '../lib/infra/read-generation'
 import type { InferSelectModel } from 'drizzle-orm'
 
 export type SkillRow = InferSelectModel<typeof skills>
@@ -32,6 +33,7 @@ export class Skill implements SkillRow {
   private static allCached: Skill[] | null = null
   private static lastCacheRefresh = 0
   private static cacheTimeout = 60_000
+  private static reads = new ReadGeneration()
 
   constructor(row: SkillRow) {
     Object.assign(this, row)
@@ -42,6 +44,7 @@ export class Skill implements SkillRow {
   }
 
   static invalidateCache(): void {
+    this.reads.invalidate()
     this.cache.clear()
     this.allCached = null
     this.lastCacheRefresh = 0
@@ -49,10 +52,11 @@ export class Skill implements SkillRow {
 
   static async find(id: string): Promise<Skill | null> {
     if (this.isCacheValid() && this.cache.has(id)) return this.cache.get(id)!
+    const isCurrent = this.reads.start()
     const [row] = await db.select().from(skills).where(eq(skills.id, id))
     if (!row) return null
     const skill = new Skill(row)
-    this.cache.set(id, skill)
+    if (isCurrent()) this.cache.set(id, skill)
     return skill
   }
 
@@ -66,11 +70,15 @@ export class Skill implements SkillRow {
     if (this.isCacheValid() && this.allCached) {
       return options.includeDisabled ? this.allCached : this.allCached.filter((s) => !s.disabled)
     }
+    const isCurrent = this.reads.start()
     const rows = await db.select().from(skills)
-    this.allCached = rows.map((row) => new Skill(row))
-    for (const skill of this.allCached) this.cache.set(skill.id, skill)
-    this.lastCacheRefresh = Date.now()
-    return options.includeDisabled ? this.allCached : this.allCached.filter((s) => !s.disabled)
+    const items = rows.map((row) => new Skill(row))
+    if (isCurrent()) {
+      this.allCached = items
+      for (const skill of items) this.cache.set(skill.id, skill)
+      this.lastCacheRefresh = Date.now()
+    }
+    return options.includeDisabled ? items : items.filter((s) => !s.disabled)
   }
 
   static async upsert(input: UpsertSkillInput): Promise<void> {

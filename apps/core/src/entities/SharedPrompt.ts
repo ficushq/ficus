@@ -2,6 +2,7 @@ import { eq } from 'drizzle-orm'
 import type { InferSelectModel } from 'drizzle-orm'
 import type { SharedPrompt as SharedPromptJson } from '@ficus/shared'
 import { db, sharedPrompts } from '../db'
+import { ReadGeneration } from '../lib/infra/read-generation'
 
 export type SharedPromptRow = InferSelectModel<typeof sharedPrompts>
 
@@ -31,6 +32,7 @@ export class SharedPrompt implements SharedPromptRow {
   private static allCached: SharedPrompt[] | null = null
   private static lastCacheRefresh = 0
   private static cacheTimeout = 60_000
+  private static reads = new ReadGeneration()
 
   constructor(row: SharedPromptRow) {
     Object.assign(this, row)
@@ -41,28 +43,35 @@ export class SharedPrompt implements SharedPromptRow {
   }
 
   static invalidateCache(): void {
+    this.reads.invalidate()
     this.cache.clear()
     this.allCached = null
     this.lastCacheRefresh = 0
   }
 
   static async list(options: { includeDisabled?: boolean } = {}): Promise<SharedPrompt[]> {
-    if (!this.isCacheValid() || !this.allCached) {
+    let items = this.isCacheValid() ? this.allCached : null
+    if (!items) {
+      const isCurrent = this.reads.start()
       const rows = await db.select().from(sharedPrompts).orderBy(sharedPrompts.id)
-      this.allCached = rows.map((row) => new SharedPrompt(row))
-      this.cache.clear()
-      for (const item of this.allCached) this.cache.set(item.id, item)
-      this.lastCacheRefresh = Date.now()
+      items = rows.map((row) => new SharedPrompt(row))
+      if (isCurrent()) {
+        this.allCached = items
+        this.cache.clear()
+        for (const item of items) this.cache.set(item.id, item)
+        this.lastCacheRefresh = Date.now()
+      }
     }
-    return options.includeDisabled ? this.allCached : this.allCached.filter((i) => !i.disabled)
+    return options.includeDisabled ? items : items.filter((i) => !i.disabled)
   }
 
   static async find(id: string): Promise<SharedPrompt | null> {
     if (this.isCacheValid() && this.cache.has(id)) return this.cache.get(id)!
+    const isCurrent = this.reads.start()
     const [row] = await db.select().from(sharedPrompts).where(eq(sharedPrompts.id, id))
     if (!row) return null
     const item = new SharedPrompt(row)
-    this.cache.set(id, item)
+    if (isCurrent()) this.cache.set(id, item)
     return item
   }
 
