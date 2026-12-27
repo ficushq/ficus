@@ -556,6 +556,10 @@ jobs:
         run: bun test ./subprocess-lane-gate.test.ts ./subprocess-weight-drift.test.ts
         working-directory: .github
 
+      - name: Validate the PostgreSQL version pin
+        run: bun test ./postgres-version-gate.test.ts ../scripts/compose-up.test.ts
+        working-directory: .github
+
       # Fails when any test file in the repository belongs to no lane.
       - name: Validate that every test file has a lane
         run: bun test ./test-lanes.test.ts
@@ -864,7 +868,7 @@ jobs:
             --health-interval 2s \
             --health-timeout 5s \
             --health-retries 10 \
-            paradedb/paradedb:latest
+            paradedb/paradedb:latest-pg18
 
       - name: Wait for PostgreSQL
         run: |
@@ -1235,15 +1239,15 @@ jobs:
       # normal setup and the slowest recorded tests still end near 490s,
       # before the 540s test deadline.
       #
-      # The image is deliberately not pinned to a digest: the `test-core` job,
-      # docker-compose.test.yml and the shipped CLI (apps/cli POSTGRES_IMAGE)
-      # all use :latest, and a pin here alone would let this lane test a
-      # different PostgreSQL build from the rest of CI and from real installs.
-      # A digest would not speed up the pull either.
+      # The image follows .postgres-version, like the `test-core` job,
+      # docker-compose.test.yml and the shipped CLI (apps/cli POSTGRES_IMAGE).
+      # It is deliberately not pinned to a digest: a digest here alone would let
+      # this lane test a different PostgreSQL build from the rest of CI and from
+      # real installs, and it would not speed up the pull either.
       - name: Start PostgreSQL
         timeout-minutes: 3
         run: |
-          image=paradedb/paradedb:latest
+          image=paradedb/paradedb:latest-pg18
           for attempt in 1 2 3; do
             if timeout --kill-after=5s 50s docker pull --quiet "$image"; then
               break
@@ -1639,7 +1643,10 @@ jobs:
 
       # No Bun dependency cache: a cold install is faster than restoring one (docs/wiki/ci-cd.md).
 
-      # Start PostgreSQL container (allows caching the image)
+      # PostgreSQL 19 on purpose, not the version in .postgres-version: installs
+      # first made while `latest` pointed at 19 keep that version, so setup, the
+      # migrations and a running Core are proven on it here. Every other job
+      # tests the version new installs get.
       - name: Start PostgreSQL
         run: |
           docker run -d \
@@ -1653,7 +1660,7 @@ jobs:
             --health-interval 2s \
             --health-timeout 5s \
             --health-retries 10 \
-            paradedb/paradedb:latest
+            paradedb/paradedb:latest-pg19
 
       - name: Wait for PostgreSQL
         run: |
@@ -1693,6 +1700,9 @@ jobs:
         # `git fetch`) uses the job credential through gh's helper, which
         # serves GH_TOKEN (job env) without adding a second header.
         run: gh auth setup-git
+
+      - name: Keep the PostgreSQL version of existing data (real containers)
+        run: bun .github/postgres-version-e2e.ts
 
       # Unit-level coverage for the setup toolkit itself, run once here rather
       # than as part of the full apps/cli suite (which has known

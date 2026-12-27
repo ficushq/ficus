@@ -546,6 +546,49 @@ install_host_packages() { # FAIL2BAN_ON DB_MODE POOL_ENABLED CADDY_ENABLE
   done
 }
 
+# ------------------------------------------- container database version
+#
+# The same rules as the CLI's apps/cli/src/local-server/postgres.ts, for a host
+# that has no checkout yet. .github/postgres-version-gate.test.ts keeps this
+# number equal to .postgres-version.
+POSTGRES_MAJOR=18
+
+postgres_image() { # MAJOR
+  printf 'paradedb/paradedb:latest-pg%s' "$1"
+}
+
+# Sets VOLUME_POSTGRES_MAJOR to the PostgreSQL major version whose data VOLUME
+# holds, or to '' when the volume is new or empty. PostgreSQL cannot open another
+# major version's data, so anything that does not name exactly one version dies
+# instead of starting an empty database beside the real one.
+volume_postgres_major() { # VOLUME
+  local volume=$1 out databases dir major current=0 other=0 found=''
+  VOLUME_POSTGRES_MAJOR=''
+  if ! out=$(as_root docker volume inspect "${volume}" 2>&1); then
+    [[ ${out,,} != *'no such volume'* ]] || return 0
+    die "cannot inspect the docker volume ${volume}: ${out}"
+  fi
+  # shellcheck disable=SC2016 # expanded by the container's shell
+  databases=$(as_root docker run --rm --user 0 --network none --entrypoint sh -v "${volume}:/volume:ro" \
+    "$(postgres_image "${POSTGRES_MAJOR}")" -c 'set -eu
+cd /volume
+for file in PG_VERSION data/PG_VERSION */docker/PG_VERSION; do
+  if [ -s "$file" ]; then echo "$(dirname "$file") $(cat "$file")"; fi
+done') || die "cannot check which PostgreSQL version the volume ${volume} holds, so no database was started"
+  [[ -n ${databases} ]] || return 0
+  while read -r dir major; do
+    found+="${found:+, }PostgreSQL ${major} in ${dir}"
+    if [[ ${dir} == "${major}/docker" ]]; then
+      current=$((current + 1))
+      VOLUME_POSTGRES_MAJOR=${major}
+    elif [[ ${dir} == */docker ]]; then
+      other=1
+    fi
+  done <<<"${databases}"
+  [[ ${current} -eq 1 && ${other} -eq 0 ]] ||
+    die "the docker volume ${volume} holds ${found}, and Ficus cannot tell which one to start. Nothing was started or changed. Do not delete the volume; see https://github.com/ficushq/ficus/blob/main/docs/upgrade/postgres-major-version.md"
+}
+
 # ------------------------------------------------ host layout (phase 5)
 #
 # Where this host keeps its install root, config, units, backup script, HOME

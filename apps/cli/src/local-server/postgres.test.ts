@@ -10,6 +10,8 @@ import {
   publishedPort,
   parseDatabaseUrl,
   POSTGRES_IMAGE,
+  postgresImage,
+  volumePostgresMajor,
   waitForPostgres,
   waitForTcp,
 } from './postgres'
@@ -182,7 +184,7 @@ describe('ensurePostgresContainer', () => {
       'tau-smoke_postgres-data:/var/lib/postgresql',
       POSTGRES_IMAGE,
     ])
-    expect(POSTGRES_IMAGE).toBe('paradedb/paradedb:latest')
+    expect(POSTGRES_IMAGE).toBe('paradedb/paradedb:latest-pg18')
   })
   it('boots a new container with the database, image and data dir it is given', async () => {
     const rec = recordingRunner({ 'docker inspect': { code: 1, stderr: 'no such object' } })
@@ -226,7 +228,81 @@ describe('ensurePostgresContainer', () => {
   })
 })
 
+/** Docker answers for a volume whose databases list as `databases` (`<directory> <major>` lines). */
+const volumeHolding = (databases: string) => ({
+  'docker inspect': { code: 1, stderr: 'no such object' },
+  'docker run --rm': { stdout: databases },
+})
+
+describe('volumePostgresMajor', () => {
+  const major = (databases: string) =>
+    volumePostgresMajor(recordingRunner(volumeHolding(databases)).runner, smoke.volume)
+  it('reads the one version a volume holds, and nothing from an empty volume', async () => {
+    expect(await major('18/docker 18\n')).toBe(18)
+    expect(await major('19/docker 19\n')).toBe(19)
+    expect(await major('')).toBeUndefined()
+  })
+  it('ignores a leftover of an older layout beside the current data', async () => {
+    expect(await major('data 17\n18/docker 18\n')).toBe(18)
+  })
+  it('refuses a volume that does not name exactly one version', async () => {
+    await expect(major('18/docker 18\n19/docker 19\n')).rejects.toThrow(
+      /PostgreSQL 18 in 18\/docker, PostgreSQL 19 in 19\/docker/
+    )
+    await expect(major('data 17\n')).rejects.toThrow(/PostgreSQL 17 in data/)
+    await expect(major('. 16\n')).rejects.toThrow(/PostgreSQL 16/)
+    await expect(major('18/docker 17\n')).rejects.toBeInstanceOf(SetupFailure)
+  })
+  it('does not look inside a volume that does not exist, which would create it', async () => {
+    const rec = recordingRunner({ 'docker volume inspect': { code: 1, stderr: 'Error: no such volume: x' } })
+    expect(await volumePostgresMajor(rec.runner, 'x')).toBeUndefined()
+    expect(rec.calls).toHaveLength(1)
+  })
+  it('never reads a docker failure as a new volume', async () => {
+    const down = recordingRunner({ 'docker volume inspect': { code: 1, stderr: 'Cannot connect to the daemon' } })
+    await expect(volumePostgresMajor(down.runner, 'x')).rejects.toThrow(/Cannot connect/)
+    const listing = recordingRunner({ 'docker run --rm': { code: 125, stderr: 'no space left' } })
+    await expect(volumePostgresMajor(listing.runner, 'x')).rejects.toThrow(/no space left/)
+    const pull = recordingRunner({ 'docker image inspect': { code: 1 }, 'docker pull': { code: 1, stderr: 'offline' } })
+    await expect(volumePostgresMajor(pull.runner, 'x')).rejects.toThrow(/offline/)
+  })
+})
+
+describe('ensurePostgresContainer on an existing volume', () => {
+  it('runs the major version the volume holds, not the one for new installs', async () => {
+    const rec = recordingRunner(volumeHolding('19/docker 19\n'))
+    expect(await ensurePostgresContainer(rec.runner, smoke)).toBe('created')
+    expect(rec.calls.at(-1)?.command.at(-1)).toBe(postgresImage(19))
+  })
+  it('creates no container when the volume holds two databases', async () => {
+    const rec = recordingRunner(volumeHolding('18/docker 18\n19/docker 19\n'))
+    await expect(ensurePostgresContainer(rec.runner, smoke)).rejects.toThrow(/Do not delete the volume/)
+    expect(rec.calls.some((c) => c.command.join(' ').startsWith('docker run -d'))).toBe(false)
+  })
+})
+
 describe('waitForPostgres', () => {
+  it('names the version mismatch that keeps a container restarting, and keeps the volume', async () => {
+    const container = (databases: string) =>
+      recordingRunner({
+        'docker exec': { code: 1 },
+        'docker inspect': {
+          stdout: JSON.stringify({
+            Image: 'sha256:19',
+            Config: { Env: ['PG_MAJOR=19'] },
+            Mounts: [{ Type: 'volume', Name: 'actual-volume', Destination: '/var/lib/postgresql' }],
+          }),
+        },
+        'docker run --rm': { stdout: databases },
+      })
+    const wait = (rec: ReturnType<typeof container>) =>
+      waitForPostgres(rec.runner, 'postgres-tau', { attempts: 1, sleep: async () => {} })
+    const mismatch = container('18/docker 18\n')
+    await expect(wait(mismatch)).rejects.toThrow(/runs PostgreSQL 19, but its volume actual-volume holds PostgreSQL 18/)
+    // Its own image is present for certain; the default one may not be.
+    expect(mismatch.calls.at(-1)?.command).toContain('sha256:19')
+    await expect(wait(container('19/docker 19\n'))).rejects.toThrow(/did not become ready/)
+  })
   it('probes the named container and requires three consecutive successes', async () => {
     const codes = [1, 0, 0, 1, 0, 0, 0]
     let i = 0
