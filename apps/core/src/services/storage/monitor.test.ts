@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from 'bun:test'
 import { eq, like, sql } from 'drizzle-orm'
 import type { StorageSnapshot } from '@ficus/shared'
 import { db } from '../../db'
 import { inbox, storageHomeResults, storageMonitor, storageScanPasses, storageUsageSamples } from '../../db/schema'
 import { InboxMessage } from '../../entities/InboxMessage'
 import type { Machine } from '../machines/queries'
+import type { SshRunner } from '../machines/ssh'
 import { getSettingsStore } from '../settings'
 import { evaluateStorageWarnings, runStorageMonitor, storageMonitorService, type StorageMonitorDeps } from './monitor'
 import { fakeRemote } from './scan.test-helper'
@@ -119,6 +120,34 @@ test('manual refresh requests a pass even when scheduled passes are disabled, at
   expect((await storageMonitorService.refresh(targets)).scanning).toBe(false)
   await runStorageMonitor(deps(remote))
   expect(remote.calls).toHaveLength(calls)
+})
+
+test('one refresh runs one pass, and the next is an interval later, when the process clock is hours off', async () => {
+  try {
+    for (const [index, offset] of [3 * 3_600_000, -3 * 3_600_000].entries()) {
+      setSystemTime(new Date(Date.now() + offset))
+      await db.update(storageMonitor).set({ requestedAt: null })
+      expect((await storageMonitorService.refresh(targets)).scanning).toBe(true)
+      const remote = fakeRemote(dirs, { budget: 100 })
+      const runner: SshRunner = {
+        run: (...args) => {
+          // A scan that repeats ends here and fails the test instead of running on.
+          if (remote.calls.length === 5) remote.fail(() => ({ exitCode: 255, stdout: '', stderr: '' }))
+          return remote.runner.run(...args)
+        },
+      }
+      for (let i = 0; i < 3; i++) await runStorageMonitor({ ...deps(remote), runner })
+      expect(remote.calls).toHaveLength(1)
+      const read = await storageMonitorService.read(targets)
+      expect(read.scanning).toBe(false)
+      const scan = read.machines[0]!.scan!
+      expect(scan.generation).toBe(index + 1)
+      expect(Date.parse(read.monitoring!.nextScanAt!) - Date.parse(scan.passStartedAt)).toBe(3_600_000)
+      setSystemTime()
+    }
+  } finally {
+    setSystemTime()
+  }
 })
 
 test('an offline machine keeps its pass and is reported as not ready', async () => {

@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: paradedb/paradedb:latest
+    image: paradedb/paradedb:latest-pg18
     # Ownership metadata: only the recorded session may reap this project.
     # The lifecycle harness sets both the root and per-run owner token.
     labels:

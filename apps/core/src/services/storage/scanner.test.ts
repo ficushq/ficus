@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from 'bun:test'
 import type { NixStoreStatus } from '@ficus/shared'
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db'
@@ -7,7 +7,7 @@ import type { Machine } from '../machines/queries'
 import type { SshRunner } from '../machines/ssh'
 import { SshTimeoutError } from '../machines/ssh'
 import { TOTAL_COMMAND } from './chunk'
-import { assembleHome, MAX_ITEMS_PER_PASS, RETAIN_PASSES, scanMachine, type ScanContext } from './scanner'
+import { assembleHome, databaseNow, MAX_ITEMS_PER_PASS, RETAIN_PASSES, scanMachine, type ScanContext } from './scanner'
 import { fakeRemote, fixtureTree } from './scan.test-helper'
 import { buildStorageSnapshot } from './view'
 
@@ -233,7 +233,7 @@ describe('incremental storage scanner', () => {
     const homes = homesOf(dirs)
     await scanMachine({ machine, homes }, context(fakeRemote(dirs, { budget: 100 }).runner))
     const second = fakeRemote(dirs, { budget: 14 })
-    const ctx = context(second.runner, { requestedAt: new Date() })
+    const ctx = context(second.runner, { requestedAt: await databaseNow() })
     const stopping: SshRunner = {
       run: async (...args) => {
         ctx.deadline = 0
@@ -280,7 +280,7 @@ describe('incremental storage scanner', () => {
     grown.set('/home/box_000000000000/d0/e0', dirs.get('/home/box_000000000000/d0/e0')! + 12 * 1024 ** 3)
     await scanMachine(
       { machine, homes },
-      context(fakeRemote(grown, { budget: 100, used: 5000 }).runner, { requestedAt: new Date() })
+      context(fakeRemote(grown, { budget: 100, used: 5000 }).runner, { requestedAt: await databaseNow() })
     )
     const view = (await buildStorageSnapshot([{ machine, owners: owners(homes) }])).machines[0]!
     const home = view.squads[0]!.folders.find((folder) => folder.path === '/home/box_000000000000')!
@@ -306,17 +306,14 @@ describe('incremental storage scanner', () => {
       archives: 3,
       archiveBytes: 7,
     })
-    const scan = (options: { nixStatus?: string }) =>
-      scanMachine({ machine, homes: homesOf(dirs) }, context(fakeRemote(dirs, { budget: 100, ...options }).runner))
-    // Makes the next pass due by the interval. A request time would compare this process's clock with the database's.
-    const nextPassDue = () =>
-      db
-        .update(storageScanPasses)
-        .set({ resumeAt: null, startedAt: sql`${storageScanPasses.startedAt} - interval '2 hours'` })
-        .where(eq(storageScanPasses.machineId, machine.id))
+    const scan = async (options: { nixStatus?: string }) =>
+      scanMachine(
+        { machine, homes: homesOf(dirs) },
+        context(fakeRemote(dirs, { budget: 100, ...options }).runner, { requestedAt: await databaseNow() })
+      )
     await scan({})
     expect((await buildStorageSnapshot(target)).machines[0]).not.toHaveProperty('nixStore')
-    await nextPassDue()
+    await rested()
     await scan({ nixStatus })
     const reported: NixStoreStatus = {
       mode: 'dry-run',
@@ -335,7 +332,7 @@ describe('incremental storage scanner', () => {
       boxArchives: { count: 3, bytes: 7 },
     }
     expect((await buildStorageSnapshot(target)).machines[0]!.nixStore).toEqual(reported)
-    await nextPassDue()
+    await rested()
     await scan({})
     expect(await passes()).toHaveLength(3)
     expect((await buildStorageSnapshot(target)).machines[0]!.nixStore).toEqual(reported)
@@ -369,7 +366,7 @@ describe('incremental storage scanner', () => {
     for (let i = 0; i < RETAIN_PASSES + 3; i++)
       await scanMachine(
         { machine, homes },
-        context(fakeRemote(dirs, { budget: 100 }).runner, { requestedAt: new Date() })
+        context(fakeRemote(dirs, { budget: 100 }).runner, { requestedAt: await databaseNow() })
       )
     const all = await passes()
     expect(all.length).toBeLessThanOrEqual(RETAIN_PASSES)
@@ -390,6 +387,104 @@ describe('incremental storage scanner', () => {
     expect(await results()).toEqual(new Map())
     expect((await items()).every((item) => item.state === 'pending')).toBe(true)
   })
+})
+
+describe('clocks that differ', () => {
+  const HOUR = 3_600_000
+  const dirs = fixtureTree(1, 1)
+  const homes = homesOf(dirs)
+  afterEach(() => {
+    setSystemTime()
+  })
+
+  /** One run. It ends after a few chunks, so a scan that repeats fails the test instead of running to the deadline. */
+  async function run(overrides: Partial<ScanContext> = {}) {
+    const remote = fakeRemote(dirs, { budget: 100 })
+    const ctx = context(remote.runner, overrides)
+    await scanMachine(
+      { machine, homes },
+      {
+        ...ctx,
+        get deadline() {
+          return remote.calls.length < 5 ? ctx.deadline : 0
+        },
+      }
+    )
+    return remote.calls.length
+  }
+  const agePass = (values: Partial<Record<'startedAt' | 'resumeAt' | 'lastErrorAt', string>>) =>
+    db
+      .update(storageScanPasses)
+      .set(
+        Object.fromEntries(Object.entries(values).map(([column, offset]) => [column, sql`now() + ${offset}::interval`]))
+      )
+      .where(eq(storageScanPasses.machineId, machine.id))
+
+  // The offset between the request's time and the database's: positive when the database is behind.
+  for (const [name, offset] of [
+    ['behind', HOUR],
+    ['ahead of', -HOUR],
+  ] as const)
+    test(`one request starts one pass when the database clock is ${name} the request`, async () => {
+      const requestedAt = new Date((await databaseNow()).getTime() + offset)
+      for (let i = 0; i < 3; i++) await run({ intervalMs: 0, requestedAt })
+      expect(await passes()).toMatchObject([{ generation: 1, status: 'completed' }])
+      // A later request is still answered, once.
+      const next = new Date((await passes())[0]!.startedAt.getTime() + 60_000)
+      for (let i = 0; i < 3; i++) await run({ intervalMs: 0, requestedAt: next })
+      expect(await passes()).toMatchObject([{ generation: 1 }, { generation: 2, status: 'completed' }])
+    })
+
+  for (const [name, offset] of [
+    ['behind', 3 * HOUR],
+    ['ahead of', -3 * HOUR],
+  ] as const) {
+    test(`scheduled passes keep their interval when the database clock is ${name} the process`, async () => {
+      setSystemTime(new Date(Date.now() + offset))
+      for (let i = 0; i < 3; i++) await run({ intervalMs: HOUR })
+      expect(await passes()).toHaveLength(1)
+      await agePass({ startedAt: '-61 minutes', resumeAt: '-1 second' })
+      for (let i = 0; i < 3; i++) await run({ intervalMs: HOUR })
+      expect(await passes()).toHaveLength(2)
+    })
+
+    test(`rest and back-off last as long when the database clock is ${name} the process`, async () => {
+      await run()
+      setSystemTime(new Date(Date.now() + offset))
+      await db.update(storageScanPasses).set({ status: 'running' }).where(eq(storageScanPasses.machineId, machine.id))
+      await agePass({ resumeAt: '1 minute' })
+      expect(await run()).toBe(0)
+      await db
+        .update(storageScanPasses)
+        .set({ lastError: 'ssh_failed' })
+        .where(eq(storageScanPasses.machineId, machine.id))
+      await agePass({ resumeAt: '-1 second', lastErrorAt: '-1 minute' })
+      expect(await run()).toBe(0)
+      await agePass({ lastErrorAt: '-3 minutes' })
+      expect(await run()).toBe(1)
+    })
+
+    test(`measurements are stamped by the database when its clock is ${name} the process`, async () => {
+      const before = await databaseNow()
+      setSystemTime(new Date(Date.now() + offset))
+      await run()
+      const after = await databaseNow()
+      const [pass] = await passes()
+      const samples = await db.select().from(storageUsageSamples).where(eq(storageUsageSamples.machineId, machine.id))
+      expect(samples).toHaveLength(2)
+      const stamps = [
+        pass!.startedAt,
+        pass!.diskMeasuredAt!,
+        pass!.completedAt!,
+        (await results()).get(homes[0]!)!.measuredAt,
+        ...samples.map((sample) => sample.measuredAt),
+      ]
+      for (const stamp of stamps) {
+        expect(stamp.getTime()).toBeGreaterThanOrEqual(before.getTime())
+        expect(stamp.getTime()).toBeLessThanOrEqual(after.getTime())
+      }
+    })
+  }
 })
 
 describe('exact home totals', () => {
@@ -490,7 +585,7 @@ describe('exact home totals', () => {
     )
     expect(first.calls).toHaveLength(1)
     const [pass] = await passes()
-    expect(pass!.resumeAt!.getTime()).toBeGreaterThan(Date.now())
+    expect(pass!.resumeAt!.getTime()).toBeGreaterThan((await databaseNow()).getTime())
 
     const second = fakeRemote(dirs, { budget: 20, totals: new Map([[split, EXACT]]) })
     await scanMachine({ machine, homes }, context(second.runner))
@@ -586,7 +681,9 @@ describe('exact home totals', () => {
     // The total-only du times out: the inflated folder sum is shown, but is not growth.
     await scanMachine(
       { machine, homes },
-      context(fakeRemote(dirs, { budget: 20, totalBudget: 10, used: 1500 }).runner, { requestedAt: new Date() })
+      context(fakeRemote(dirs, { budget: 20, totalBudget: 10, used: 1500 }).runner, {
+        requestedAt: await databaseNow(),
+      })
     )
     let machineView = await view(homes)
     let home = machineView.squads[0]!.folders[0]!
@@ -599,7 +696,7 @@ describe('exact home totals', () => {
     await scanMachine(
       { machine, homes },
       context(fakeRemote(dirs, { budget: 20, totals: new Map([[split, EXACT + 8192]]) }).runner, {
-        requestedAt: new Date(),
+        requestedAt: await databaseNow(),
       })
     )
     machineView = await view(homes)

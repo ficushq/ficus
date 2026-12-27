@@ -1,5 +1,5 @@
 import type { NixStoreStatus } from '@ficus/shared'
-import { and, asc, count, desc, eq, gt, inArray, lt, lte, notInArray } from 'drizzle-orm'
+import { and, asc, count, desc, eq, gt, inArray, lt, lte, notInArray, sql } from 'drizzle-orm'
 import { db } from '../../db'
 import { storageHomeResults, storageScanItems, storageScanPasses, storageUsageSamples } from '../../db/schema'
 import type { Machine } from '../machines/queries'
@@ -62,6 +62,11 @@ import {
  * two split subtrees counts in each subtree's folder size, and in an approximate
  * total. A file hardlinked into two homes counts in each. The previous single
  * whole-machine du counted it once, in whichever home it visited first.
+ *
+ * Clocks: every stored time is the database's, and is only compared with the
+ * database's time ({@link databaseNow}), because this process's clock can differ
+ * from it and from another worker's. The process clock only measures durations
+ * and this run's deadline.
  */
 
 export const SCAN_BATCH = 8
@@ -77,6 +82,13 @@ const HOST_SAMPLE_INTERVAL_MS = 10 * 60_000
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0]
 export type ScanPass = typeof storageScanPasses.$inferSelect
 type Item = typeof storageScanItems.$inferSelect
+
+/** The database's current time: the only clock stored scan times are written from and compared with. */
+export async function databaseNow(executor: Pick<typeof db, 'execute'> = db): Promise<Date> {
+  const [row] = await executor.execute<{ now: string }>(sql`select clock_timestamp() as now`)
+  return new Date(row!.now)
+}
+
 const UNRESOLVED = ['pending', 'solo', 'split_pending'] as const
 const STOPPED_EXIT_CODES = new Set([124, 125, 137])
 
@@ -86,7 +98,7 @@ export interface ScanContext {
   deadline: number
   /** Minimum time between pass starts; 0 starts passes only on request. */
   intervalMs: number
-  /** Latest manual refresh request. */
+  /** Latest manual refresh request, stamped by the database. */
   requestedAt: Date | null
   /** Checked inside each write transaction: false when this worker lost the scan lease. */
   holdsLease: (tx: Tx) => Promise<boolean>
@@ -105,8 +117,13 @@ interface ChunkOutcome {
   failure: 'ssh_failed' | 'scan_failed' | null
 }
 
-/** The running pass, or a new one when one is due. */
-export async function ensurePass(machineId: string, homes: string[], ctx: ScanContext): Promise<ScanPass | null> {
+/** The running pass, or a new one when one is due at `now` (the database's time). */
+export async function ensurePass(
+  machineId: string,
+  homes: string[],
+  ctx: ScanContext,
+  now: Date
+): Promise<ScanPass | null> {
   const [running] = await db
     .select()
     .from(storageScanPasses)
@@ -119,14 +136,20 @@ export async function ensurePass(machineId: string, homes: string[], ctx: ScanCo
     .orderBy(desc(storageScanPasses.generation))
     .limit(1)
   const due =
-    (ctx.intervalMs > 0 && (!latest || latest.startedAt.getTime() <= Date.now() - ctx.intervalMs)) ||
+    (ctx.intervalMs > 0 && (!latest || latest.startedAt.getTime() <= now.getTime() - ctx.intervalMs)) ||
     Boolean(ctx.requestedAt && (!latest || ctx.requestedAt > latest.startedAt))
   if (!due) return null
   const queued = [...new Set(homes)].filter((home) => isScanPath(home) && segments(home) === 2).sort()
   return db.transaction(async (tx) => {
     const [pass] = await tx
       .insert(storageScanPasses)
-      .values({ machineId, generation: (latest?.generation ?? 0) + 1, homes: queued.length })
+      .values({
+        machineId,
+        generation: (latest?.generation ?? 0) + 1,
+        homes: queued.length,
+        // Never before the request it answers, even if the clock was set back since: one request, one pass.
+        startedAt: sql`greatest(now(), ${ctx.requestedAt?.toISOString() ?? null}::timestamptz)`,
+      })
       .onConflictDoNothing()
       .returning()
     if (!pass) return null // Another worker started it.
@@ -198,7 +221,7 @@ const orNull = (record: Record<string, number>) => (Object.keys(record).length ?
 async function setItem(tx: Tx, id: string, values: Partial<Item>) {
   await tx
     .update(storageScanItems)
-    .set({ details: null, error: null, ...values, updatedAt: new Date() })
+    .set({ details: null, error: null, ...values, updatedAt: sql`now()` })
     .where(eq(storageScanItems.id, id))
 }
 
@@ -286,7 +309,7 @@ export async function applyChunk(tx: Tx, pass: ScanPass, work: Work, outcome: Ch
     await setItem(tx, item.id, { state: 'split', bytes: listing.directBytes, error })
   }
 
-  const now = new Date()
+  const now = await databaseNow(tx)
   await tx
     .update(storageScanPasses)
     .set({
@@ -482,16 +505,17 @@ export async function scanMachine(
   let disk: { usedBytes: number; totalBytes: number } | null = null
   let resumed = false
   while (Date.now() < ctx.deadline) {
-    const pass = await ensurePass(target.machine.id, target.homes, ctx)
+    const now = await databaseNow()
+    const pass = await ensurePass(target.machine.id, target.homes, ctx, now)
     if (!pass) break
     // Still resting after a chunk an earlier tick (or another worker) ran. Within this run the sleep
     // below already enforces the rest.
-    if (!resumed && pass.resumeAt && pass.resumeAt.getTime() > Date.now()) break
+    if (!resumed && pass.resumeAt && pass.resumeAt > now) break
     resumed = true
     if (
       (pass.lastError === 'ssh_failed' || pass.lastError === 'scan_failed') &&
       pass.lastErrorAt &&
-      pass.lastErrorAt.getTime() > Date.now() - ERROR_BACKOFF_MS
+      pass.lastErrorAt.getTime() > now.getTime() - ERROR_BACKOFF_MS
     )
       break
     const work = await nextWork(pass.id)
@@ -505,7 +529,7 @@ export async function scanMachine(
       await applyChunk(tx, pass, work, outcome)
       await tx
         .update(storageScanPasses)
-        .set({ resumeAt: new Date(Date.now() + pause) })
+        .set({ resumeAt: new Date((await databaseNow(tx)).getTime() + pause) })
         .where(eq(storageScanPasses.id, pass.id))
       return true
     })

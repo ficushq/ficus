@@ -4445,6 +4445,40 @@ else
   log_warn "mikefarah yq not on PATH — skipping the setup-host.sh host layout dry-run tests"
 fi
 
+# --- the container database keeps the PostgreSQL version of its volume -------
+# docker is a stub: VOLUME_RC/VOLUME_ERR answer `volume inspect`, LIST_RC/LIST
+# the listing of the databases in the volume.
+vpm_run() { # VOLUME_RC VOLUME_ERR LIST_RC LIST
+  (
+    as_root() {
+      case "$2 $3" in
+        'volume inspect') printf '%s\n' "${vpm_volume_err}"; return "${vpm_volume_rc}" ;;
+        'run --rm') printf '%s' "${vpm_list}"; return "${vpm_list_rc}" ;;
+        *) printf 'unexpected: %s\n' "$*" >&2; return 99 ;;
+      esac
+    }
+    vpm_volume_rc=$1 vpm_volume_err=$2 vpm_list_rc=$3 vpm_list=$4
+    volume_postgres_major ficus-pgdata
+    printf 'major=%s' "${VOLUME_POSTGRES_MAJOR}"
+  ) 2>&1 || true
+}
+expect_eq 'volume_postgres_major: a volume that does not exist yet has no version' \
+  "$(vpm_run 1 'Error response from daemon: get ficus-pgdata: no such volume' 99 '')" 'major='
+expect_eq 'volume_postgres_major: an empty volume has no version' "$(vpm_run 0 '[]' 0 '')" 'major='
+expect_eq 'volume_postgres_major: PostgreSQL 18 data' "$(vpm_run 0 '[]' 0 $'18/docker 18\n')" 'major=18'
+expect_eq 'volume_postgres_major: PostgreSQL 19 data' "$(vpm_run 0 '[]' 0 $'19/docker 19\n')" 'major=19'
+expect_eq 'volume_postgres_major: a leftover of an older layout does not hide the current data' \
+  "$(vpm_run 0 '[]' 0 $'data 17\n18/docker 18\n')" 'major=18'
+vpm_out=$(vpm_run 0 '[]' 0 $'18/docker 18\n19/docker 19\n')
+expect_match 'volume_postgres_major: two databases die' "${vpm_out}" 'holds PostgreSQL 18 in 18/docker, PostgreSQL 19 in 19/docker'
+expect_not_match 'volume_postgres_major: two databases never pick one' "${vpm_out}" 'major='
+expect_match 'volume_postgres_major: only an older layout dies' "$(vpm_run 0 '[]' 0 $'data 17\n')" 'holds PostgreSQL 17 in data'
+expect_match 'volume_postgres_major: docker not answering is not a new volume' \
+  "$(vpm_run 1 'Cannot connect to the Docker daemon' 0 '')" 'cannot inspect the docker volume'
+expect_match 'volume_postgres_major: a failed listing is not an empty volume' \
+  "$(vpm_run 0 '[]' 125 '')" 'no database was started'
+unset -f vpm_run
+
 # --- the entrypoints adopt the host layout right after their reconcile -------
 # Each reconcile may finish the host layout migration (in a subshell) or reverse
 # it, so the layout lib.sh resolved at source time can be stale: every

@@ -2,8 +2,18 @@ import { connect as netConnect } from 'net'
 import type { Runner } from './runner'
 import { SetupFailure } from './types'
 
-/** The image the installer runs: postgres + ParadeDB's search/analytics extensions. */
-export const POSTGRES_IMAGE = 'paradedb/paradedb:latest'
+/**
+ * The PostgreSQL major version a NEW install gets. An existing volume keeps its
+ * own (see `volumePostgresMajor`). `.postgres-version` is the source of truth:
+ * .github/postgres-version-gate.test.ts fails when any copy differs from it.
+ */
+export const POSTGRES_MAJOR = 18
+
+/** PostgreSQL plus ParadeDB's search/analytics extensions. Plain `latest` moves between major versions. */
+export const postgresImage = (major: number) => `paradedb/paradedb:latest-pg${major}`
+
+/** The image a new install runs. */
+export const POSTGRES_IMAGE = postgresImage(POSTGRES_MAJOR)
 
 /** The database a new install creates (`--db-name` overrides it). */
 export const DEFAULT_DB_NAME = 'ficus'
@@ -64,7 +74,7 @@ export interface ContainerInfo {
   /** The image ID the container runs (not the tag, which may have moved since). */
   Image?: string
   State?: { Running?: boolean }
-  Config?: { Labels?: Record<string, string> | null }
+  Config?: { Labels?: Record<string, string> | null; Env?: string[] | null }
   Mounts?: ContainerMount[]
   /** Live mappings — present only while the container RUNS ({} when stopped). */
   NetworkSettings?: { Ports?: Record<string, PortBinding[] | null> }
@@ -132,6 +142,107 @@ export async function containerVolumeName(runner: Runner, container: string, fal
   }
 }
 
+const VERSIONS_DOC = 'https://github.com/ficushq/ficus/blob/main/docs/upgrade/postgres-major-version.md'
+
+/**
+ * Lists the databases in a volume, one `<directory> <major>` per line. Since
+ * version 18 the image keeps each major version in its own `<major>/docker`;
+ * older images used the mount point itself or `data`. An empty volume prints nothing.
+ */
+const LIST_DATABASES = `set -eu
+cd /volume
+for file in PG_VERSION data/PG_VERSION */docker/PG_VERSION; do
+  if [ -s "$file" ]; then echo "$(dirname "$file") $(cat "$file")"; fi
+done`
+
+interface VolumeDatabase {
+  directory: string
+  major: string
+}
+
+async function listVolumeDatabases(runner: Runner, volume: string, image: string): Promise<VolumeDatabase[]> {
+  const listed = await runner([
+    'docker',
+    'run',
+    '--rm',
+    '--user',
+    '0',
+    '--network',
+    'none',
+    '--entrypoint',
+    'sh',
+    '-v',
+    `${volume}:/volume:ro`,
+    image,
+    '-c',
+    LIST_DATABASES,
+  ])
+  if (listed.code !== 0)
+    throw new SetupFailure(
+      `cannot check which PostgreSQL version the volume ${volume} holds, so no database was started:\n${listed.stderr || listed.stdout}`
+    )
+  return listed.stdout
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      const [directory, major] = line.split(' ')
+      return { directory, major }
+    })
+}
+
+/**
+ * The PostgreSQL major version whose data a volume holds, or undefined when it
+ * is new or empty. PostgreSQL cannot open another major version's data, so a
+ * container must run the version found here. Anything that does not name
+ * exactly one version throws: a guess could start an empty database beside the
+ * real one.
+ */
+export async function volumePostgresMajor(
+  runner: Runner,
+  volume: string,
+  { inherit = false }: { inherit?: boolean } = {}
+): Promise<number | undefined> {
+  const inspect = await runner(['docker', 'volume', 'inspect', volume])
+  if (inspect.code !== 0) {
+    if (/no such volume/i.test(inspect.stderr)) return undefined
+    throw new SetupFailure(`cannot inspect the docker volume ${volume}:\n${inspect.stderr || inspect.stdout}`)
+  }
+  // Pulled on its own so its progress is visible; the listing's output is captured.
+  if ((await runner(['docker', 'image', 'inspect', POSTGRES_IMAGE])).code !== 0) {
+    const pull = await runner(['docker', 'pull', POSTGRES_IMAGE], { inherit })
+    if (pull.code !== 0) throw new SetupFailure(`docker pull ${POSTGRES_IMAGE} failed:\n${pull.stderr || pull.stdout}`)
+  }
+  const databases = await listVolumeDatabases(runner, volume, POSTGRES_IMAGE)
+  if (databases.length === 0) return undefined
+  const current = databases.filter(({ directory, major }) => directory === `${major}/docker`)
+  if (current.length === 1 && databases.every((db) => db === current[0] || !db.directory.endsWith('/docker')))
+    return Number(current[0].major)
+  const found = databases.map(({ directory, major }) => `PostgreSQL ${major} in ${directory}`).join(', ')
+  throw new SetupFailure(
+    `the docker volume ${volume} holds ${found}, and Ficus cannot tell which one to start. ` +
+      `Nothing was started or changed. Do not delete the volume; see ${VERSIONS_DOC}`
+  )
+}
+
+/**
+ * Why a container that never became ready cannot open its own data: it runs
+ * another PostgreSQL major version than its volume holds, which leaves it
+ * restarting in a loop. Undefined when that is not the reason.
+ */
+async function versionMismatch(runner: Runner, container: string): Promise<string | undefined> {
+  const info = await inspectContainer(runner, container)
+  const volume = postgresDataMount(info?.Mounts)?.Name
+  const major = info?.Config?.Env?.find((entry) => entry.startsWith('PG_MAJOR='))?.slice('PG_MAJOR='.length)
+  if (!info?.Image || !volume || !major) return undefined
+  const databases = await listVolumeDatabases(runner, volume, info.Image).catch(() => [])
+  if (databases.length === 0 || databases.some((db) => db.major === major)) return undefined
+  return (
+    `it runs PostgreSQL ${major}, but its volume ${volume} holds PostgreSQL ${databases.map((db) => db.major).join(', ')} data. ` +
+    `The data is intact. Remove only the container (docker rm -f ${container}), keep the volume, ` +
+    `and run this command again; see ${VERSIONS_DOC}`
+  )
+}
+
 export interface PostgresContainer {
   /** Container name — the instance's, so two instances never share one. */
   container: string
@@ -141,7 +252,7 @@ export interface PostgresContainer {
   port: number
   /** POSTGRES_DB: the database a first boot (an empty volume) creates. Default DEFAULT_DB_NAME. */
   database?: string
-  /** Image to run. Default POSTGRES_IMAGE; the rename passes the old container's image ID. */
+  /** Image to run. Default: the one matching the volume's data, or POSTGRES_IMAGE for a new volume. */
   image?: string
   /** Mount point of the volume. Default /var/lib/postgresql. */
   dataDir?: string
@@ -163,7 +274,7 @@ export async function ensurePostgresContainer(
     volume,
     port,
     database = DEFAULT_DB_NAME,
-    image = POSTGRES_IMAGE,
+    image,
     dataDir = DEFAULT_DATA_DIR,
     labels = {},
     restart = 'unless-stopped',
@@ -181,7 +292,8 @@ export async function ensurePostgresContainer(
     return 'started'
   }
   // A non-zero inspect means there is no such container (any other docker
-  // failure surfaces from the run below, with docker's own message).
+  // failure surfaces from the calls below, with docker's own message).
+  const runImage = image ?? postgresImage((await volumePostgresMajor(runner, volume, { inherit })) ?? POSTGRES_MAJOR)
   const created = await runner(
     [
       'docker',
@@ -202,7 +314,7 @@ export async function ensurePostgresContainer(
       `127.0.0.1:${port}:5432`,
       '-v',
       `${volume}:${dataDir}`,
-      image,
+      runImage,
     ],
     { inherit }
   )
@@ -249,6 +361,8 @@ export async function waitForPostgres(
     if (streak >= 3) return
     await sleep(interval)
   }
+  const mismatch = await versionMismatch(runner, container)
+  if (mismatch) throw new SetupFailure(`postgres container ${container} cannot start: ${mismatch}`)
   throw new Error(
     `postgres container ${container} did not become ready (${attempts} attempts) — see \`docker logs ${container}\``
   )

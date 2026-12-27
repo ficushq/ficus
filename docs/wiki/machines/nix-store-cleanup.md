@@ -191,6 +191,10 @@ nix-store -q --roots /nix/store/<package>              # who keeps a package
   default. Packages fetched with `nix shell` or `nix run`
   have no root either, which is how Nix itself treats them; they are downloaded
   again on the next use.
+- A file in `/etc` that is a link to a file elsewhere is judged by the name of its
+  target: `/etc/app.conf` linked to `/data/conf/app.conf` does not keep a package
+  it names, while a real file in `/etc` does. This too needs an answer before
+  deleting becomes the default.
 - A home that keeps the only copy of a package it built itself keeps it only
   through such a reference or a Nix result link.
 

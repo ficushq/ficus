@@ -11,7 +11,6 @@ export interface StorageViewTarget {
 }
 
 type Reason = NonNullable<StorageMachine['diagnostics']>['reasons'][number]
-const GROWTH_WINDOW_MS = 24 * 3_600_000
 const key = (machineId: string, subject: string) => `${machineId}\0${subject}`
 
 /**
@@ -30,7 +29,7 @@ async function growthBaselines(machineIds: string[]) {
     db
       .selectDistinctOn([storageUsageSamples.machineId, storageUsageSamples.subject], columns)
       .from(storageUsageSamples)
-      .where(and(scope, lte(storageUsageSamples.measuredAt, new Date(Date.now() - GROWTH_WINDOW_MS))))
+      .where(and(scope, lte(storageUsageSamples.measuredAt, sql`now() - interval '24 hours'`)))
       .orderBy(storageUsageSamples.machineId, storageUsageSamples.subject, desc(storageUsageSamples.measuredAt)),
     db
       .selectDistinctOn([storageUsageSamples.machineId, storageUsageSamples.subject], columns)
