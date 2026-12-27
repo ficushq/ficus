@@ -149,34 +149,44 @@ describe('a command whose box says nothing', () => {
 })
 
 describe('whether a box answers for a running command', () => {
-  /** The command as a tool call of a run, and since when its box gives no answer. */
+  /**
+   * The command as a tool call of a run, and since when its box gives no answer. Each test ends its
+   * command: Core tracks running commands for the whole process, so one left over reaches other files.
+   */
   function call(bash: () => Promise<Response>, cancel?: () => Promise<Response>) {
     const { clock, run } = box({ bash, cancel })
     const tracker = new ToolCallTracker(() => {}, clock.schedule)
     const tool = tracker.wrap({ name: 'squad_bash', execute: async () => void (await run(3500).done) } as never) as any
     void tool.execute('call-1', {})
-    return { clock, noAnswerSince: () => tracker.activity().runningCalls.get('call-1')!.noAnswerSince }
+    const running = () => tracker.activity().runningCalls
+    return { clock, running, noAnswerSince: () => running().get('call-1')!.noAnswerSince }
   }
 
   test('a quiet command whose box sends heartbeats is answered for', async () => {
     const stream = openStream()
-    const { clock, noAnswerSince } = call(async () => stream.response)
+    const { clock, running, noAnswerSince } = call(async () => stream.response)
     await clock.settle()
     // Nothing came yet, not even the heartbeat that opens the stream.
     expect(noAnswerSince()).toBeInstanceOf(Date)
     stream.heartbeat()
     await clock.settle()
     expect(noAnswerSince()).toBeUndefined()
+    stream.send({ exitCode: 0 })
+    stream.close()
+    await clock.settle()
+    expect(running().size).toBe(0)
   })
 
   test('a lost connection counts from its loss, also while Core still waits for the cleanup', async () => {
     const stream = openStream()
-    const { clock, noAnswerSince } = call(async () => stream.response, never)
+    const { clock, running, noAnswerSince } = call(async () => stream.response, never)
     stream.heartbeat()
     await clock.settle()
     expect(noAnswerSince()).toBeUndefined()
     stream.lose()
     await clock.settle()
     expect(noAnswerSince()).toBeInstanceOf(Date)
+    await clock.advance(BASH_CLEANUP_DEADLINE_MS)
+    expect(running().size).toBe(0)
   })
 })
