@@ -3,6 +3,8 @@ import { Hono } from 'hono'
 import { getOpenAIServiceKey } from '../services/integrations/openai-services/settings'
 import { createLogger } from '../lib/infra/logger'
 import { requirePermission } from '../middleware/require-permission'
+import { requestStillAuthorized } from '../middleware/access-checks'
+import { endCallWithAccess, realtimeCallId, refusedCallStatus } from '../services/voice-calls'
 
 const log = createLogger('voice-session')
 
@@ -53,12 +55,22 @@ export const voiceSessionRouter = new Hono().post('/', requirePermission('ai:voi
     if (!realtimeResponse.ok) {
       const errorText = await realtimeResponse.text()
       log.error('Realtime API error:', realtimeResponse.status, errorText)
+      // OpenAI refusing the instance's key says nothing about this person: 401 and 403 are Core's own answers.
+      const { status } = realtimeResponse
       return new Response(errorText, {
-        status: realtimeResponse.status,
+        status: status === 401 || status === 403 ? 502 : status,
         headers: {
           'Content-Type': realtimeResponse.headers.get('content-type') ?? 'text/plain; charset=utf-8',
         },
       })
+    }
+
+    const callId = realtimeCallId(realtimeResponse.headers.get('location'))
+    const auth = c.get('authContext')
+    if (!callId) log.warn('OpenAI answered a voice call without its id; it cannot be ended from here')
+    else if (auth) {
+      const refused = await endCallWithAccess(auth, callId, requestStillAuthorized(c))
+      if (refused) return c.json({ error: refused.reason }, refusedCallStatus(refused))
     }
 
     return new Response(await realtimeResponse.text(), {

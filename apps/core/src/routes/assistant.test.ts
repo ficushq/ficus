@@ -2482,10 +2482,6 @@ const reviewBrief = {
 }
 async function reviewFixture() {
   const f = await fixture()
-  // The test database is built by a schema push, which leaves partial indexes out.
-  await db.execute(
-    sql`CREATE UNIQUE INDEX IF NOT EXISTS "uq_assistant_conversations_owner_review" ON "assistant_conversations" ("owner_user_id","review_wait_id") WHERE "review_wait_id" IS NOT NULL`
-  )
   const role = await createTestRole({ prefix, permissions: ['workstreams:read'] })
   const squad = await Squad.create({ name: `${prefix}-squad-${randomUUID().slice(0, 8)}`, purpose: 'test' })
   squadIds.push(squad.id)

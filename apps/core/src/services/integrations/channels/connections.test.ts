@@ -359,7 +359,11 @@ test('falls back to the manual connection when the managed one is disabled or un
 
   // Unauthenticated (rejected) managed connection: manual still wins. `create()`
   // already runs validation, so the row lands `invalid`/disabled without enabling it.
-  await createManagedSlackConnection(connections.plugins, { accessToken: 'xoxb-managed-bad', enable: false })
+  await createManagedSlackConnection(connections.plugins, {
+    accessToken: 'xoxb-managed-bad',
+    displayName: 'Acme (managed) — rejected',
+    enable: false,
+  })
   await connections.refresh()
   expect(connections.get('slack')).toMatchObject({ authority: 'local', credential: { botToken: 'xoxb-good' } })
 })

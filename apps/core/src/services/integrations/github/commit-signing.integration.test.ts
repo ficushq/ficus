@@ -49,7 +49,7 @@ async function account(login: string, userId: number, options: { signing?: boole
     id,
     providerKey: 'github',
     adapterVersion: 1,
-    displayName: `github-${login}`,
+    displayName: `github-${login}-${id}`,
     configuration: { version: 1, userId, login },
     credentialRef,
     enabled: true,

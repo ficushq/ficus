@@ -76,10 +76,10 @@ describe('WebSocketProvider liveness trail', () => {
     await dom.cleanup()
   })
 
-  async function mountOpenSocket() {
+  async function mountOpenSocket(onAccessEnded?: (reason: string) => void) {
     await act(async () => {
       root.render(
-        <WebSocketProvider getUrl={async () => 'ws://test/ws'}>
+        <WebSocketProvider getUrl={async () => 'ws://test/ws'} onAccessEnded={onAccessEnded}>
           <span />
         </WebSocketProvider>
       )
@@ -112,6 +112,15 @@ describe('WebSocketProvider liveness trail', () => {
         }),
       ],
     ])
+  })
+
+  test('passes on why the server ended the session, and not other closes', async () => {
+    const reasons: string[] = []
+    const socket = await mountOpenSocket((reason) => reasons.push(reason))
+    await act(async () => socket.serverClose(4401, 'Your session ended. Sign in again.'))
+    expect(reasons).toEqual(['Your session ended. Sign in again.'])
+    await act(async () => socket.serverClose(1012, 'Ficus is restarting'))
+    expect(reasons).toHaveLength(1)
   })
 
   test('the disconnect line says how long the socket lived, how quiet it had been and when it retries', async () => {

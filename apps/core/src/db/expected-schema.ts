@@ -11,12 +11,8 @@ import * as schema from './schema'
  * self-updating: a table or column added to `schema.ts` is automatically part
  * of what the test DB must contain, with nothing to remember to update here.
  *
- * COLUMNS, deliberately — not indexes or constraints. Columns are what the
- * tests depend on, they are what a silently-skipped push leaves missing, and
- * they are the one thing push applies faithfully: a push-built and a
- * migration-built database have zero column differences. Their INDEXES differ
- * by 51, because push silently skips most partial and expression indexes, so
- * checking those here would fail on a perfectly healthy push-built database.
+ * Indexes and constraints have their own lists. `test-schema-parity.test.ts`
+ * compares their definitions with those of a database built from the migrations.
  */
 export function expectedTableColumns(source: Record<string, unknown> = schema): Map<string, Set<string>> {
   const expected = new Map<string, Set<string>>()
@@ -28,6 +24,16 @@ export function expectedTableColumns(source: Record<string, unknown> = schema): 
     expected.set(config.name, new Set(config.columns.map((column) => column.name)))
   }
   return expected
+}
+
+/** The name of every index `schema.ts` declares, as Postgres stores it. */
+export function expectedIndexNames(source: Record<string, unknown> = schema): string[] {
+  return Object.values(source)
+    .filter((value) => is(value, PgTable))
+    .map((table) => getTableConfig(table))
+    .filter((config) => !config.schema || config.schema === 'public')
+    .flatMap((config) => config.indexes.flatMap((index) => index.config.name?.slice(0, 63) ?? []))
+    .sort()
 }
 
 export type ExpectedCheckConstraint = { table: string; expression: string }

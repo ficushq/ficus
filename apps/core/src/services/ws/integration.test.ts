@@ -8,7 +8,7 @@ import { createWsTicket, consumeWsTicket } from '../auth/ws-ticket'
 import { resolveTokenContext } from '../auth/resolve-token'
 import { app } from '../../index'
 import { websocket } from '@hono/bun'
-import { withDeviceRevocation } from './device-revocation'
+import { withConnectionAccess } from './connection-access'
 import { db } from '../../db'
 import { agents, users } from '../../db/schema'
 import { eq } from 'drizzle-orm'
@@ -95,7 +95,7 @@ describe('WebSocket Integration', () => {
       const closeSession = mock(() => {})
       const delegate = { onOpen() {}, onMessage() {}, onClose() {}, onError() {} }
       const makeSocket = async (deviceTokenId: string | null, close: () => void) => {
-        const handlers = withDeviceRevocation(
+        const handlers = withConnectionAccess(
           { identity: { type: 'user', userId: user.id }, deviceTokenId },
           delegate as any
         )
@@ -110,8 +110,8 @@ describe('WebSocket Integration', () => {
 
       await revokeDeviceToken(user.id, deviceA.id)
 
-      expect(closeA1).toHaveBeenCalledWith(4401, 'Authentication revoked')
-      expect(closeA2).toHaveBeenCalledWith(4401, 'Authentication revoked')
+      expect(closeA1).toHaveBeenCalledWith(4401, 'This device is no longer paired. Pair it again.')
+      expect(closeA2).toHaveBeenCalledWith(4401, 'This device is no longer paired. Pair it again.')
       expect(closeB).not.toHaveBeenCalled()
       expect(closeSession).not.toHaveBeenCalled()
       expect(await resolveTokenContext(deviceA.token)).toBeNull()

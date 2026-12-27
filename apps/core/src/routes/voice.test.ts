@@ -7,6 +7,8 @@ import { voiceRouter } from './voice'
 import { identityMiddleware } from '../middleware'
 import { authHeaders, cleanupTestRbac, createTestAdmin, createTestUser, type TestUser } from '../test-utils'
 import { resetSecretStore } from '../services/secrets'
+import { assignRole, createTestRole } from '../test-utils/rbac'
+import { usersRouter } from './users'
 
 function buildApp() {
   const app = new Hono()
@@ -130,6 +132,58 @@ test('realtime can be disabled without disabling transcription, and sessions are
     if (previous === undefined) await store.delete('ASSISTANT_REALTIME_ENABLED')
     else await store.set('ASSISTANT_REALTIME_ENABLED', previous)
   }
+})
+
+describe('POST /api/voice-session when the call cannot go ahead', () => {
+  const realFetch = globalThis.fetch
+  afterEach(() => {
+    globalThis.fetch = realFetch
+  })
+
+  /** Starts a call; `create` stands in for OpenAI creating it. Returns the answer and the calls hung up. */
+  async function startCall(token: string, create: () => Response | Promise<Response>) {
+    setOpenAIKey('sk-test-voice-call')
+    const hungUp: string[] = []
+    globalThis.fetch = (async (url: string) => {
+      if (!String(url).endsWith('/hangup')) return create()
+      hungUp.push(String(url))
+      return new Response(null, { status: 200 })
+    }) as unknown as typeof fetch
+    const app = new Hono().use('*', identityMiddleware)
+    app.route('/api/voice-session', voiceSessionRouter)
+    const body = new FormData()
+    body.set('sdp', 'v=0')
+    const response = await app.request('/api/voice-session', { method: 'POST', headers: authHeaders(token), body })
+    return { response, hungUp }
+  }
+
+  test('answers 403 and hangs up when the role is removed while OpenAI creates the call', async () => {
+    const user = await createTestUser({ prefix })
+    const role = await createTestRole({ prefix, permissions: ['ai:voice'] })
+    const assignmentId = await assignRole({ userId: user.id, roleId: role.id, scope: 'system' })
+    const { response, hungUp } = await startCall(user.token, async () => {
+      const users = new Hono().use('*', identityMiddleware)
+      users.route('/api/users', usersRouter)
+      const path = `/api/users/${user.id}/roles/${assignmentId}`
+      expect((await users.request(path, { method: 'DELETE', headers: authHeaders(admin.token) })).status).toBe(204)
+      return new Response('v=0', { headers: { Location: '/v1/realtime/calls/rtc_1' } })
+    })
+    expect(response.status).toBe(403)
+    expect(await response.json()).toEqual({ error: 'You no longer have access to this.' })
+    expect(hungUp).toEqual(['https://api.openai.com/v1/realtime/calls/rtc_1/hangup'])
+  })
+
+  test('OpenAI refusing the key is not the person losing access', async () => {
+    for (const [upstream, answered] of [
+      [401, 502],
+      [403, 502],
+      [429, 429],
+    ] as const) {
+      const { response } = await startCall(admin.token, () => new Response('refused', { status: upstream }))
+      expect(response.status).toBe(answered)
+      expect(await response.text()).toBe('refused')
+    }
+  })
 })
 
 test('disabled dictation rejects uploads before reading audio or calling the provider, independently of realtime', async () => {

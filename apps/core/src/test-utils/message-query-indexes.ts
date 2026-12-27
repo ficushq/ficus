@@ -1,19 +1,6 @@
-import { sql } from 'drizzle-orm'
 import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { join } from 'path'
-import { db } from '../db'
 import { MONOREPO_ROOT } from '../lib/paths'
-
-/** Schema push omits indexes; plan tests need the actual generated production DDL. */
-export async function ensureMessageQueryIndex(name: string) {
-  return ensureQueryIndex(name)
-}
-
-export async function ensureQueryIndex(name: string) {
-  const [existing] = await db.execute(sql`SELECT to_regclass(${name}) AS index`)
-  if (existing.index) return
-  await db.execute(sql.raw(generatedIndexStatement(name)))
-}
 
 /**
  * The newest generated migration's CREATE INDEX statement for `name`, so a test builds the index

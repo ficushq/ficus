@@ -2206,6 +2206,13 @@
       "when": 1798343916100,
       "tag": "0314_old_shooting_star",
       "breakpoints": true
+    },
+    {
+      "idx": 315,
+      "version": "7",
+      "when": 1798354256894,
+      "tag": "0315_high_bucky",
+      "breakpoints": true
     }
   ]
 }

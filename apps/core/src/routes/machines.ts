@@ -1,7 +1,7 @@
 import { publicErrorMessage } from '../db/errors'
 import { and, eq, sql } from 'drizzle-orm'
 import { db, instanceMaintenanceState } from '../db'
-import { withDeviceStreamRevocation } from '../services/streaming/device-revocation'
+import { withStreamAccess } from '../services/streaming/connection-access'
 import { randomUUID } from 'crypto'
 import { zValidator } from '../lib/zod-validator'
 import { Hono } from 'hono'
@@ -653,7 +653,7 @@ export function createMachinesRouter(
       c.header('X-Accel-Buffering', 'no')
       c.header('Cache-Control', 'no-cache, no-transform')
       return streamSSE(c, async (stream) =>
-        withDeviceStreamRevocation(c.get('authContext'), stream, async (signal) => {
+        withStreamAccess(c, stream, async (signal) => {
           const queue: Array<{ event: string; data: string }> = []
           let done = false
           const run = (async () => {

@@ -1,5 +1,6 @@
 import { authFetch } from '../api/client'
 import { appBasePath } from '../lib/basePath'
+import { VoiceSessionError } from './voiceConnectionErrors'
 
 // --- Types ---
 
@@ -342,7 +343,7 @@ export class RealtimeTransport {
     if (!response.ok) {
       const detail = await response.text()
       this.disconnect()
-      throw new Error(`Voice session failed: ${detail}`)
+      throw new VoiceSessionError(response.status, detail)
     }
 
     const answerSdp = await response.text()

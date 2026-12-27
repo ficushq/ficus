@@ -14,7 +14,6 @@ import { backfillInferenceUsage } from './backfill'
 import { spendSummary } from './query'
 import { pruneInferenceUsage } from './retention'
 import { PRUNED_BEFORE_KEY } from './watermark'
-import { ensureInferenceUsageDedupeIndex } from './test-indexes'
 
 const typeId = `ledger-backfill-${crypto.randomUUID().slice(0, 8)}`
 const cutoff = new Date('2026-09-01T00:00:00Z')
@@ -56,7 +55,6 @@ const snapshot = (
 })
 
 beforeAll(async () => {
-  await ensureInferenceUsageDedupeIndex()
   await db
     .insert(agentTypes)
     .values({ id: typeId, name: 'Backfill', model: 'anthropic:claude-sonnet-4-5', systemPrompt: 'x' })

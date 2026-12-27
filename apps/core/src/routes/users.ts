@@ -28,6 +28,8 @@ import {
   VERIFICATION_RATE_LIMIT,
 } from '../services/auth/email'
 import { createLogger } from '../lib/infra/logger'
+import { announceEnded } from '../services/auth/access-events'
+import { endSessions } from '../services/auth/sessions'
 import { systemAdminUserIds } from '../services/auth/admin-users'
 import { getSeatPricingConfig, summarizeSeatPricing } from '../services/platform/seat-pricing'
 import { notifyOnboardingChanged } from '../services/onboarding/events'
@@ -470,9 +472,11 @@ usersRouter.delete('/:id', requirePermission('users:delete'), async (c) => {
   // Capture the registry before FK cascade, but send nothing until authorization commits.
   const liveTokens = await listLiveActivityTokens([userId])
   await withGitHubTrustMutation(c.get('identity'), user.id, (tx) => user.delete(tx))
-  await endLiveActivitiesForUser(userId, { listTokens: async () => liveTokens })
+  // First, before anything that can wait on the network: their connections close now.
+  void announceEnded('user', [user.id])
   wsManager.invalidateAccessCache()
   invalidatePermissionCache()
+  await endLiveActivitiesForUser(userId, { listTokens: async () => liveTokens })
   // Deletion is the inverse of the create path above — it can flip the
   // invite_users onboarding signal back to 'todo' (e.g. deleting down to a
   // single remaining user), so it needs the same notify.
@@ -494,6 +498,7 @@ usersRouter.patch('/:id/disable', requirePermission('users:update'), async (c) =
   }
 
   await withGitHubTrustMutation(c.get('identity'), user.id, (tx) => user.disable(tx))
+  void announceEnded('user', [user.id])
   wsManager.invalidateAccessCache()
   invalidatePermissionCache()
   eventEmitter.emit('liveActivity.interestChanged', { userId: user.id })
@@ -717,6 +722,6 @@ usersRouter.delete('/:id/sessions/:sessionId', requirePermission('users:update')
   const userId = c.req.param('id')
   const sessionId = c.req.param('sessionId')
 
-  await db.delete(sessions).where(and(eq(sessions.id, sessionId), eq(sessions.userId, userId)))
+  await endSessions(and(eq(sessions.id, sessionId), eq(sessions.userId, userId))!)
   return c.body(null, 204)
 })

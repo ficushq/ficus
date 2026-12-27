@@ -1,7 +1,13 @@
 import { describe, expect, test } from 'bun:test'
 import { sql } from 'drizzle-orm'
-import { check, integer, pgSchema, pgTable, text } from 'drizzle-orm/pg-core'
-import { expectedCheckConstraints, expectedTableColumns, findSchemaDrift, parseColumnRows } from './expected-schema'
+import { check, index, integer, pgSchema, pgTable, text } from 'drizzle-orm/pg-core'
+import {
+  expectedCheckConstraints,
+  expectedIndexNames,
+  expectedTableColumns,
+  findSchemaDrift,
+  parseColumnRows,
+} from './expected-schema'
 
 describe('expectedTableColumns', () => {
   test('derives tables and their snake_case column names from schema.ts', () => {
@@ -78,6 +84,15 @@ describe('expectedCheckConstraints', () => {
     ])
     expect(() => expectedCheckConstraints({ table })).toThrow(/truncat/i)
   })
+})
+
+test('expectedIndexNames lists the declared indexes of the public schema, partial and expression ones included', () => {
+  const names = expectedIndexNames()
+  expect(names).toContain('idx_messages_agent_visible')
+  expect(names).toContain('idx_messages_agent_stream_group_pattern')
+  expect(names.length).toBeGreaterThan(200)
+  const other = pgSchema('other').table('elsewhere', { n: integer('n') }, (t) => [index('elsewhere_n').on(t.n)])
+  expect(expectedIndexNames({ other, notATable: 'string' })).toEqual([])
 })
 
 describe('findSchemaDrift', () => {

@@ -15,6 +15,7 @@ import {
   type PlatformMaintenanceCompatibilityDecision,
 } from './platform-maintenance-compatibility'
 
+import { announceEnded } from './access-events'
 import { SYSTEM_TOKEN_PREFIX } from './token-prefixes'
 
 export { SYSTEM_TOKEN_PREFIX }
@@ -311,8 +312,10 @@ export async function revokeSystemToken(id: string): Promise<boolean> {
     .update(systemTokens)
     .set({ revokedAt: new Date() })
     .where(and(eq(systemTokens.id, id), isNull(systemTokens.revokedAt)))
-    .returning()
-  return !!row
+    .returning({ id: systemTokens.id })
+  if (!row) return false
+  void announceEnded('system-token', [row.id])
+  return true
 }
 
 /** Resolve a raw token to its stable identity and scopes (or null if unknown/revoked). Touches lastUsedAt. */

@@ -15,6 +15,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Terminal as XTerm } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { SearchAddon } from '@xterm/addon-search'
+import { isAccessClose } from '@ficus/shared'
 import { getStoredToken, getWsUrl } from '../../api/client'
 import { fetchWsTicket } from '../../api/auth'
 import { buildSandboxLogsPath } from './sandboxLogsUrl'
@@ -101,7 +102,9 @@ export function SandboxLogs({ squadId }: Props) {
       if (epochRef.current === myEpoch) setStatus('error')
     }
     ws.onclose = (e) => {
-      if (epochRef.current === myEpoch) setStatus(e.code === 1000 ? 'closed' : 'error')
+      if (epochRef.current !== myEpoch) return
+      if (isAccessClose(e.code)) term.write(`\r\n\x1b[31m[${e.reason}]\x1b[0m\r\n`)
+      setStatus(e.code === 1000 ? 'closed' : 'error')
     }
   }
 

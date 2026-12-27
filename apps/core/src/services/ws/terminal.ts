@@ -114,8 +114,10 @@ export async function prepareTerminalSandbox(
 export function createTerminalWebSocketHandlers(
   sandboxId: string,
   sessionId: string | null,
-  actor = 'unknown'
+  actor = 'unknown',
+  deps: TerminalSandboxDeps = defaultTerminalSandboxDeps
 ): WSEvents<ServerWebSocket> {
+  let closed = false
   return {
     async onOpen(_event, ws) {
       if (!ws.raw) return
@@ -125,7 +127,7 @@ export function createTerminalWebSocketHandlers(
         // Always try to ensure sandbox (handles deleted containers, restarts, etc.)
         let prepared: TerminalSandboxPreparation
         try {
-          prepared = await prepareTerminalSandbox(sandboxId)
+          prepared = await prepareTerminalSandbox(sandboxId, deps)
         } catch (error) {
           const provisioningClose = getProvisioningWebSocketClose(error)
           if (provisioningClose) {
@@ -136,6 +138,8 @@ export function createTerminalWebSocketHandlers(
           ws.raw.close(4004, 'Failed to create sandbox')
           return
         }
+        // Closed, or access ended, while the sandbox started: open no shell for it.
+        if (closed) return
         if (!prepared.ok) {
           ws.raw.close(prepared.code, prepared.reason)
           return
@@ -160,6 +164,9 @@ export function createTerminalWebSocketHandlers(
         log.info(
           `Terminal session ${session.sessionId} ${sessionId ? 'resumed' : 'opened'} in ${sandboxId} by ${actor}`
         )
+
+        // The same while the shell started. It has no client, so it ends like any detached one.
+        if (closed) return
 
         // Track the session for this WebSocket
         wsSessionMap.set(ws.raw, session.sessionId)
@@ -206,6 +213,7 @@ export function createTerminalWebSocketHandlers(
     },
 
     onClose(_event, ws) {
+      closed = true
       if (!ws.raw) return
       const sessionId = wsSessionMap.get(ws.raw)
       if (sessionId) {

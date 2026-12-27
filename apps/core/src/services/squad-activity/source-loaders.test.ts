@@ -1,4 +1,3 @@
-import { ensureMessageQueryIndex } from '../../test-utils/message-query-indexes'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { eq, sql, type SQL } from 'drizzle-orm'
 import { db } from '../../db'
@@ -181,7 +180,6 @@ describe('sparse chat execution lookup', () => {
         '2026-01-01'::timestamp + n * interval '1 second'
       FROM generate_series(1, 12000) n`)
     await db.execute(sql`ANALYZE messages`)
-    await ensureMessageQueryIndex('idx_messages_agent_execution')
     const queries: SQL[] = []
     const snapshot = await loadChatSnapshot(
       {

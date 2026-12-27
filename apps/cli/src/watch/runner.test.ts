@@ -14,6 +14,7 @@ interface Harness {
   results: WatchResult[]
   warnings: string[]
   hint: () => void
+  end: (reason: string) => void
   socketClosed: () => boolean
   queue: Array<Snapshot | Error>
 }
@@ -22,6 +23,7 @@ function harness(over: Partial<RunnerDeps> = {}, queue: Array<Snapshot | Error> 
   const results: WatchResult[] = []
   const warnings: string[] = []
   let onHint: () => void = () => {}
+  let onEnded: (reason: string) => void = () => {}
   let closed = false
   const deps: RunnerDeps = {
     fetchSnapshot: async () => {
@@ -30,8 +32,9 @@ function harness(over: Partial<RunnerDeps> = {}, queue: Array<Snapshot | Error> 
       if (next instanceof Error) throw next
       return next
     },
-    openSocket: (hint) => {
+    openSocket: (hint, _onError, ended) => {
       onHint = hint
+      onEnded = ended
       return { close: () => (closed = true) }
     },
     emit: (r) => results.push(r),
@@ -42,7 +45,15 @@ function harness(over: Partial<RunnerDeps> = {}, queue: Array<Snapshot | Error> 
     debounceMs: 0,
     ...over,
   }
-  return { deps, results, warnings, hint: () => onHint(), socketClosed: () => closed, queue }
+  return {
+    deps,
+    results,
+    warnings,
+    hint: () => onHint(),
+    end: (reason) => onEnded(reason),
+    socketClosed: () => closed,
+    queue,
+  }
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 5))
@@ -108,6 +119,15 @@ describe('runWatch --once', () => {
     await done
     expect(h.results[0].events).toEqual([expect.objectContaining({ kind: 'health.degraded', error: 'gh timed out' })])
     expect(decodeCursor(h.results[0].cursor)).toEqual(empty())
+  })
+
+  it('stops with the reason when the server ends the access behind the token', async () => {
+    const h = harness({ follow: true }, [empty()])
+    const done = runWatch(h.deps)
+    await tick()
+    h.end('This access token was revoked or has expired.')
+    await expect(done).rejects.toThrow('This access token was revoked or has expired.')
+    expect(h.socketClosed()).toBe(true)
   })
 
   it('fails fast when the baseline itself cannot be fetched', async () => {

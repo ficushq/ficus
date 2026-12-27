@@ -53,7 +53,6 @@ describe('maintenance online migration lineage', () => {
           expect(result[0]!.indexdef).toContain("status = 'waiting-maintenance'")
         }
       } finally {
-        await connection.unsafe(`DROP INDEX IF EXISTS "${indexName}"`)
         await connection.unsafe(`DROP SCHEMA IF EXISTS "${ledgerSchema}" CASCADE`)
         connection.release()
         await client.end()

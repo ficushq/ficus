@@ -5,6 +5,7 @@ import { hasAnyPermission, hasAnySlotCleanupPermission, hasPermission } from '..
 import type { Identity } from '../services/rbac'
 import { Squad } from '../entities/Squad'
 import { AmbiguousPrefixError } from '../db/prefix-match'
+import { rememberAccessCheck } from './access-checks'
 
 /**
  * The full squad id behind a route param, which may be a short id prefix (`Squad.find` accepts the
@@ -67,8 +68,10 @@ async function guardSquadScope(
   const squadId = await resolveSquadParam(squadIdParam)
   // Stash for the handler, which would otherwise repeat the lookup.
   if (squadId) c.set('squadId', squadId)
-  if (!(await check(identity, squadId ?? undefined))) return c.json({ error: 'Forbidden' }, 403)
+  const allowed = () => check(identity, squadId ?? undefined)
+  if (!(await allowed())) return c.json({ error: 'Forbidden' }, 403)
   if (!squadId) return c.json({ error: 'Squad not found' }, 404)
+  rememberAccessCheck(c, allowed)
   return undefined
 }
 
@@ -83,6 +86,7 @@ export function requireAnyPermission(...permissions: string[]) {
     c.set('authzChecked', true)
     for (const permission of permissions) {
       if (await hasPermission(identity, permission)) {
+        rememberAccessCheck(c, () => hasAnyPermission(identity, permissions))
         return next()
       }
     }

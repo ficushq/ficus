@@ -48,7 +48,8 @@ export interface WatchCommandDeps {
 
 export function registerWatchCommands(program: Command, deps: WatchCommandDeps = {}) {
   const print = deps.print ?? ((line: string) => console.log(line))
-  const openSocket = deps.openSocket ?? ((onHint, onError) => openAttentionSocket({ onHint, onError }))
+  const openSocket =
+    deps.openSocket ?? ((onHint, onError, onEnded) => openAttentionSocket({ onHint, onError, onEnded }))
 
   // ficus watch [-q <squadId>] [--cursor <c>] [--follow] [--poll <s>] [--timeout <s>]
   program

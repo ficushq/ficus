@@ -596,7 +596,7 @@ describe('binding a delivery pull request when it is observed', () => {
     try {
       await db
         .insert(integrationConnectionAssignments)
-        .values({ squadId, providerKey: 'github', connectionId: connection!.id })
+        .values({ squadId, providerKey: 'github', connectionId: connection!.id, isDefault: false })
       await publish(opened(pull(116, { head: 'work/cross' })), {
         kind: 'connection',
         connectionId: connection!.id,

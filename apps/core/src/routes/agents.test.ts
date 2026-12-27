@@ -7,7 +7,7 @@ maintenanceAfterAll(() => releaseMaintenanceIsolation?.())
 
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, spyOn } from 'bun:test'
 import { createHash } from 'crypto'
-import { and, eq, gte, inArray, sql } from 'drizzle-orm'
+import { and, eq, gte, inArray } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { setDatabaseQueryObserverForTest, withDedicatedDbTransaction } from '../db'
 import { createLocalDeployment, getLocalDeployment } from '../services/deploy/local-deployment-service'
@@ -59,7 +59,7 @@ import {
   assignRole,
   type TestUser,
 } from '../test-utils'
-import { deviceConnectionRegistry } from '../services/auth/device-connection-registry'
+import { connectionRegistry } from '../services/auth/connection-registry'
 import { createDeviceToken, revokeDeviceToken } from '../services/auth/device-tokens'
 import { proxyWorkerSSE, type ProxyWorkerSSE } from '../services/streaming/sse-proxy'
 import { createControlledWorkerSSE } from '../services/streaming/controlled-worker-sse.test-helper'
@@ -171,8 +171,8 @@ describe('GET /api/agents/:id/stream device revocation', () => {
       expect(owned.signal).toBeInstanceOf(AbortSignal)
       expect(control.signal).toBeInstanceOf(AbortSignal)
       expect(owned.signal).not.toBe(control.signal)
-      expect(deviceConnectionRegistry.connectionCount(ownedDevice.id)).toBe(1)
-      expect(deviceConnectionRegistry.connectionCount(controlDevice.id)).toBe(1)
+      expect(connectionRegistry.connectionCount('device', ownedDevice.id)).toBe(1)
+      expect(connectionRegistry.connectionCount('device', controlDevice.id)).toBe(1)
 
       const rows = await db
         .select({ id: deviceTokens.id, userId: deviceTokens.userId, revokedAt: deviceTokens.revokedAt })
@@ -194,8 +194,8 @@ describe('GET /api/agents/:id/stream device revocation', () => {
       expect(revoked.revokedAt).toBeInstanceOf(Date)
       expect(owned.signal!.aborted).toBe(true)
       expect(control.signal!.aborted).toBe(false)
-      expect(deviceConnectionRegistry.connectionCount(ownedDevice.id)).toBe(0)
-      expect(deviceConnectionRegistry.connectionCount(controlDevice.id)).toBe(1)
+      expect(connectionRegistry.connectionCount('device', ownedDevice.id)).toBe(0)
+      expect(connectionRegistry.connectionCount('device', controlDevice.id)).toBe(1)
       expect(await promiseSettled(owned.cancelSettled)).toBe(false)
       expect(await promiseSettled(proxyRuns.get(ownedPath)!)).toBe(false)
 
@@ -339,8 +339,6 @@ describe('agent scopes endpoints', () => {
   })
 
   it('maps the real unique-insert race to a safe 409 after both scope prechecks pass', async () => {
-    // push omits some indexes; mirror the existing generated migration's unique fence.
-    await db.execute(sql`CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_scope ON agent_extra_scopes (agent_id, permission)`)
     let unlock!: () => void
     const unlocked = new Promise<void>((resolve) => {
       unlock = resolve

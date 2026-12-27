@@ -16,6 +16,7 @@ import { createLogger, type ScopedLogger } from '../../lib/infra/logger'
 import { ReadGeneration } from '../../lib/infra/read-generation'
 import { getAccessibleSquadIds, hasPermission } from '../rbac'
 import { invalidatePermissionCache } from '../rbac/permissions'
+import { announceAccessChange } from '../auth/access-events'
 import { assistantInboxOwner } from '../assistant-inbox'
 import type { ClientMessage, ServerMessage } from './types'
 import { isValidTopic } from './types'
@@ -39,6 +40,15 @@ import {
   resolveSquadActivityAccess,
 } from '../squad-activity/access'
 
+/**
+ * One Activity subscription of a client, or its request while that is pending. The object itself tells
+ * it from a later subscription to the same topic.
+ */
+interface ActivityGeneration {
+  /** Raised when access may have changed: a lookup that started before asks again. */
+  accessEpoch: number
+}
+
 interface Client {
   id: string
   ws: ServerWebSocket<unknown>
@@ -47,8 +57,7 @@ interface Client {
   openedAt: number
   subscriptions: Set<string>
   activityAccessSignatures: Map<string, string>
-  activityTopicGenerations: Map<string, symbol>
-  activityAccessEpoch: symbol
+  activityTopicGenerations: Map<string, ActivityGeneration>
   accessCache?: { value: string[] | 'all'; expires: number }
   /** When this connection last said it was typing, per farm chat room (to keep it to one every few seconds). */
   typingAt?: Map<string, number>
@@ -64,7 +73,8 @@ interface Client {
   agentChatTypingChain?: Promise<void>
 }
 
-const ACCESS_CACHE_TTL_MS = 60_000
+/** As long as the periodic check of open connections (connection-registry.ts), which clears it anyway. */
+const ACCESS_CACHE_TTL_MS = 30_000
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const MAX_PENDING_ACTIVITY_SUBSCRIPTIONS = 64
 /** Typing pings from one connection for one room are passed on at most this often. */
@@ -151,7 +161,6 @@ export class WebSocketManager {
       subscriptions: new Set(),
       activityAccessSignatures: new Map(),
       activityTopicGenerations: new Map(),
-      activityAccessEpoch: Symbol(),
     })
     this.log.info('Socket opened', { clientId: id, identity: describeIdentity(identity), open: this.clients.size })
     return id
@@ -274,12 +283,12 @@ export class WebSocketManager {
         this.send(client.ws, { type: 'error', message: 'Too many pending Activity subscriptions' })
         return
       }
-      const generation = Symbol()
+      const generation: ActivityGeneration = { accessEpoch: 0 }
       client.activityTopicGenerations.set(topic, generation)
-      let epoch: symbol
+      let epoch: number
       let access: SquadActivityAccess | null
       do {
-        epoch = client.activityAccessEpoch
+        epoch = generation.accessEpoch
         try {
           access = await this.resolveActivityAccess(client.identity, squadId)
         } catch (error) {
@@ -288,7 +297,7 @@ export class WebSocketManager {
         }
         if (!this.isCurrentActivityGeneration(client, topic, generation)) return
         // Access changed during the lookup: ask again, so the page still gets an answer.
-      } while (client.activityAccessEpoch !== epoch)
+      } while (generation.accessEpoch !== epoch)
       if (!access) {
         client.activityTopicGenerations.delete(topic)
         this.send(client.ws, { type: 'error', code: 'FORBIDDEN_TOPIC', topic, message: 'Forbidden topic' })
@@ -340,7 +349,7 @@ export class WebSocketManager {
   }
 
   /** Whether the client's subscription (or its pending request) is still the one `generation` stands for. */
-  private isCurrentActivityGeneration(client: Client, topic: string, generation: symbol): boolean {
+  private isCurrentActivityGeneration(client: Client, topic: string, generation: ActivityGeneration): boolean {
     return this.clients.get(client.id) === client && client.activityTopicGenerations.get(topic) === generation
   }
 
@@ -466,33 +475,27 @@ export class WebSocketManager {
     )
   }
 
-  async revalidateActivitySubscriptions(squadId?: string): Promise<void> {
-    const targetedTopic = squadId ? `squadActivity:${squadId}` : null
-    for (const client of this.clients.values()) {
-      if (targetedTopic) {
-        if (client.subscriptions.has(targetedTopic)) client.activityTopicGenerations.set(targetedTopic, Symbol())
-        else client.activityTopicGenerations.delete(targetedTopic)
-      } else {
-        // Lookups still running, for a subscription or an event, notice the new epoch and ask again.
-        client.activityAccessEpoch = Symbol()
-      }
-    }
+  /**
+   * Checks Activity access again after a change that may affect it: in one squad or in all of them, for
+   * every client or only those with one type of identity. A lookup already running, for a pending
+   * subscription or a row being delivered, asks again and acts on the new answer.
+   */
+  async revalidateActivitySubscriptions(squadId?: string, identityType?: Identity['type']): Promise<void> {
+    const clients = [...this.clients.values()].filter(
+      (client) => !identityType || client.identity.type === identityType
+    )
     await Promise.all(
-      [...this.clients.values()].flatMap((client) =>
-        [...client.subscriptions]
-          .filter((topic) => topic.startsWith('squadActivity:') && (!squadId || topic === `squadActivity:${squadId}`))
-          .map(async (topic) => {
+      clients.flatMap((client) =>
+        [...client.activityTopicGenerations]
+          .filter(([topic]) => !squadId || topic === `squadActivity:${squadId}`)
+          .map(async ([topic, generation]) => {
+            const epoch = ++generation.accessEpoch
+            // A pending request answers for itself.
+            if (!client.subscriptions.has(topic)) return
             const subscribedSquadId = topic.slice('squadActivity:'.length)
-            const generation = client.activityTopicGenerations.get(topic)!
-            const epoch = client.activityAccessEpoch
             const access = await this.resolveActivityAccess(client.identity, subscribedSquadId)
             // A newer revalidation answers for this one.
-            if (
-              !this.isCurrentActivityGeneration(client, topic, generation) ||
-              client.activityAccessEpoch !== epoch ||
-              !client.subscriptions.has(topic)
-            )
-              return
+            if (!this.isCurrentActivityGeneration(client, topic, generation) || generation.accessEpoch !== epoch) return
             const previous = client.activityAccessSignatures.get(topic)
             if (!access) {
               client.subscriptions.delete(topic)
@@ -518,7 +521,7 @@ export class WebSocketManager {
     const topic = `squadActivity:${squadId}` as Topic
     for (const client of this.clients.values())
       if (this.isActiveSubscriber(client, topic)) {
-        client.activityTopicGenerations.set(topic, Symbol())
+        client.activityTopicGenerations.set(topic, { accessEpoch: 0 })
         this.send(client.ws, {
           type: 'event',
           topic,
@@ -548,11 +551,11 @@ export class WebSocketManager {
       [...this.clients.values()].map(async (client) => {
         if (!this.isActiveSubscriber(client, topic)) return
         const generation = client.activityTopicGenerations.get(topic)!
-        let epoch: symbol
+        let epoch: number
         let access: SquadActivityAccess | null
         let facts: ActivityRowFacts | undefined
         do {
-          epoch = client.activityAccessEpoch
+          epoch = generation.accessEpoch
           ;[access, facts] = await Promise.all([
             this.resolveActivityAccess(client.identity, data.squadId),
             factsPromise,
@@ -560,7 +563,7 @@ export class WebSocketManager {
           if (!this.isActiveSubscriber(client, topic) || !this.isCurrentActivityGeneration(client, topic, generation))
             return
           // Access changed during the lookup: ask again, so the row is neither sent on old access nor lost.
-        } while (client.activityAccessEpoch !== epoch)
+        } while (generation.accessEpoch !== epoch)
         if (!access) {
           client.subscriptions.delete(topic)
           client.activityAccessSignatures.delete(topic)
@@ -647,10 +650,16 @@ export class WebSocketManager {
   /**
    * Call after a change to access (roles, assignments, scopes) has committed. The next check reads the
    * new state instead of waiting for a cache's TTL, and a check already running is asked again.
-   * Sockets, and every write that changes roles, live in the API process, so no other process needs
-   * to announce one here. The worker's own permission cache follows within its short TTL.
+   * Terminals, logs and streams are asked again too, and the other Core process is told
+   * (services/auth/access-events.ts).
    */
   invalidateAccessCache(): void {
+    this.refreshAccess()
+    void announceAccessChange({ kind: 'permissions' })
+  }
+
+  /** This process's part of {@link invalidateAccessCache}, also run for the other process and periodically. */
+  refreshAccess(): void {
     invalidatePermissionCache()
     this.accessReads.invalidate()
     for (const client of this.clients.values()) client.accessCache = undefined

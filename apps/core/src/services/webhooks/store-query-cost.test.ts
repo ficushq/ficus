@@ -2,7 +2,6 @@ import { afterEach, expect, test } from 'bun:test'
 import { eq, sql } from 'drizzle-orm'
 import { db } from '../../db'
 import { webhookEvents } from '../../db/schema'
-import { ensureQueryIndex } from '../../test-utils/message-query-indexes'
 import { getLastRealWebhookDeliveriesForRepos, latestWebhookDeliveriesSql } from './store'
 
 const provider = `delivery-cost-${crypto.randomUUID()}`
@@ -54,7 +53,6 @@ test('latest delivery batches case-insensitive repositories, omits missing/unver
 })
 
 test('latest delivery reads the newest index entry instead of every historical webhook', async () => {
-  await ensureQueryIndex('idx_webhook_events_verified_repo_delivery')
   await db.execute(sql`INSERT INTO webhook_events(provider,event_type,payload,headers,verified,created_at)
     SELECT ${provider}, 'test', jsonb_build_object('repository', jsonb_build_object('full_name', 'owner/repo')), '{}', true,
       '2026-01-01'::timestamp + n * interval '1 second' FROM generate_series(1,12000) n`)

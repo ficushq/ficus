@@ -25,7 +25,7 @@ import { getModelCatalog } from '../services/model-selection/model-catalog'
 import { AgentModelApplyError, applyAgentModelNow } from '../services/agent/model-apply'
 import { withChatQueueState } from '../services/chat/queued-messages'
 import { replySuggestionsEnabled, withVisibleReplySuggestions } from '../services/reply-suggestions/visibility'
-import { withDeviceStreamRevocation } from '../services/streaming/device-revocation'
+import { withStreamAccess } from '../services/streaming/connection-access'
 import { Hono, type Context } from 'hono'
 import { parseOptionalJsonObjectBody } from '../middleware/json-body-errors'
 import { streamSSE } from 'hono/streaming'
@@ -702,27 +702,32 @@ export const agentsRouter = new Hono()
     if (!execution || execution.agentId !== c.req.param('id')) return c.json({ error: 'Execution not found' }, 404)
     c.header('X-Accel-Buffering', 'no')
     c.header('Cache-Control', 'no-cache, no-transform')
-    return streamSSE(c, async (stream) => {
-      await stream.writeSSE({
-        event: 'execution_snapshot',
-        data: JSON.stringify({
-          type: 'execution_snapshot',
-          executionId: execution.id,
-          status: execution.status,
-          executionVersion: execution.executionVersion,
-        }),
-      })
-      if (execution.status === 'waiting-maintenance') {
+    return streamSSE(c, async (stream) =>
+      withStreamAccess(c, stream, async (signal) => {
         await stream.writeSSE({
-          event: 'execution_phase',
-          data: JSON.stringify({ type: 'execution_phase', phase: 'maintenance_queue' }),
+          event: 'execution_snapshot',
+          data: JSON.stringify({
+            type: 'execution_snapshot',
+            executionId: execution.id,
+            status: execution.status,
+            executionVersion: execution.executionVersion,
+          }),
         })
-        return
-      }
-      if (!execution.isTerminal) {
-        await getProxyWorkerSSE(c)(stream, { workerPath: `/stream/${execution.id}`, signal: c.req.raw.signal })
-      }
-    })
+        if (execution.status === 'waiting-maintenance') {
+          await stream.writeSSE({
+            event: 'execution_phase',
+            data: JSON.stringify({ type: 'execution_phase', phase: 'maintenance_queue' }),
+          })
+          return
+        }
+        if (!execution.isTerminal) {
+          await getProxyWorkerSSE(c)(stream, {
+            workerPath: `/stream/${execution.id}`,
+            signal: AbortSignal.any([c.req.raw.signal, signal]),
+          })
+        }
+      })
+    )
   })
   // GET /api/agents/:id/stream — SSE stream (proxy from worker)
   .get('/:id/stream', requireAgentReadPermission, async (c) => {
@@ -743,7 +748,7 @@ export const agentsRouter = new Hono()
     c.header('X-Accel-Buffering', 'no')
     c.header('Cache-Control', 'no-cache, no-transform')
     return streamSSE(c, async (stream) =>
-      withDeviceStreamRevocation(c.get('authContext'), stream, async (signal) => {
+      withStreamAccess(c, stream, async (signal) => {
         if (execution.status === 'waiting-maintenance') {
           await stream.writeSSE({
             event: 'execution_phase',
