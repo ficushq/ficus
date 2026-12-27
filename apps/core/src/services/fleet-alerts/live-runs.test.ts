@@ -154,7 +154,7 @@ describe('a silent command in the squad stall check', () => {
     await db.insert(inbox).values({
       recipientType: 'agent',
       recipientId: agentId,
-      senderType: 'human',
+      senderType: 'user',
       content: 'by the way',
       createdAt: after(1),
     })
