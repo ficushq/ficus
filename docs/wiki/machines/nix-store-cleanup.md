@@ -163,17 +163,17 @@ systemctl start ficus-nix-store-cleanup.service        # run now, under the usua
 nix-store -q --roots /nix/store/<package>              # who keeps a package
 ```
 
-| Result            | Meaning                                                                |
-| ----------------- | ---------------------------------------------------------------------- |
-| `dry-run`         | Checked; nothing has been unused long enough, or the mode is `dry-run` |
-| `below-threshold` | Checked; the disk is not full enough                                   |
-| `too-little`      | Checked; less than the minimum can go                                  |
-| `incomplete`      | Something could not be read or time ran out; nothing was deleted       |
-| `busy`            | A provision or installation was running; tried again at the next timer |
-| `cleaned`         | Deleted everything that qualified                                      |
-| `partial`         | Deleted some; stopped by the time limit, an installation or a refusal  |
-| `interrupted`     | Stopped from outside, for example by a provision                       |
-| `failed`          | Nix reported an error; see the journal                                 |
+| Result            | Meaning                                                                                         |
+| ----------------- | ----------------------------------------------------------------------------------------------- |
+| `dry-run`         | Checked; nothing has been unused long enough, the mode is `dry-run`, or it was a manual dry run |
+| `below-threshold` | Checked; the disk is not full enough                                                            |
+| `too-little`      | Checked; less than the minimum can go                                                           |
+| `incomplete`      | Something could not be read or time ran out; nothing was deleted                                |
+| `busy`            | A provision or installation was running; tried again at the next timer                          |
+| `cleaned`         | Deleted everything that qualified                                                               |
+| `partial`         | Deleted some; stopped by the time limit, an installation or a refusal                           |
+| `interrupted`     | Stopped from outside, for example by a provision                                                |
+| `failed`          | Nix reported an error; see the journal                                                          |
 
 ## Known limits
 

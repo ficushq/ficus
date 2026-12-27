@@ -307,13 +307,16 @@ describe('incremental storage scanner', () => {
       archiveBytes: 7,
     })
     const scan = (options: { nixStatus?: string }) =>
-      scanMachine(
-        { machine, homes: homesOf(dirs) },
-        context(fakeRemote(dirs, { budget: 100, ...options }).runner, { requestedAt: new Date() })
-      )
+      scanMachine({ machine, homes: homesOf(dirs) }, context(fakeRemote(dirs, { budget: 100, ...options }).runner))
+    // Makes the next pass due by the interval. A request time would compare this process's clock with the database's.
+    const nextPassDue = () =>
+      db
+        .update(storageScanPasses)
+        .set({ resumeAt: null, startedAt: sql`${storageScanPasses.startedAt} - interval '2 hours'` })
+        .where(eq(storageScanPasses.machineId, machine.id))
     await scan({})
     expect((await buildStorageSnapshot(target)).machines[0]).not.toHaveProperty('nixStore')
-    await rested()
+    await nextPassDue()
     await scan({ nixStatus })
     const reported: NixStoreStatus = {
       mode: 'dry-run',
@@ -332,7 +335,7 @@ describe('incremental storage scanner', () => {
       boxArchives: { count: 3, bytes: 7 },
     }
     expect((await buildStorageSnapshot(target)).machines[0]!.nixStore).toEqual(reported)
-    await rested()
+    await nextPassDue()
     await scan({})
     expect(await passes()).toHaveLength(3)
     expect((await buildStorageSnapshot(target)).machines[0]!.nixStore).toEqual(reported)
