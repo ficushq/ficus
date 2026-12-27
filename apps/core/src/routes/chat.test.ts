@@ -22,7 +22,7 @@ import {
 import { Image } from '../entities/Image'
 import { ARTIFACT_BUILDER_AGENT_TYPE_ID, ARTIFACT_BUILDER_RUNNER_TYPE } from '../entities/agent-runners/constants'
 import { authHeaders, cleanupTestRbac, createTestAdmin, createTestUser, type TestUser } from '../test-utils'
-import { deviceConnectionRegistry } from '../services/auth/device-connection-registry'
+import { connectionRegistry } from '../services/auth/connection-registry'
 import { createDeviceToken, revokeDeviceToken } from '../services/auth/device-tokens'
 import { proxyWorkerSSE, type ProxyWorkerSSE } from '../services/streaming/sse-proxy'
 import {
@@ -159,13 +159,13 @@ describe('POST /api/chat', () => {
       expect(connection?.path).toBe(`/stream/${execution!.id}`)
       await connection!.started
       expect(connection?.signal).toBeInstanceOf(AbortSignal)
-      expect(deviceConnectionRegistry.connectionCount(device.id)).toBe(1)
+      expect(connectionRegistry.connectionCount('device', device.id)).toBe(1)
 
       const revoking = revokeDeviceToken(admin.id, device.id)
       await connection!.cancelStarted
       await revoking
       expect(connection!.signal!.aborted).toBe(true)
-      expect(deviceConnectionRegistry.connectionCount(device.id)).toBe(0)
+      expect(connectionRegistry.connectionCount('device', device.id)).toBe(0)
 
       let proxySettled = false
       void proxyCompletion!.then(() => {

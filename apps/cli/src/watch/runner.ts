@@ -11,7 +11,11 @@ export interface WatchResult {
 
 export interface RunnerDeps {
   fetchSnapshot: () => Promise<Snapshot>
-  openSocket: (onHint: () => void, onError: (message: string) => void) => HintSocket | null
+  openSocket: (
+    onHint: () => void,
+    onError: (message: string) => void,
+    onEnded: (reason: string) => void
+  ) => HintSocket | null
   emit: (result: WatchResult) => void
   warn: (message: string) => void
   now: () => number
@@ -27,6 +31,7 @@ const FAILURES_BEFORE_DEGRADED = 3
 /**
  * Baseline → wait for a trigger (socket hint, poll timer) → re-snapshot → diff.
  * A trigger whose diff is empty is not a change: --once keeps waiting.
+ * Rejects with the server's reason when it ends the caller's access.
  */
 export async function runWatch(deps: RunnerDeps): Promise<void> {
   const debounceMs = deps.debounceMs ?? 500
@@ -39,8 +44,16 @@ export async function runWatch(deps: RunnerDeps): Promise<void> {
   let debounce: ReturnType<typeof setTimeout> | null = null
   let finished = false
 
-  return new Promise<void>((resolve) => {
-    const socket = deps.openSocket(schedule, (message) => deps.warn(`websocket: ${message}`))
+  return new Promise<void>((resolve, reject) => {
+    const socket = deps.openSocket(
+      schedule,
+      (message) => deps.warn(`websocket: ${message}`),
+      (reason) => {
+        if (finished) return
+        stop()
+        reject(new Error(reason))
+      }
+    )
     const poll = setInterval(schedule, deps.pollMs)
     const deadline =
       deps.timeoutMs && !deps.follow
@@ -50,13 +63,17 @@ export async function runWatch(deps: RunnerDeps): Promise<void> {
           )
         : null
 
-    function finish(result?: WatchResult) {
-      if (finished) return
+    function stop() {
       finished = true
       if (debounce) clearTimeout(debounce)
       clearInterval(poll)
       if (deadline) clearTimeout(deadline)
       socket?.close()
+    }
+
+    function finish(result?: WatchResult) {
+      if (finished) return
+      stop()
       if (result) deps.emit(result)
       resolve()
     }

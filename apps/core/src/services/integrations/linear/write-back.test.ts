@@ -24,7 +24,6 @@ import {
   workStreams,
   workStreamWaits,
 } from '../../../db'
-import { ensureQueryIndex } from '../../../test-utils/message-query-indexes'
 import { clearLinearUserCacheForTest, processLinearAppEvent } from './app-ingress'
 import {
   drainLinearOutbox,
@@ -195,8 +194,6 @@ const selectQuestion = {
 
 beforeAll(async () => {
   await getSecretStore().initialize()
-  await ensureQueryIndex('uq_linear_activity_outbox_projection')
-  await ensureQueryIndex('uq_user_linear_identities_linear_user')
   await db.insert(agentTypes).values({
     id: workerType,
     name: 'Linear write-back fixture worker',

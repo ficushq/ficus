@@ -763,7 +763,7 @@ test('pooled delivery requires current validated assignment and is fenced after 
   try {
     await db
       .insert(integrationConnectionAssignments)
-      .values({ squadId, providerKey: 'github', connectionId: connection!.id })
+      .values({ squadId, providerKey: 'github', connectionId: connection!.id, isDefault: false })
     const eventId = (await publishIntegrationOutput('github', fact(13), {
       kind: 'connection',
       connectionId: connection!.id,
@@ -811,7 +811,7 @@ test('relay and polling deduplicate but a replaced connection invalidates queued
   try {
     await db
       .insert(integrationConnectionAssignments)
-      .values({ squadId, providerKey: 'github', connectionId: connection!.id })
+      .values({ squadId, providerKey: 'github', connectionId: connection!.id, isDefault: false })
     const eventId = (await publishIntegrationOutput('github', relayFact, {
       kind: 'connection',
       connectionId: connection!.id,
@@ -979,7 +979,7 @@ async function withNativeRouting(run: (connectionId: string, managerId: string) 
   try {
     await db
       .insert(integrationConnectionAssignments)
-      .values({ squadId, providerKey: provider, connectionId: connection!.id })
+      .values({ squadId, providerKey: provider, connectionId: connection!.id, isDefault: provider !== 'github' })
     await run(connection!.id, manager!.id)
   } finally {
     await db.update(squads).set({ managerAgentId: null, metadata: {} }).where(eq(squads.id, squadId))

@@ -2,7 +2,6 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { eq, sql } from 'drizzle-orm'
 import { db } from '../../db'
 import { squadActivity, squads } from '../../db/schema'
-import { ensureQueryIndex } from '../../test-utils/message-query-indexes'
 
 const squadIds: string[] = []
 afterEach(async () => {
@@ -90,12 +89,6 @@ describe('squad_activity schema', () => {
   })
 
   test('feed, kind, agent, and own-inbox shapes use their projection indexes', async () => {
-    // drizzle-kit push intentionally skips concurrent/index extras in the shared
-    // test schema; install the generated migration definitions before EXPLAIN.
-    await ensureQueryIndex('idx_squad_activity_feed')
-    await ensureQueryIndex('idx_squad_activity_kind')
-    await ensureQueryIndex('idx_squad_activity_agent')
-    await ensureQueryIndex('idx_squad_activity_inbox')
     const squadId = crypto.randomUUID()
     const agentId = crypto.randomUUID()
     // Seed real statistics for THIS squad before EXPLAINing. On an empty table

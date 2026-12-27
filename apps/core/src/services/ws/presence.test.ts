@@ -532,7 +532,7 @@ describe('farm presence over the WebSocket', () => {
           logged.mockRestore()
         }
         // Closed, so the page reconnects and is checked again.
-        expect(ws.close).toHaveBeenCalledTimes(1)
+        expect(ws.close.mock.calls).toEqual([[1013, 'Access could not be checked. Try again.']])
         expect(manager.getDiagnostics()).toMatchObject({ clients: 0, subscriptions: 0 })
 
         manager.sendFarmChat('farmChat.roomsChanged', {})

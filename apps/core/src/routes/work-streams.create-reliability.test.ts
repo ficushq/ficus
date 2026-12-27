@@ -8,7 +8,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { eq, like, sql } from 'drizzle-orm'
+import { eq, like } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { db } from '../db'
 import { squads, workStreamCreateRequests, workStreams } from '../db/schema'
@@ -33,11 +33,6 @@ let admin: TestUser
 
 beforeAll(async () => {
   admin = await createTestAdmin({ prefix: rbacPrefix })
-  // The test database is push-built and push can omit indexes (docs/wiki/database.md);
-  // establish the migration's uniqueness fence exactly, as production has it.
-  await db.execute(
-    sql`CREATE UNIQUE INDEX IF NOT EXISTS "uq_work_stream_create_requests_key" ON "work_stream_create_requests" USING btree ("squad_id","requester_key","idempotency_key")`
-  )
 })
 
 it('ships the uniqueness fence the claims rely on in its migration', () => {

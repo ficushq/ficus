@@ -93,11 +93,7 @@ Device-start rate limiting keys direct connections by Bun's socket peer address.
 
 Authentication retains the paired-device row UUID beside the RBAC identity; raw device bearers and their hashes never enter connection registries or events. Device-derived single-use WebSocket tickets retain that UUID and fail consumption after the source device is revoked or its owner is disabled.
 
-A committed device revoke closes matching local WebSockets immediately with code `4401` and the generic reason `Authentication revoked`; matching public SSE responses are aborted and closed. Reconnects authenticate normally and fail with the existing generic unauthorized response. Work already admitted before the revoke boundary may finish, but no later WebSocket message is delegated after the local registry marks the credential revoked.
-
-Enforcement combines synchronous local dispatch, a best-effort authenticated `local-events` API↔worker fast path, and a one-second batched database recheck. `local-events` is point-to-point, not an API-replica broadcast; the authoritative database recheck bounds missed-event and horizontal-replica exposure and makes restarts fail closed. Present device tokens have no expiry column, so active checks cover revocation and disabled owners.
-
-Immediate live socket termination is process-local; an already-open socket on another API replica is not immediately terminated today. The durable revoke remains authoritative and blocks every reconnect regardless of process. Multi-replica API deployment is not currently supported or planned, and broadcast/ack must not be implemented here. If multi-replica deployment becomes real, distributed revocation broadcast and acknowledgement is a prerequisite before claiming immediate replica-wide live-connection termination.
+Revoking a device closes its open connections at once. The same applies to every other credential: see [When open connections end](connection-access.md) for what ends, how fast, and what the client is told. Work already admitted before the revoke may finish, but no later WebSocket message is handled.
 
 A device token still authenticates as its owning user and may approve a second, independently revocable device when that user has the required permission. Revoking one device does not revoke credentials it previously authorized; audit the Paired Devices list.
 
@@ -120,7 +116,7 @@ The code is 16 Crockford base32 characters (80 bits), shown as `XXXX-XXXX-XXXX-X
 
 ## WebSocket Authentication
 
-Browser WebSockets use a short-lived, single-use `?ticket=` minted by `/api/auth/ws-ticket`; non-browser clients may use `?token=`. Ticket precedence, Origin checks, and RBAC permission checks are applied before upgrade. Device provenance is preserved through tickets so ticket minting cannot launder a device credential past later revocation.
+Browser WebSockets use a short-lived, single-use `?ticket=` minted by `/api/auth/ws-ticket`; non-browser clients may use `?token=`. Ticket precedence, Origin checks, and RBAC permission checks are applied before upgrade. A ticket keeps the session or device that asked for it: it stops working when that ends, and so does the connection it opened.
 
 ## Route Ordering
 

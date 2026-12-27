@@ -89,9 +89,9 @@ describe('live activity token registry', () => {
     expect(await deleteLiveActivityTokenForUser('tok-e', userId)).toBe(true)
   })
 
-  // NOT tested here: the ON DELETE CASCADE to users. The test database is built by
-  // `drizzle-kit push`, which creates NO foreign keys at all in this setup (verified: neither
-  // apns_devices nor device_tokens has one either), so a cascade assertion would fail on the
-  // harness while passing in production — worse than no test. The cascade is declared in
-  // db/schema.ts and emitted in drizzle/0139_*.sql, which is where it is actually guaranteed.
+  test('deleting a user deletes their tokens', async () => {
+    await registerLiveActivityToken({ userId, apnsToken: 'tok-f', kind: 'start' })
+    await db.delete(users).where(eq(users.id, userId))
+    expect(await db.select().from(liveActivityTokens).where(eq(liveActivityTokens.userId, userId))).toEqual([])
+  })
 })

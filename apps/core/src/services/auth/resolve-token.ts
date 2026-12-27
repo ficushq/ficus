@@ -6,6 +6,7 @@ import { Monitor } from '../../entities/Monitor'
 import { getSecretStore } from '../secrets'
 import type { Identity } from '../rbac'
 import { adminHasPasskey } from './admin-users'
+import { bootstrapCredentialId } from './bootstrap-credential'
 import { resolveSystemToken } from './system-tokens'
 import { findActiveDeviceTokenIds, resolveDeviceToken } from './device-tokens'
 import { AGENT_TOKEN_PREFIX, SESSION_TOKEN_PREFIX } from './token-prefixes'
@@ -14,9 +15,20 @@ function hashToken(token: string): string {
   return createHash('sha256').update(token).digest('hex')
 }
 
+/** The stored credential behind an authentication, by row id: never the token or its hash. */
+export interface CredentialRef {
+  /** `bootstrap` is the instance password; its id is made up per process (bootstrap-credential.ts). */
+  kind: 'session' | 'agent-token' | 'system-token' | 'bootstrap'
+  id: string
+  /** When it stops authenticating by itself; null when it does not. */
+  expiresAt: Date | null
+}
+
 export interface AuthContext {
   identity: Identity
   deviceTokenId: string | null
+  /** What must stay valid for a connection opened with it. Absent for a paired device: see `deviceTokenId`. */
+  credential?: CredentialRef
   /**
    * For browser sessions: the allowlisted origin the session was minted at (null when
    * unknown). Absent for every other credential. Only step-up ceremonies read it.
@@ -46,6 +58,8 @@ export async function resolveTokenContext(
   const [session] = token.startsWith(SESSION_TOKEN_PREFIX)
     ? await db
         .select({
+          id: sessions.id,
+          expiresAt: sessions.expiresAt,
           userId: sessions.userId,
           deviceTokenId: sessions.deviceTokenId,
           signInOrigin: sessions.signInOrigin,
@@ -76,6 +90,7 @@ export async function resolveTokenContext(
     return {
       identity: { type: 'user', userId: session.userId },
       deviceTokenId: session.deviceTokenId,
+      credential: { kind: 'session', id: session.id, expiresAt: session.expiresAt },
       signInOrigin: session.signInOrigin,
     }
   }
@@ -84,6 +99,8 @@ export async function resolveTokenContext(
   const [agentToken] = token.startsWith(AGENT_TOKEN_PREFIX)
     ? await db
         .select({
+          id: agentTokens.id,
+          expiresAt: agentTokens.expiresAt,
           agentId: agentTokens.agentId,
           squadId: agentTokens.squadId,
           userId: agentTokens.userId,
@@ -136,6 +153,7 @@ export async function resolveTokenContext(
         ...(agentToken.monitorId ? { monitorId: agentToken.monitorId } : {}),
       },
       deviceTokenId: null,
+      credential: { kind: 'agent-token', id: agentToken.id, expiresAt: agentToken.expiresAt },
     }
   }
 
@@ -145,6 +163,7 @@ export async function resolveTokenContext(
     return {
       identity: { type: 'system', systemTokenId: system.id, name: system.name, scopes: system.scopes },
       deviceTokenId: null,
+      credential: { kind: 'system-token', id: system.id, expiresAt: null },
     }
   }
 
@@ -169,7 +188,11 @@ export async function resolveTokenContext(
     if (tokenDigest.length === passwordDigest.length && timingSafeEqual(tokenDigest, passwordDigest)) {
       const passkeyExists = await adminHasPasskey()
       if (!passkeyExists) {
-        return { identity: { type: 'legacy' }, deviceTokenId: null }
+        return {
+          identity: { type: 'legacy' },
+          deviceTokenId: null,
+          credential: { kind: 'bootstrap', id: bootstrapCredentialId(ficusPassword), expiresAt: null },
+        }
       }
     }
   }

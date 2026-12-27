@@ -7,7 +7,6 @@ import { and, eq, sql } from 'drizzle-orm'
 import { db, webhookEvents } from '../../../db'
 import { webhooksRouter } from '../../../routes/webhooks'
 import { getSecretStore } from '../../secrets'
-import { ensureQueryIndex } from '../../../test-utils/message-query-indexes'
 import { webhookRegistry } from '../../webhooks'
 import type { WebhookContext } from '../../webhooks/types'
 import { SELF_HOSTED_OAUTH_APP_KEY } from '../authorization/client-credentials'
@@ -26,8 +25,6 @@ let gate: Promise<void> = Promise.resolve()
 
 beforeAll(async () => {
   await getSecretStore().initialize()
-  // Schema push skips partial indexes; delivery deduplication needs the migration's unique index.
-  await ensureQueryIndex('uq_webhook_events_provider_delivery')
   webhookRegistry.registerProcessor(linearAppProcessor)
   // Processing is held open: the response must not wait for it.
   webhookRegistry.registerHandler('linear-app', '*', async (ctx) => {

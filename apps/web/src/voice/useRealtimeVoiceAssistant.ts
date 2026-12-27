@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { restoreVoiceConversation } from './voiceConversationRecovery'
 import { createMicState } from './micState'
 import { parseRealtimeRateLimitRetryDelay } from './realtimeErrors'
-import { isRecoverableVoiceConnectionError } from './voiceConnectionErrors'
+import { VoiceSessionError, isRecoverableVoiceConnectionError } from './voiceConnectionErrors'
 import { RealtimeTransport, type RealtimeServerEvent, type RealtimeSessionConfig } from './realtimeTransport'
 import { useStableRef } from '../hooks/useStableRef'
 import type {
@@ -141,6 +141,7 @@ function friendlyError(err: unknown): string {
     if (err.name === 'NotFoundError') return 'No microphone found'
     if (err.name === 'NotReadableError') return 'Microphone is in use by another app'
   }
+  if (err instanceof VoiceSessionError && err.final) return err.message
   if (err instanceof Error) {
     if (err.message.includes('OpenAI API key')) return 'Voice not configured — missing API key'
     if (err.message.includes('Voice session failed')) return 'Failed to connect to voice service'

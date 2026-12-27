@@ -1,3 +1,4 @@
+import { HttpResponseError } from '../errors'
 import { describe, expect, test } from 'bun:test'
 import type { StreamEvent } from '@ficus/shared'
 import { agentsResource } from './agents'
@@ -158,6 +159,37 @@ describe('agentsResource live execution methods', () => {
     })
     await new Promise<void>((resolve) => setImmediate(resolve))
     expect(dones).toBe(1)
+  })
+
+  test('stops with a reason when the server refuses to resume the stream', async () => {
+    for (const [status, reason] of [
+      [401, 'You were signed out.'],
+      [403, 'You no longer have access to this conversation.'],
+    ] as const) {
+      const realSetTimeout = globalThis.setTimeout
+      globalThis.setTimeout = ((callback: () => void) => realSetTimeout(callback, 0)) as typeof setTimeout
+      try {
+        let opens = 0
+        const t = mockTransport().t
+        t.openStream = async () => {
+          opens += 1
+          if (opens > 1) throw new HttpResponseError(status, 'refused')
+          return streamReaderFromSse(['event: ping\ndata: {}\n\n'])
+        }
+        const errors: string[] = []
+        await new Promise<void>((resolve) => {
+          agentsResource(t).subscribeToAgentStream('agt-1', {
+            onEvent: () => {},
+            onError: (error) => errors.push(error.message),
+            onDone: resolve,
+          })
+        })
+        expect(opens).toBe(2)
+        expect(errors).toEqual([reason])
+      } finally {
+        globalThis.setTimeout = realSetTimeout
+      }
+    }
   })
 
   test('unsubscribe during retry delay prevents reconnect and terminal callbacks', async () => {

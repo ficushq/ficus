@@ -12,8 +12,12 @@ import {
   revokeDeviceToken,
 } from './device-tokens'
 import { resolveToken, resolveTokenContext } from './resolve-token'
-import { DeviceConnectionRegistry, deviceConnectionRegistry } from './device-connection-registry'
-import { localDeviceTokenEvents } from './device-token-events'
+import { ConnectionRegistry, connectionRegistry } from './connection-registry'
+
+const onDevice = (userId: string, deviceTokenId: string) => ({
+  identity: { type: 'user' as const, userId },
+  deviceTokenId,
+})
 
 function deferred() {
   let resolve!: () => void
@@ -107,8 +111,8 @@ describe('device tokens', () => {
     const deviceB = await createDeviceToken({ userId, name: 'B', platform: 'cli' })
     const closeA = mock(() => {})
     const closeB = mock(() => {})
-    const handleA = await deviceConnectionRegistry.register(deviceA.id, closeA)
-    const handleB = await deviceConnectionRegistry.register(deviceB.id, closeB)
+    const handleA = await connectionRegistry.register(onDevice(userId, deviceA.id), closeA)
+    const handleB = await connectionRegistry.register(onDevice(userId, deviceB.id), closeB)
 
     await revokeDeviceToken(userId, deviceA.id)
 
@@ -122,7 +126,7 @@ describe('device tokens', () => {
     const userId = await makeUser('dt-peer-barrier@test.local')
     const device = await createDeviceToken({ userId, name: 'Peer', platform: 'cli' })
     const localClose = mock(() => {})
-    const localHandle = await deviceConnectionRegistry.register(device.id, localClose)
+    const localHandle = await connectionRegistry.register(onDevice(userId, device.id), localClose)
     const dispatchStarted = deferred()
     const peerAcknowledged = deferred()
 
@@ -141,9 +145,9 @@ describe('device tokens', () => {
       await updateLocked.promise
 
       revoking = revokeDeviceToken(userId, device.id, {
-        publishRevocation: async (id) => {
-          expect(id).toBe(device.id)
-          localDeviceTokenEvents.publish(id)
+        announce: async (subject, ids) => {
+          expect(ids).toEqual([device.id])
+          connectionRegistry.apply({ kind: 'ended', subject, ids })
           dispatchStarted.resolve()
           await peerAcknowledged.promise
         },
@@ -167,7 +171,7 @@ describe('device tokens', () => {
         .where(eq(deviceTokens.id, device.id))
       expect(row?.revokedAt).toBeInstanceOf(Date)
       expect(localClose).toHaveBeenCalledTimes(1)
-      expect(deviceConnectionRegistry.connectionCount(device.id)).toBe(0)
+      expect(connectionRegistry.connectionCount('device', device.id)).toBe(0)
       expect(completed).toBe(false)
 
       peerAcknowledged.resolve()
@@ -187,10 +191,10 @@ describe('device tokens', () => {
     const userId = await makeUser('dt-restart@test.local')
     const device = await createDeviceToken({ userId, name: 'Restart', platform: 'cli' })
     await revokeDeviceToken(userId, device.id)
-    const freshRegistry = new DeviceConnectionRegistry(findActiveDeviceTokenIds)
+    const freshRegistry = new ConnectionRegistry()
     const close = mock(() => {})
 
-    const handle = await freshRegistry.register(device.id, close)
+    const handle = await freshRegistry.register(onDevice(userId, device.id), close)
 
     expect(handle.isActive()).toBe(false)
     expect(close).toHaveBeenCalledTimes(1)

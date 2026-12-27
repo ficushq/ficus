@@ -1,6 +1,7 @@
 import { and, eq, ne } from 'drizzle-orm'
 import { db } from '../../db'
 import { sessions, userCredentials } from '../../db/schema'
+import { endSessions } from './sessions'
 import { createLogger } from '../../lib/infra/logger'
 
 const log = createLogger('passkey-recovery')
@@ -25,10 +26,10 @@ export async function replaceCredentialsAfterRecovery(
     .where(and(eq(userCredentials.userId, userId), ne(userCredentials.credentialId, keepCredentialId)))
     .returning({ id: userCredentials.id })
 
-  const removedSessions = await db.delete(sessions).where(eq(sessions.userId, userId)).returning({ id: sessions.id })
+  const removedSessions = await endSessions(eq(sessions.userId, userId))
 
   log.info(
-    `Passkey recovery for user ${userId}: removed ${removedCredentials.length} old credential(s), ${removedSessions.length} session(s)`
+    `Passkey recovery for user ${userId}: removed ${removedCredentials.length} old credential(s), ${removedSessions} session(s)`
   )
-  return { removedCredentials: removedCredentials.length, removedSessions: removedSessions.length }
+  return { removedCredentials: removedCredentials.length, removedSessions }
 }

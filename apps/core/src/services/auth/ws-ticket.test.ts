@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach } from 'bun:test'
 import { createHash } from 'crypto'
 import { eq } from 'drizzle-orm'
-import { db, users, wsTickets } from '../../db'
+import { db, sessions, users, wsTickets } from '../../db'
 import { createTestUser, cleanupTestRbac } from '../../test-utils'
 import { createDeviceToken, revokeDeviceToken } from './device-tokens'
 import { createWsTicket, consumeWsTicket, pruneWsTickets } from './ws-ticket'
@@ -38,6 +38,27 @@ describe('ws-ticket', () => {
     const revokedTicket = await createWsTicket(user.id, device.id)
     await revokeDeviceToken(user.id, device.id)
     expect(await consumeWsTicket(revokedTicket)).toBeNull()
+  })
+
+  it('carries the session that asked for it, and ends with that session', async () => {
+    const user = await createTestUser({ prefix: PREFIX })
+    const ticket = await createWsTicket(user.id, null, user.sessionId)
+    expect((await consumeWsTicket(ticket))?.credential).toEqual({
+      kind: 'session',
+      id: user.sessionId,
+      expiresAt: expect.any(Date),
+    })
+
+    const expired = await createWsTicket(user.id, null, user.sessionId)
+    await db
+      .update(sessions)
+      .set({ expiresAt: new Date(Date.now() - 1000) })
+      .where(eq(sessions.id, user.sessionId))
+    expect(await consumeWsTicket(expired)).toBeNull()
+
+    const signedOut = await createWsTicket(user.id, null, user.sessionId)
+    await db.delete(sessions).where(eq(sessions.id, user.sessionId))
+    expect(await consumeWsTicket(signedOut)).toBeNull()
   })
 
   it('rejects a ticket when its user is disabled', async () => {

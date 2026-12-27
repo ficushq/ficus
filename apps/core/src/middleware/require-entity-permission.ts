@@ -2,6 +2,7 @@ import { createMiddleware } from 'hono/factory'
 import type { Context } from 'hono'
 import { getAccessibleSquadIds, hasPermission, identityUserId, isUserlessAgentIdentity } from '../services/rbac'
 import type { Identity } from '../services/rbac'
+import { rememberAccessCheck } from './access-checks'
 
 /**
  * Middleware factory for "handler-scope" routes whose route param is an entity
@@ -45,9 +46,11 @@ export function requireEntityPermission(
       }
     }
 
-    if (!(await hasEntityPermission(identity, permission, squadId, ownerUserId))) {
+    const allowed = () => hasEntityPermission(identity, permission, squadId, ownerUserId)
+    if (!(await allowed())) {
       return c.json({ error: 'Forbidden' }, 403)
     }
+    rememberAccessCheck(c, allowed)
 
     return next()
   })

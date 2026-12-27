@@ -76,7 +76,7 @@ async function fixture() {
     .values({
       providerKey: 'github',
       adapterVersion: 1,
-      displayName: 'Acceptance',
+      displayName: `Acceptance ${squadId}`,
       configuration: {},
       credentialRef: `fixture:${squadId}`,
       enabled: true,

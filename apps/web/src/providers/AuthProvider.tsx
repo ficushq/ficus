@@ -61,6 +61,10 @@ interface AuthContextValue {
    */
   loginWithToken: (isFirstRegistration?: boolean) => Promise<void>
   logout: () => Promise<void>
+  /** Why the page was signed out without being asked to, for the sign-in screen; null otherwise. */
+  signedOutReason: string | null
+  /** The server said the session ended: confirm it, and sign out with that reason if it did. */
+  checkSession: (reason: string) => Promise<void>
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null)
@@ -109,6 +113,8 @@ export function selfServiceQueryEnabled(auth: AuthContextValue | null): boolean 
  */
 export const SESSION_CHECK_TIMEOUT_MS = 5_000
 
+const SESSION_ENDED_MESSAGE = 'Your session ended. Sign in again.'
+
 export function AuthProvider({
   children,
   sessionCheckTimeoutMs = SESSION_CHECK_TIMEOUT_MS,
@@ -129,16 +135,22 @@ export function AuthProvider({
   // Only the latest status check may apply its result (a Retry can overlap a slow first attempt).
   const loadSeqRef = useRef(0)
 
-  const forceLogout = useCallback(() => {
-    setSessionVersion((v) => v + 1)
-    clearStoredToken()
-    // Drop all cached query data so the next user can't read the prior user's
-    // cached permissions / users / roles on a shared device.
-    queryClient.clear()
-    setSession(null)
-    setIsAuthenticated(false)
-    setAuthRequired(true)
-  }, [queryClient])
+  const [signedOutReason, setSignedOutReason] = useState<string | null>(null)
+
+  const forceLogout = useCallback(
+    (reason: string = SESSION_ENDED_MESSAGE) => {
+      setSignedOutReason(reason)
+      setSessionVersion((v) => v + 1)
+      clearStoredToken()
+      // Drop all cached query data so the next user can't read the prior user's
+      // cached permissions / users / roles on a shared device.
+      queryClient.clear()
+      setSession(null)
+      setIsAuthenticated(false)
+      setAuthRequired(true)
+    },
+    [queryClient]
+  )
 
   /** Re-reads /auth/status. Returns false when the refresh failed (prior status kept). */
   const refreshAuthStatus = useCallback(async () => {
@@ -159,6 +171,19 @@ export function AuthProvider({
       return { valid: true }
     }
   }, [])
+
+  const checkSession = useCallback(
+    async (reason: string) => {
+      try {
+        const res = await authFetch('/auth/validate')
+        // The interceptor below has signed out already; this gives the server's own reason.
+        if (res.status === 401 || res.status === 403) forceLogout(reason || undefined)
+      } catch {
+        // Unknown (offline): keep the session; the next request asks again.
+      }
+    },
+    [forceLogout]
+  )
 
   const refreshSession = useCallback(async () => {
     await refreshAuthStatus()
@@ -314,6 +339,7 @@ export function AuthProvider({
       // may need to finish admin setup rather than open the shell.
       setSession(await readSession().catch(() => null))
       setSessionVersion((v) => v + 1)
+      setSignedOutReason(null)
       setIsAuthenticated(true)
     },
     [queryClient, readSession]
@@ -321,6 +347,7 @@ export function AuthProvider({
 
   const loginWithToken = useCallback(
     async (isFirstRegistration = false) => {
+      setSignedOutReason(null)
       setSessionVersion((v) => v + 1)
       setIsAuthenticated(false)
       queryClient.clear()
@@ -384,6 +411,8 @@ export function AuthProvider({
         login,
         loginWithToken,
         logout,
+        signedOutReason,
+        checkSession,
       }}
     >
       {children}
