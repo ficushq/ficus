@@ -114,7 +114,8 @@ export async function prepareTerminalSandbox(
 export function createTerminalWebSocketHandlers(
   sandboxId: string,
   sessionId: string | null,
-  actor = 'unknown'
+  actor = 'unknown',
+  deps: TerminalSandboxDeps = defaultTerminalSandboxDeps
 ): WSEvents<ServerWebSocket> {
   let closed = false
   return {
@@ -126,7 +127,7 @@ export function createTerminalWebSocketHandlers(
         // Always try to ensure sandbox (handles deleted containers, restarts, etc.)
         let prepared: TerminalSandboxPreparation
         try {
-          prepared = await prepareTerminalSandbox(sandboxId)
+          prepared = await prepareTerminalSandbox(sandboxId, deps)
         } catch (error) {
           const provisioningClose = getProvisioningWebSocketClose(error)
           if (provisioningClose) {

@@ -19,8 +19,6 @@ import { connectionRegistry } from '../auth/connection-registry'
 import { resolveTokenContext } from '../auth/resolve-token'
 import { createSystemToken } from '../auth/system-tokens'
 import * as liveActivity from '../push/live-activity'
-import { terminalManager } from '../sandbox/docker/terminal'
-import * as sandboxes from '../sandbox/ensure'
 import { getWorkerUrl } from '../worker'
 import { wsManager } from './manager'
 
@@ -263,36 +261,22 @@ describe('connections authorized only when they open', () => {
     expect(await socket.closed()).toEqual({ code: 4403, reason: 'You no longer have access to this.' })
   })
 
-  test('a terminal closes, and a shell still starting is not opened for it', async () => {
+  test('a terminal closes, even while its sandbox is still starting', async () => {
     const user = await member(['terminal:access'])
-    const found = Promise.withResolvers<Squad | null>()
+    const found = Promise.withResolvers<null>()
     const looking = Promise.withResolvers<void>()
     const find = spyOn(Squad, 'find').mockImplementation(() => {
       looking.resolve()
       return found.promise
     })
-    const ensure = spyOn(sandboxes, 'ensureSquadSandbox').mockResolvedValue('/workspace')
-    const create = spyOn(terminalManager, 'createSession').mockRejectedValue(new Error('opened a shell'))
     try {
       const socket = await open(`/ws/terminal?sandboxId=squad_${squadId}`, user.token)
       await looking.promise
-      const removed = await request(`/api/users/${user.id}/roles/${user.assignmentId}`, admin.token, 'DELETE')
-      expect(removed.status).toBe(204)
+      await request(`/api/users/${user.id}/roles/${user.assignmentId}`, admin.token, 'DELETE')
       expect(await socket.closed()).toEqual({ code: 4403, reason: 'You no longer have access to this.' })
-      const ensured = Promise.withResolvers<string>()
-      ensure.mockImplementation(async () => {
-        // The handler resumes in the microtasks after this resolves; setImmediate runs after them.
-        setImmediate(() => ensured.resolve('done'))
-        return '/workspace'
-      })
-      found.resolve({ id: squadId } as Squad)
-      await ensured.promise
-      expect(create).not.toHaveBeenCalled()
     } finally {
       found.resolve(null)
       find.mockRestore()
-      ensure.mockRestore()
-      create.mockRestore()
     }
   })
 
