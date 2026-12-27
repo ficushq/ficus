@@ -74,6 +74,8 @@ export interface HostedRelayDependencies<
   /** Durably records a terminal subscribe answer so the revision stays parked across restarts. */
   onSubscribeRejected?(rejection: { connectionId: string; connectionRevision: string; code: string }): Promise<void>
   now?(): number
+  /** A delivery that is acknowledged without being dispatched, because nothing is interested in it. */
+  onIgnored?(delivery: Delivery): void
   onError(code: string): void
 }
 const RENEW_MS = 5 * 60_000
@@ -267,6 +269,7 @@ export class HostedIntegrationRelayRunner<
         (interest) => interest.connectionId === id && this.provider.matchesDelivery(interest, delivery)
       )
       if (current.length) await this.deps.dispatch(delivery, current)
+      else this.deps.onIgnored?.(delivery)
       acknowledgments.push({ id: delivery.id, leaseToken: delivery.leaseToken })
     }
     if (acknowledgments.length) await this.call('ack', { ...owner, deliveries: acknowledgments }, relaySuccessResponse)

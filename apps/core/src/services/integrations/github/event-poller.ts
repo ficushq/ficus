@@ -198,7 +198,7 @@ function collectionRecoveryAction(
   return afterCutoff(item.updated_at, normalizedCutoff) ? 'edited' : undefined
 }
 
-function repositoryFrom(pr: NativeObject, owner: string, repo: string): NativeObject {
+export function repositoryFrom(pr: NativeObject, owner: string, repo: string): NativeObject {
   const native = nested(pr, 'base', 'repo')
   return native && typeof native === 'object'
     ? { ...(native as NativeObject), custom_properties: (native as NativeObject).custom_properties ?? {} }
@@ -240,12 +240,38 @@ export function webhookComment(comment: NativeObject): NativeObject {
   return normalized
 }
 
-function webhookReview(review: NativeObject): NativeObject {
+export function webhookReview(review: NativeObject): NativeObject {
   return {
     ...review,
     ...(typeof review.state === 'string' ? { state: review.state.toLowerCase() } : {}),
     ...(review.user === undefined ? {} : { user: webhookUser(review.user) }),
   }
+}
+
+/** One event per review and version, whichever poll reads it. `review` is already in webhook form. */
+export function reviewEvent(action: string, review: NativeObject, pullRequest: NativeObject, repository: NativeObject) {
+  return synthetic(
+    'pull_request_review',
+    { action, review, pull_request: pullRequest, repository, sender: senderFrom(review) },
+    collectionLogicalIdentity(review),
+    action !== 'submitted'
+  )
+}
+
+/** A pull request that was merged or closed. */
+export function closedEvent(pullRequest: NativeObject, repository: NativeObject) {
+  const merged = pullRequest.merged === true
+  return synthetic(
+    'pull_request',
+    { action: 'closed', number: pullRequest.number, pull_request: pullRequest, repository },
+    {
+      id: pullRequest.id,
+      state: pullRequest.state ?? null,
+      merged,
+      headSha: nested(pullRequest, 'head', 'sha') ?? null,
+      transitionAt: merged ? (pullRequest.merged_at ?? pullRequest.closed_at) : pullRequest.closed_at,
+    }
+  )
 }
 
 function normalizeTimestamp(value: string | null): string | undefined {
@@ -544,14 +570,7 @@ export class GitHubPrEventPoller implements EventPollingCapability<GitHubPrPolli
       const action =
         scan.collections.reviews!.actions?.[id] ??
         (review.state === 'dismissed' ? 'dismissed' : previous ? 'edited' : 'submitted')
-      events.push(
-        synthetic(
-          'pull_request_review',
-          { action, review, pull_request: nextPr, repository, sender: senderFrom(review) },
-          collectionLogicalIdentity(review),
-          action !== 'submitted'
-        )
-      )
+      events.push(reviewEvent(action, review, nextPr, repository))
     }
     for (const [id, comment] of Object.entries(newReviewComments)) {
       const previous = previousReviewComments[id]

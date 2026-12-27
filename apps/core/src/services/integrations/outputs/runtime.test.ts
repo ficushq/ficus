@@ -4622,6 +4622,100 @@ describe('an approval of the delivery pull request at completion-ready', () => {
     expect(await recipients(id)).toEqual([engineer])
   })
 
+  describe('whose event never arrived', () => {
+    const repository = { id: 10, full_name: `${prefix}/repo` }
+    const maintainer = { id: 2, login: 'maintainer', type: 'User' }
+    let read: ReturnType<typeof spyOn>
+    beforeEach(() => {
+      read = spyOn(githubApi, 'githubApiGet').mockImplementation(
+        async <T>(_path: string, squad: string): Promise<T | null> => (squad === squadId ? repository : null) as T
+      )
+    })
+    afterEach(() => read.mockRestore())
+
+    const submitted = (number: number, state: 'approved' | 'changes_requested') => ({
+      type: 'pull_request_review',
+      payload: {
+        action: 'submitted',
+        repository,
+        sender: maintainer,
+        pull_request: {
+          id: number,
+          number,
+          title: 'Fixture',
+          state: 'open',
+          merged: false,
+          user: { id: 3, login: 'author', type: 'User' },
+          head: { sha: HEAD },
+          base: { ref: 'main', repo: repository },
+          updated_at: new Date(Date.now() - 300_000).toISOString(),
+        },
+        review: {
+          id: number * 10,
+          user: maintainer,
+          state,
+          body: 'Reviewed.',
+          commit_id: HEAD,
+          author_association: 'MEMBER',
+          submitted_at: new Date(Date.now() - 300_000).toISOString(),
+        },
+      },
+    })
+    /** As the checks poll emits it. */
+    const polled = (event: ReturnType<typeof submitted>) => ({
+      ...event,
+      githubObservation: { kind: 'poll' as const, late: true },
+    })
+    /** Late events are held together for a minute. */
+    async function settle(id: string) {
+      await db
+        .update(integrationOutputDeliveries)
+        .set({ createdAt: new Date(Date.now() - 120_000) })
+        .where(eq(integrationOutputDeliveries.workStreamId, id))
+      await reconcileOutputDeliveries(id)
+    }
+
+    for (const [state, number] of [
+      ['approved', 3246],
+      ['changes_requested', 3247],
+    ] as const)
+      test(`${state}: the agent it concerns hears once, also when the event still comes`, async () => {
+        const { publishDeliveredGitHubEvent, publishPolledGitHubEvent } = await import('../github/ingress')
+        const { id, engineer, reviewer } = await approvedForDelivery(number)
+        const event = submitted(number, state)
+        const authority = { squadId, connectionId: fixtureConnectionId }
+        await publishPolledGitHubEvent(polled(event), authority, false)
+        await settle(id)
+        expect(await recipients(id)).toEqual([state === 'approved' ? reviewer : engineer])
+        const [row] = await deliveries(id)
+        const [message] = await db.select().from(inbox).where(eq(inbox.id, row!.targets[0]!.inboxId))
+        expect(message!.content).toContain('this review arrived late')
+        expect((await getFlow(id))!.state.status).toBe('completion-ready')
+
+        await publishDeliveredGitHubEvent(
+          { ...event, githubObservation: { kind: 'webhook', deliveryId: 'relayed-late' } },
+          { kind: 'connection', ...authority }
+        )
+        await publishPolledGitHubEvent(polled(event), authority, false)
+        await settle(id)
+        expect(await deliveries(id)).toHaveLength(1)
+      })
+
+    test('nothing is read back when the event had arrived', async () => {
+      const { publishDeliveredGitHubEvent, publishPolledGitHubEvent } = await import('../github/ingress')
+      const { id, reviewer } = await approvedForDelivery(3248)
+      const event = submitted(3248, 'approved')
+      const authority = { squadId, connectionId: fixtureConnectionId }
+      await publishDeliveredGitHubEvent(
+        { ...event, githubObservation: { kind: 'webhook', deliveryId: 'in-time' } },
+        { kind: 'connection', ...authority }
+      )
+      expect(await recipients(id)).toEqual([reviewer])
+      expect(await publishPolledGitHubEvent(polled(event), authority, false)).toEqual([])
+      expect(await deliveries(id)).toHaveLength(1)
+    })
+  })
+
   test('admits a parked stream for the delivery participant', async () => {
     const { id, engineer, reviewer } = await approvedForDelivery(3245)
     await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, id))

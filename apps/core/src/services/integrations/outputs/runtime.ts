@@ -99,6 +99,7 @@ import {
   type EarlierEvent,
 } from './earlier-events'
 import { deliveredTogether, deliverLateOutputs, lateDeliveryHeld } from './late-delivery'
+import { logReviewIgnored, logStoredReviewIgnored } from '../github/review-trace'
 import { isOvertakenGitHubEvent, isStateNotice, observedChange } from '../github/overtaken'
 export { outputRecipients } from './routing-audience'
 
@@ -207,11 +208,20 @@ export async function publishIntegrationOutputs(
   /** Ingress-owned refinement of the normalized facts from its own live probe (never payload claims). */
   refine?: (facts: IntegrationOutputFact[]) => IntegrationOutputFact[]
 ) {
-  if (!(await isIntegrationEnabled(integration))) return []
+  if (!(await isIntegrationEnabled(integration))) {
+    if (integration === 'github') logReviewIgnored(input, 'the GitHub integration is turned off')
+    return []
+  }
   const adapter = integrationOutputRegistry.adapter(integration)
   if (!adapter) return []
   const eventIds: string[] = []
   const normalized = adapter.normalize(input)
+  if (integration === 'github' && !normalized.length)
+    logReviewIgnored(
+      input,
+      'the payload or its action has nothing to publish',
+      authority.kind === 'connection' ? authority.squadId : undefined
+    )
   for (const fact of refine ? refine(normalized) : normalized)
     eventIds.push((await publishIntegrationOutput(integration, fact, authority))!)
   if (!eventIds.length) return []
@@ -637,10 +647,12 @@ async function routeOutputEvent(event: Event, only?: string[]): Promise<boolean>
 async function settleUnroutableOutput(source: Event, reason: string) {
   if (reason === GITHUB_OUTPUT_SUPPRESSED) await recordSkippedOutputDeliveries(source)
   if (reason === GITHUB_OUTPUT_OVERTAKEN) await recordSkippedOutputDeliveries(source, OVERTAKEN_DELIVERY_REASON)
-  await db
+  const settled = await db
     .update(integrationOutputEvents)
     .set({ matchedAt: new Date(), lastErrorCode: reason })
     .where(and(eq(integrationOutputEvents.id, source.id), isNull(integrationOutputEvents.matchedAt)))
+    .returning({ id: integrationOutputEvents.id })
+  if (settled.length) logStoredReviewIgnored(source, reason)
 }
 
 /**
@@ -701,7 +713,7 @@ async function finalizeOutputRouting(event: Event) {
   // A send refused under its final lock (proof or connection validation lapsed mid-route) is not
   // "routed nowhere": leave the event unmatched so the next pass re-verifies and retries it.
   if (refused) return
-  await db
+  const settled = await db
     .update(integrationOutputEvents)
     .set({
       matchedAt: new Date(),
@@ -715,6 +727,14 @@ async function finalizeOutputRouting(event: Event) {
         sql`${integrationOutputEvents.fact} = ${JSON.stringify(event.fact)}::jsonb`
       )
     )
+    .returning({ id: integrationOutputEvents.id })
+  if (!settled.length || event.fact.output !== 'pull_request.reviewed') return
+  const [delivery] = await db
+    .select({ id: integrationOutputDeliveries.id })
+    .from(integrationOutputDeliveries)
+    .where(eq(integrationOutputDeliveries.eventId, event.id))
+    .limit(1)
+  if (!delivery) logStoredReviewIgnored(await githubMatchingEvent(db, event), 'none follows it')
 }
 
 /** One existence row, including terminal newer observations outside the bounded renewal cohort. */

@@ -32,10 +32,52 @@ async function assignedGitHubConnection(
   return row?.connection
 }
 
-/** Preserve a declared relay interest across validation expiry; this never returns credentials or authorizes delivery. */
+/** Identity of the squad's validated account, across validation expiry; never returns credentials or authorizes delivery. */
 export async function resolveGitHubRelayAssignment(squadId: string, expectedConnectionId?: string) {
   const connection = await assignedGitHubConnection(squadId, expectedConnectionId, false)
   return connection ? { id: connection.id } : undefined
+}
+
+/**
+ * An enabled, authorized account, through the states a healthy one passes while its token is refreshed
+ * or cannot be validated for a moment. Not for calling GitHub: {@link liveGitHubConnectionPredicate}.
+ */
+function lastingGitHubConnectionPredicate() {
+  return and(
+    eq(integrationConnections.providerKey, 'github'),
+    eq(integrationConnections.adapterVersion, 1),
+    eq(integrationConnections.clientAuthority, resolveOAuthAuthority()),
+    eq(integrationConnections.enabled, true),
+    integrationEnabledPredicate(),
+    inArray(integrationConnections.authState, ['authenticated', 'invalid']),
+    inArray(integrationConnections.healthState, ['healthy', 'degraded'])
+  )
+}
+
+/**
+ * The account a squad's hosted relay subscription belongs to. It must outlast a token refresh: an
+ * interest that disappears for a moment unsubscribes the account, and the platform then deletes what
+ * it had queued and does not queue what GitHub sends until the account is subscribed again. Pulling
+ * and publishing still need the live account ({@link resolveGitHubConnection}).
+ */
+export async function resolveGitHubRelayInterest(squadId: string, expectedConnectionId?: string) {
+  await reconcileSquadIntegration(squadId, 'github')
+  const [row] = await db
+    .select({ id: integrationConnections.id })
+    .from(integrationConnectionAssignments)
+    .innerJoin(integrationConnections, eq(integrationConnections.id, integrationConnectionAssignments.connectionId))
+    .where(
+      and(
+        eq(integrationConnectionAssignments.squadId, squadId),
+        eq(integrationConnectionAssignments.providerKey, 'github'),
+        lastingGitHubConnectionPredicate(),
+        expectedConnectionId
+          ? eq(integrationConnections.id, expectedConnectionId)
+          : eq(integrationConnectionAssignments.isDefault, true)
+      )
+    )
+    .limit(1)
+  return row
 }
 
 /**
@@ -68,13 +110,7 @@ export async function resolveGitHubAuthorAssignment(squadId: string) {
         eq(integrationConnectionAssignments.squadId, squadId),
         eq(integrationConnectionAssignments.providerKey, 'github'),
         eq(integrationConnectionAssignments.isDefault, true),
-        eq(integrationConnections.providerKey, 'github'),
-        eq(integrationConnections.adapterVersion, 1),
-        eq(integrationConnections.clientAuthority, resolveOAuthAuthority()),
-        eq(integrationConnections.enabled, true),
-        integrationEnabledPredicate(),
-        inArray(integrationConnections.authState, ['authenticated', 'invalid']),
-        inArray(integrationConnections.healthState, ['healthy', 'degraded'])
+        lastingGitHubConnectionPredicate()
       )
     )
     .limit(1)

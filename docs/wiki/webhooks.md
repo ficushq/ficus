@@ -202,9 +202,13 @@ A delivery can be stored and still be unfinished when its gap is read back. Whic
 
 Not read back: pushes, Dependabot alerts, labels and assignments on pull requests, deleted comments, and a pull request that was reopened. Issue assignments, labels and state are polled at all times (see [Automatic GitHub watches](#automatic-github-watches)).
 
-Instances that get their events through the hosted relay need none of this second part: the platform queues deliveries until Ficus acknowledges them, which it does after processing. It stops queueing for an instance that has been offline for 24 hours, and what happens after that is not read back.
+Instances that get their events through the hosted relay need none of this second part: the platform queues deliveries until Ficus acknowledges them, which it does after processing. It stops queueing for an instance that has been offline for 24 hours, and what happens after that is not read back. The subscription lasts through a refresh of the account's token: it ends only when the account is disabled, detached or rejected by GitHub, because the platform deletes what it had queued for a subscription that ends.
 
 GitHub's own redelivery API was not used. It needs to manage webhooks: the _Webhooks_ permission or `admin:repo_hook` for each repository, or the private key of a GitHub App for the App's webhook. Ficus has neither, and asking every account for them is a larger grant than reading pull requests, which it can already do.
+
+**One event that never came.** A single delivery can be lost without leaving a gap. While a completion-ready stream waits for its pull request, the checks poll therefore also reads each reviewer's latest verdict and whether the pull request was merged or closed, and reads back what no event had brought. See [Noticing a review or a merge without its event](workflows.md#noticing-a-review-or-a-merge-without-its-event).
+
+**Reviews leave a trace.** A review that a delivery brought is stored as an output event, or one line of the Core log (`[github-reviews]`) says why it was ignored: the integration is turned off, the account cannot read the repository, no squad follows it, the account was reconnected since, or it had been read back before. A review that was stored and reached no work stream gets such a line too, with the event's ID. The line names the review, the pull request and GitHub's delivery ID, never the text or the author. Reviews that the hosted relay hands over are logged when they arrive, so the log also tells whether one did.
 
 **Arriving late.** Such an event is recorded like any other, with these differences:
 

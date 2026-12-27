@@ -11,7 +11,21 @@ export async function dispatchVerifiedWebhookContext(
 ): Promise<void> {
   // The Linear agent app's webhook belongs to the `linear` integration.
   const integration = ctx.provider === 'linear-app' ? 'linear' : ctx.provider
-  if (firstPartyIntegrationPlugin(integration) && !(await isIntegrationEnabled(integration))) return
+  if (firstPartyIntegrationPlugin(integration) && !(await isIntegrationEnabled(integration))) {
+    if (integration === 'github') {
+      const { logReviewIgnored } = await import('../integrations/github/review-trace')
+      const deliveryId = ctx.headers['x-github-delivery']
+      logReviewIgnored(
+        {
+          type: ctx.eventType,
+          payload: ctx.payload,
+          ...(deliveryId ? { githubObservation: { kind: 'webhook' as const, deliveryId } } : {}),
+        },
+        'the GitHub integration is turned off'
+      )
+    }
+    return
+  }
   const { publishIntegrationOutputs } = await import('../integrations/outputs/runtime')
   if (options.skipOutputs) ctx.integrationHandledSquadIds = options.handledSquadIds ?? []
   else if (ctx.provider === 'github') {

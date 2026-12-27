@@ -4,6 +4,8 @@ import { db, workStreams, workStreamFlowRuns } from '../../../db'
 import { eventEmitter } from '../../../lib/infra/event-emitter'
 import { awaitsCodeHostDelivery } from '../../workflows/delivery-state'
 import type { EventPollingWatch } from '../event-polling-runner'
+import { nudgeChecksWatch } from './checks-nudge'
+import { prChecksResourceKey } from './pr-checks'
 import { readGitHubDeliverySnapshot, type GitHubDeliverySnapshot } from './delivery-presentation'
 
 /**
@@ -33,6 +35,12 @@ export async function notifyDeliverySnapshotChanged(
     return JSON.stringify(fields)
   }
   if (before && current && semantic(before) === semantic(current)) return
+  // A review or the end of the pull request shows here first. The checks poll finds out whether its
+  // event arrived (delivery-read-back.ts), and may otherwise not be due for ten minutes.
+  if (current && (before?.reviewDecision !== current.reviewDecision || before.state !== current.state))
+    await nudgeChecksWatch(
+      prChecksResourceKey(current.squadId, current.connectionId, current.repository, current.number)
+    )
   const candidates = await db
     .select({
       id: workStreams.id,

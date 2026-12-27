@@ -108,7 +108,7 @@ import { DbEventPollingCursorStore } from './db-event-polling-cursor-store'
 import { DbEventPollingDispatchStore } from './db-event-polling-dispatch-store'
 import { GitHubPrWatchPolicy } from './github/watch-policy'
 import { githubWebhookGap } from './github/webhook-gap'
-import { publishReadBackGitHubEvent } from './github/ingress'
+import { publishPolledGitHubEvent } from './github/ingress'
 import { discoverGitHubRelayInterests } from './relay/github-interests'
 import { webhookDeliveryHealth, webhookDeliveryIssues } from '../webhooks/retry'
 import { nudgeGitHubChecks } from './github/checks-nudge'
@@ -546,13 +546,9 @@ export const integrationEventPollingRuntime = new EventPollingRunner({
   observe: async (event, watch) => {
     const assignment = { connectionId: watch.connection.id, squadId: watch.connection.squadId }
     const handled =
-      watch.providerKey === 'github' && watch.catchUpRound !== undefined
-        ? await publishReadBackGitHubEvent(event, assignment)
-        : await publishIntegrationOutputs(
-            watch.providerKey,
-            watch.providerKey === 'github' ? { ...event, githubObservation: { kind: 'poll' } } : event,
-            { kind: 'connection', ...assignment }
-          )
+      watch.providerKey === 'github'
+        ? await publishPolledGitHubEvent(event, assignment, watch.catchUpRound !== undefined)
+        : await publishIntegrationOutputs(watch.providerKey, event, { kind: 'connection', ...assignment })
     observedPollingSquads.set(event, handled)
     // Without webhooks, a polled push is what says that the commit's checks start over.
     if (watch.providerKey === 'github') await nudgeGitHubChecks(event)
