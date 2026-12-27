@@ -4,7 +4,8 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { db, roleAssignments, roles, users } from '../../db'
 import { and, eq, inArray } from 'drizzle-orm'
-import { createTestUser } from '../../test-utils'
+import { assignRole, createTestUser } from '../../test-utils'
+import { resolvePermissions } from '../rbac/permissions'
 import { DEMO_REVIEWER_EMAIL } from '../demo/reviewer'
 import { RoleSync } from './role-sync'
 
@@ -100,6 +101,21 @@ describe('RoleSync', () => {
     for (const slug of ['default-manager', 'operator']) {
       const [row] = await db.select().from(roles).where(eq(roles.slug, slug))
       expect(row!.permissions).toContain('storage:read')
+    }
+  })
+
+  test('an updated role applies at once to someone whose permissions are cached', async () => {
+    await sync.sync()
+    const [viewer] = await db.update(roles).set({ permissions: [] }).where(eq(roles.slug, 'viewer')).returning()
+    const user = await createTestUser()
+    try {
+      await assignRole({ userId: user.id, roleId: viewer!.id, scope: 'system' })
+      const identity = { type: 'user' as const, userId: user.id }
+      expect(await resolvePermissions(identity)).toEqual([])
+      await sync.sync()
+      expect(await resolvePermissions(identity)).toContain('squads:read')
+    } finally {
+      await db.delete(users).where(eq(users.id, user.id))
     }
   })
 

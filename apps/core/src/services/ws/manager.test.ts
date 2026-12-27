@@ -1,7 +1,17 @@
 import { describe, test, expect, beforeEach, afterEach, mock } from 'bun:test'
 import { eq } from 'drizzle-orm'
 import { db } from '../../db'
-import { agents, agentTypes, assistantConversations, squads, systemTokens, users } from '../../db/schema'
+import {
+  agents,
+  agentTypes,
+  assistantConversations,
+  roleAssignments,
+  squads,
+  systemTokens,
+  users,
+} from '../../db/schema'
+import { assignRole, cleanupTestRbac, createTestRole, createTestUser } from '../../test-utils'
+import { holdNextSelects } from '../../test-utils/held-select'
 import { WebSocketManager } from './manager'
 import type { Identity } from '../rbac'
 
@@ -1188,6 +1198,147 @@ describe('WebSocketManager', () => {
     await waitForSentFrame(ws, 'squadActivity.accessRevoked for squads:read')
     expect(JSON.parse(ws.send.mock.calls[0][0] as string)).toMatchObject({ event: 'squadActivity.accessRevoked' })
     expect(manager.getDiagnostics().subscriptions).toBe(0)
+  })
+
+  describe('access that changes while a check is running', () => {
+    const prefix = `ws-access-${crypto.randomUUID()}`
+    afterEach(() => cleanupTestRbac(prefix))
+
+    /** A connected person, with a role that sees every squad or without it, and a way to change that. */
+    async function person(hasAccess: boolean) {
+      const user = await createTestUser({ prefix })
+      const role = await createTestRole({ prefix, permissions: ['squads:read'] })
+      const set = async (access: boolean) => {
+        if (access) await assignRole({ userId: user.id, roleId: role.id, scope: 'system' })
+        else await db.delete(roleAssignments).where(eq(roleAssignments.subjectId, user.id))
+        manager.invalidateAccessCache()
+      }
+      await set(hasAccess)
+      const ws = openSocket()
+      return { ws, client: manager.addClient(ws, { type: 'user', userId: user.id }), set }
+    }
+    const sent = (ws: ReturnType<typeof openSocket>) =>
+      (ws.send.mock.calls as Array<[string]>).map(([message]) => JSON.parse(message))
+
+    test.each([
+      { change: 'taken away', access: false },
+      { change: 'granted', access: true },
+    ])('an event being delivered, and the next one, follow access that was $change', async ({ access }) => {
+      const { ws, client, set } = await person(!access)
+      await manager.subscribe(client, 'squads')
+      ws.send.mockClear()
+      const held = holdNextSelects()
+      try {
+        const delivery = manager.broadcast('squads', 'squad.updated', { squadId: squadAId })
+        await held.read
+        await set(access)
+        held.release()
+        await delivery
+      } finally {
+        held.release()
+      }
+      expect(ws.send).toHaveBeenCalledTimes(access ? 1 : 0)
+      await manager.broadcast('squads', 'squad.updated', { squadId: squadAId })
+      expect(ws.send).toHaveBeenCalledTimes(access ? 2 : 0)
+    })
+
+    test.each([
+      { change: 'taken away', access: false },
+      { change: 'granted', access: true },
+    ])('a subscription is answered with access that was $change', async ({ access }) => {
+      const { ws, client, set } = await person(!access)
+      const topic = `squads:${squadAId}`
+      const held = holdNextSelects()
+      try {
+        const subscription = manager.subscribe(client, topic)
+        await held.read
+        await set(access)
+        held.release()
+        await subscription
+      } finally {
+        held.release()
+      }
+      expect(sent(ws)).toEqual([
+        access
+          ? { type: 'subscribed', topic }
+          : { type: 'error', code: 'FORBIDDEN_TOPIC', topic, message: 'Forbidden topic' },
+      ])
+    })
+
+    const activityTopic = `squadActivity:${squadAId}`
+    const full = { agentsRead: true, workstreamsRead: true, inbox: { mode: 'none' as const } }
+
+    /** A manager whose Activity access reads wait for the test to answer them, in order. */
+    function activityManager() {
+      const lookups: Array<ReturnType<typeof Promise.withResolvers<typeof full | null>>> = []
+      const activity = new WebSocketManager(() => {
+        const lookup = Promise.withResolvers<typeof full | null>()
+        lookups.push(lookup)
+        return lookup.promise
+      })
+      /** Resolves once `count` reads have started; each starts within a few microtasks. */
+      const asked = async (count: number) => {
+        for (let turn = 0; turn < 100 && lookups.length < count; turn++) await Promise.resolve()
+        expect(lookups).toHaveLength(count)
+      }
+      const ws = openSocket()
+      return { activity, lookups, asked, ws, client: activity.addClient(ws, adminIdentity) }
+    }
+
+    test.each([
+      { change: 'still held', access: full },
+      { change: 'taken away', access: null },
+    ])('an Activity subscription is answered when access was $change', async ({ access }) => {
+      const { activity, lookups, asked, ws, client } = activityManager()
+      const subscription = activity.subscribe(client, activityTopic)
+      activity.invalidateAccessCache()
+      lookups[0]!.resolve(full)
+      await asked(2)
+      lookups[1]!.resolve(access)
+      await subscription
+      expect(sent(ws)).toEqual([
+        access
+          ? { type: 'subscribed', topic: activityTopic }
+          : { type: 'error', code: 'FORBIDDEN_TOPIC', topic: activityTopic, message: 'Forbidden topic' },
+      ])
+      expect(activity.getDiagnostics().activityTopicGenerations).toBe(access ? 1 : 0)
+    })
+
+    test.each([
+      { change: 'still held', access: full, event: 'squadActivity.projected' },
+      { change: 'taken away', access: null, event: 'squadActivity.accessRevoked' },
+    ])('an Activity row being delivered follows access that was $change', async ({ access, event }) => {
+      const { activity, lookups, asked, ws, client } = activityManager()
+      const subscription = activity.subscribe(client, activityTopic)
+      lookups[0]!.resolve(full)
+      await subscription
+      ws.send.mockClear()
+      const delivery = activity.broadcastActivity({
+        squadId: squadAId,
+        operation: 'upsert',
+        item: {
+          id: `30:${crypto.randomUUID()}`,
+          at: new Date().toISOString(),
+          agentId: null,
+          agentTypeId: null,
+          kind: 'workstream',
+          summary: 'row',
+          preview: [{ text: 'row' }],
+          ref: { type: 'workstream', workStreamId: crypto.randomUUID() },
+        },
+        quietEligible: true,
+        accessScope: 'workstreams',
+        inboxRecipientId: null,
+        agentTypeRequiresAgentsRead: false,
+      })
+      activity.invalidateAccessCache() // reads for its own revalidation: lookups[2]
+      lookups[1]!.resolve(full)
+      await asked(4)
+      lookups[3]!.resolve(access)
+      await delivery
+      lookups[2]!.resolve(access)
+      expect(sent(ws).map((frame) => frame.event)).toEqual([event])
+    })
   })
 
   describe('Action Center invalidation', () => {
