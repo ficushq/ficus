@@ -370,24 +370,34 @@ its connection is removed. The [revocation worker](../../apps/core/src/services/
 then ends it at the provider, unless a live connection depends on it. Every stored connection counts as
 live, also a disabled one. Right before the call the worker checks, in this order:
 
-| Finding                                                                             | What happens                                                                     | Recorded reason        |
-| ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ---------------------- |
-| A connection holds the same access or refresh token, manual credentials included    | No remote call. The copy is deleted; the connection's own removal ends the token | `token_in_use`         |
-| A connection still points at this very credential                                   | The grant is kept and looked at again                                            | `credential_in_use`    |
-| The provider says the token belongs to the installation of a connection             | The same                                                                         | `installation_in_use`  |
-| Only the access token expired, so the provider cannot say whose refresh token it is | The same                                                                         | `installation_unknown` |
-| The provider refuses the token already                                              | No remote call, the copy is deleted                                              | `invalid_auth`         |
-| The check fails                                                                     | Retry with backoff, no remote call                                               | the failure's code     |
-| None of these                                                                       | The grant is revoked                                                             |                        |
+| Finding                                                                                                                          | What happens                                                                     | Recorded reason             |
+| -------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | --------------------------- |
+| A connection holds the same access or refresh token, manual credentials included                                                 | No remote call. The copy is deleted; the connection's own removal ends the token | `token_in_use`              |
+| A connection still points at this very credential                                                                                | The grant is kept and looked at again                                            | `credential_in_use`         |
+| The provider says the token belongs to the installation of a connection                                                          | The same                                                                         | `installation_in_use`       |
+| The provider cannot say whose token it is: only the access token expired, or the answer is an error that a retry does not change | The same                                                                         | `installation_unknown`      |
+| A hosted authorization of the provider is open, and the grant belongs to the hosted app                                          | The grant is kept and looked at again after a minute                             | `authorization_in_progress` |
+| The provider refuses the token already                                                                                           | No remote call, the copy is deleted                                              | `invalid_auth`              |
+| The check fails                                                                                                                  | Retry with backoff, no remote call                                               | the failure's code          |
+| None of these                                                                                                                    | The grant is revoked                                                             |                             |
 
-A kept grant is looked at once a day and as soon as an OAuth connection of its provider is removed. The
+Except for an open authorization, a kept grant is looked at once a day and as soon as an OAuth connection of its provider is removed. The
 reason is in the job's `last_error_code`, and in an `oauth_revoke_skipped` audit event that names the
-connection the grant depends on. Tokens are compared in memory and never logged.
+connection the grant depends on, if there is one. Tokens are compared in memory and never logged.
 
-**A reconnect during a revocation.** The worker holds the lease `revocation:<provider>` from the check
-until the call has finished. An install of a provider with installations takes the same lease before the code
-exchange and keeps it until the connection is stored. So an install either stores its token before the
-check, or exchanges its code after the revocation and gets a token that works.
+**A connect or reconnect during a revocation.** The worker holds the lease `revocation:<provider>` from
+the check until the call has finished. An install of a provider with installations takes the same lease and
+keeps it until the connection is stored. What that covers depends on who exchanges the code:
+
+- **Self-hosted:** Core exchanges the code while it holds the lease. An install either stores its token
+  before the check, or exchanges its code after the revocation and gets a token that works.
+- **Hosted** (the only way for the Ficus Slack app): the Platform exchanges the code, and Core redeems the
+  token later, so the token exists before the install takes the lease. The worker therefore also waits while
+  a hosted authorization of the provider is open in `integration_oauth_states`. One that nobody completes
+  stops counting after 10 minutes. One that Core has started to redeem can be retried, and counts until it
+  is installed, has failed for good, or its 24-hour recovery period ends. One gap remains: an authorization
+  that is started and approved while a revocation call is already on its way can receive the token that the
+  call ends. That connect fails, and connecting again works.
 
 **Removing a connection** answers `204`, or `200` with `accessKeptFor`, the name of another connection
 that uses the same token or installation. The settings page and the CLI show it. The answer is for

@@ -30,6 +30,8 @@ interface HarnessOptions {
   validate?: (installation: string) => ProviderValidation
   lease?: { runExclusive<T>(resource: string, operation: () => Promise<T>): Promise<T> }
   listFails?: boolean
+  authority?: 'local' | 'platform_broker'
+  authorizing?: boolean
 }
 
 function createHarness(error?: Error, options: HarnessOptions = {}) {
@@ -37,7 +39,7 @@ function createHarness(error?: Error, options: HarnessOptions = {}) {
     id: 'job-1',
     providerKey: 'notion',
     adapterVersion: 1,
-    clientAuthority: 'local' as const,
+    clientAuthority: options.authority ?? ('local' as const),
     credentialRef: '__integration-credential:test',
     authorizationFlowId: null,
     attempts: 0,
@@ -89,6 +91,7 @@ function createHarness(error?: Error, options: HarnessOptions = {}) {
         }))
       },
     },
+    hasOpenBrokerAuthorization: async () => options.authorizing ?? false,
     lease: options.lease ?? {
       runExclusive: (resource, operation) => {
         leased.push(resource)
@@ -224,6 +227,7 @@ describe('IntegrationRevocationWorker', () => {
     }
     const worker = new IntegrationRevocationWorker({
       connections: { list: async () => [] },
+      hasOpenBrokerAuthorization: async () => false,
       lease: { runExclusive: (_resource, operation) => operation() },
       repository,
       credentials: {
@@ -338,6 +342,7 @@ describe('IntegrationRevocationWorker', () => {
     }
     const worker = new IntegrationRevocationWorker({
       connections: { list: async () => [] },
+      hasOpenBrokerAuthorization: async () => false,
       lease: { runExclusive: (_resource, operation) => operation() },
       repository,
       credentials: {
@@ -496,6 +501,38 @@ describe('a retired grant and the live connections of its provider', () => {
     expect(h.revokeCalls).toEqual([])
     expect(h.completed).toEqual([])
     expect(h.failed).toEqual([{ code, attempts: 1 }])
+  })
+
+  test.each(['capability_or_resource_denied', 'invalid_response'])(
+    'an answer that will not change (%s) waits instead of being retried',
+    async (code) => {
+      const h = createHarness(undefined, { live: [newer], validate: () => ({ ok: false, code }) })
+      await h.worker.runOnce()
+      expect(h.revokeCalls).toEqual([])
+      expect(h.failed).toEqual([{ code: 'installation_unknown', attempts: 0 }])
+      expect(h.delays).toEqual([24 * HOUR])
+    }
+  )
+
+  test('a grant of the hosted app waits a minute for an open hosted authorization', async () => {
+    const h = createHarness(undefined, { validate: other, authority: 'platform_broker', authorizing: true })
+    await h.worker.runOnce()
+    expect(h.revokeCalls).toEqual([])
+    expect(h.cleanup).toEqual([])
+    expect(h.failed).toEqual([{ code: 'authorization_in_progress', attempts: 0 }])
+    expect(h.delays).toEqual([60_000])
+    expect(h.audits).toEqual([
+      expect.objectContaining({ action: 'oauth_revoke_skipped', code: 'authorization_in_progress' }),
+    ])
+  })
+
+  test.each([
+    ['a grant of a self-hosted app', { validate: other, authority: 'local', authorizing: true }],
+    ['a provider with independent tokens', { authority: 'platform_broker', authorizing: true }],
+  ] as Array<[string, HarnessOptions]>)('%s does not wait for a hosted authorization', async (_name, options) => {
+    const h = createHarness(undefined, options)
+    await h.worker.runOnce()
+    expect(h.revokeCalls).toHaveLength(1)
   })
 
   test('a job whose lease ran out while it waited is left to its next owner', async () => {

@@ -384,6 +384,7 @@ export const integrationRevocationWorker = new IntegrationRevocationWorker({
   },
   revocationTransports: oauthRevocationTransports,
   connections: { list: (providerKey) => integrationConnectionRepository.list(providerKey) },
+  hasOpenBrokerAuthorization: (providerKey) => oauthStates.hasOpenBrokerAuthorization(providerKey),
   // Shorter than an install waits, so that the worker is the one that yields.
   lease: new ConnectionAuthorizationLease({ acquireTimeoutMs: 5_000 }),
   audit: integrationAuditRecorder,

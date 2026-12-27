@@ -265,6 +265,7 @@ test('legacy personal revocation obligations are locally disposed even if anothe
     let revokes = 0
     const worker = new IntegrationRevocationWorker({
       connections: { list: async () => [] },
+      hasOpenBrokerAuthorization: async () => false,
       lease: { runExclusive: (_resource, operation) => operation() },
       repository: new DbIntegrationRevocationRepository([h.credentialRef]),
       credentials: store,
@@ -370,6 +371,7 @@ test.each(['local', 'platform_broker'] as const)(
         revokes = 0
       const worker = new IntegrationRevocationWorker({
         connections: { list: async () => [] },
+        hasOpenBrokerAuthorization: async () => false,
         lease: { runExclusive: (_resource, operation) => operation() },
         repository: new DbIntegrationRevocationRepository([h.credentialRef]),
         credentials: store,
@@ -423,6 +425,7 @@ test('expiry sweeping of a staged personal grant cannot indirectly call provider
     let resolves = 0
     const worker = new IntegrationRevocationWorker({
       connections: { list: async () => [] },
+      hasOpenBrokerAuthorization: async () => false,
       lease: { runExclusive: (_resource, operation) => operation() },
       repository: new DbIntegrationRevocationRepository([h.credentialRef]),
       credentials: getSecretStore(),
@@ -475,6 +478,7 @@ test('a pending personal disposal obligation retains its purpose receipt until l
     let revokes = 0
     const worker = new IntegrationRevocationWorker({
       connections: { list: async () => [] },
+      hasOpenBrokerAuthorization: async () => false,
       lease: { runExclusive: (_resource, operation) => operation() },
       repository: new DbIntegrationRevocationRepository([h.credentialRef]),
       credentials: getSecretStore(),
@@ -537,6 +541,7 @@ test('ordinary GitHub integration revocation still invokes its persisted-authori
     let revokes = 0
     const worker = new IntegrationRevocationWorker({
       connections: { list: async () => [] },
+      hasOpenBrokerAuthorization: async () => false,
       lease: { runExclusive: (_resource, operation) => operation() },
       repository: new DbIntegrationRevocationRepository([h.credentialRef]),
       credentials: store,

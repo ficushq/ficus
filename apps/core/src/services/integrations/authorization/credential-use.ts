@@ -8,7 +8,7 @@ export type InstallationIds = Readonly<Record<string, string | number>>
  * Why a retired grant is kept instead of revoked, until a connection of its provider is removed:
  * - `credential_in_use`: a connection still points at this very credential.
  * - `installation_in_use`: a connection belongs to the installation that the revocation could end.
- * - `installation_unknown`: a connection might belong to it, and the provider can no longer tell.
+ * - `installation_unknown`: a connection might belong to it, and the provider does not tell.
  */
 export const WAITING_REVOCATION_CODES = ['credential_in_use', 'installation_in_use', 'installation_unknown'] as const
 export type WaitingRevocationCode = (typeof WAITING_REVOCATION_CODES)[number]

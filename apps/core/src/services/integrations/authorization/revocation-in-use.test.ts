@@ -4,8 +4,10 @@ import { eq, inArray, like } from 'drizzle-orm'
 import {
   db,
   integrationAuditEvents,
+  integrationAuthorizationFlowReceipts,
   integrationConnections,
   integrationCredentialCleanupJobs,
+  integrationOauthStates,
   integrationRevocationJobs,
   secrets,
   users,
@@ -19,6 +21,8 @@ import { OAuthConnectionAuthorizer } from './connection-authorizer'
 import { ConnectionAuthorizationLease } from './connection-lease'
 import { parseOAuthCredential } from './credential-bundle'
 import { findSharedAccess } from './credential-use'
+import { DbOAuthStateRepository } from './db-state-repository'
+import { DbAuthorizationFlowReceiptRepository } from './flow-repository'
 import { RevocationArtifactStager } from './revocation-artifact-stager'
 import { DbIntegrationRevocationRepository, IntegrationRevocationWorker } from './revocation-worker'
 import type { OAuthStateRecord } from './state-repository'
@@ -55,6 +59,10 @@ afterEach(async () => {
   await db
     .delete(integrationCredentialCleanupJobs)
     .where(inArray(integrationCredentialCleanupJobs.credentialRef, created))
+  await db.delete(integrationOauthStates).where(eq(integrationOauthStates.providerKey, PROVIDER))
+  await db
+    .delete(integrationAuthorizationFlowReceipts)
+    .where(eq(integrationAuthorizationFlowReceipts.providerKey, PROVIDER))
   await db.delete(secrets).where(inArray(secrets.key, created))
   await db.delete(users).where(eq(users.id, userId))
   if (priorKey === undefined) delete process.env.FICUS_ENCRYPTION_KEY
@@ -108,6 +116,8 @@ function harness() {
   })
   const plugin = { ...notion, key: PROVIDER } as unknown as typeof notion
   const secretsOf = getSecretStore()
+  const states = new DbOAuthStateRepository()
+  const receipts = new DbAuthorizationFlowReceiptRepository()
   let failInstall = false
   const connectionService = new IntegrationConnectionService({
     repository,
@@ -127,25 +137,37 @@ function harness() {
             : null,
       }),
   })
-  const authorizer = new OAuthConnectionAuthorizer({
-    identity: (value) => ({ workspaceId: value.workspaceId }),
-    repository: {
-      get: (id) => repository.get(id),
-      getByAuthorizationFlow: (id) => repository.getByAuthorizationFlow(id),
-      list: (key) => repository.list(key),
-      installAuthorizedMaterial: async (input) =>
-        failInstall ? { status: 'changed' } : repository.installAuthorizedMaterial(input),
-      enqueueRevocation: (input) => repository.scheduleRevocation(input),
-      ownsRevocation: (input) => repository.ownsRevocation(input),
-      abandonPendingAuthorization: (input) => repository.abandonPendingAuthorization(input),
+  const authorizerFor = (authority: 'local' | 'platform_broker') =>
+    new OAuthConnectionAuthorizer({
+      identity: (value) => ({ workspaceId: value.workspaceId }),
+      repository: {
+        get: (id) => repository.get(id),
+        getByAuthorizationFlow: (id) => repository.getByAuthorizationFlow(id),
+        list: (key) => repository.list(key),
+        installAuthorizedMaterial: async (input) =>
+          failInstall ? { status: 'changed' } : repository.installAuthorizedMaterial(input),
+        enqueueRevocation: (input) => repository.scheduleRevocation(input),
+        ownsRevocation: (input) => repository.ownsRevocation(input),
+        abandonPendingAuthorization: (input) => repository.abandonPendingAuthorization(input),
+      },
+      flowReceipts: receipts,
+      stageRevocationArtifact: (input) => new RevocationArtifactStager(secretsOf).stage(input),
+      connectionService,
+      credentials: secretsOf,
+      plugin,
+      transport: { authority, revoke: async () => {} },
+      lease: new ConnectionAuthorizationLease(),
+    })
+  const grantOf = (workspace: string, accessToken: string) => ({
+    configuration: {
+      version: 1 as const,
+      workspaceId: workspace,
+      workspaceName: workspace,
+      workspaceIcon: null,
+      botId: `bot-${workspace}`,
     },
-    flowReceipts: {} as never, // Only for flows of the hosted broker.
-    stageRevocationArtifact: (input) => new RevocationArtifactStager(secretsOf).stage(input),
-    connectionService,
-    credentials: secretsOf,
-    plugin,
-    transport: { authority: 'local', revoke: async () => {} },
-    lease: new ConnectionAuthorizationLease(),
+    credential: { version: 1 as const, accessToken, refreshToken: null, expiresAt: null, tokenRevision: 1 },
+    displayName: workspace,
   })
   async function install(
     workspace: string,
@@ -157,22 +179,12 @@ function harness() {
   ) {
     const { target } = options
     failInstall = options.fails ?? false
-    await authorizer.install({
+    await authorizerFor('local').install({
       userId,
       exchange: async () => {
         const accessToken = provider.authorize(workspace)
         await options.afterExchange?.()
-        return {
-          configuration: {
-            version: 1,
-            workspaceId: workspace,
-            workspaceName: workspace,
-            workspaceIcon: null,
-            botId: `bot-${workspace}`,
-          },
-          credential: { version: 1, accessToken, refreshToken: null, expiresAt: null, tokenRevision: 1 },
-          displayName: workspace,
-        }
+        return grantOf(workspace, accessToken)
       },
       intent: {
         stateHash: 'hash',
@@ -192,6 +204,42 @@ function harness() {
       } satisfies OAuthStateRecord,
     })
   }
+  /** What Core stores when a person sets off to the provider through the hosted broker. */
+  async function startHosted(): Promise<string> {
+    const localFlowId = crypto.randomUUID()
+    await states.create({
+      stateHash: new Bun.CryptoHasher('sha256').update(localFlowId).digest('hex'),
+      localFlowId,
+      authority: 'platform_broker',
+      providerKey: PROVIDER,
+      userId,
+      intent: 'connect',
+      connectionId: null,
+      expectedMaterialRevision: null,
+      redirectUri: 'https://ficus.example/callback',
+      returnTo: '/settings/integrations',
+      expiresAt: new Date(Date.now() + 10 * 60_000),
+    })
+    return localFlowId
+  }
+  const handleHash = 'a'.repeat(64)
+  const claimHosted = (localFlowId: string) =>
+    states.claimByFlow({ localFlowId, providerKey: PROVIDER, userId, authority: 'platform_broker', handleHash })
+  /** The browser is back: Core redeems the token that the Platform got from the provider earlier. */
+  async function completeHosted(localFlowId: string, workspace: string, token: string) {
+    const intent = (await claimHosted(localFlowId))!
+    await authorizerFor('platform_broker').install({ userId, intent, exchange: async () => grantOf(workspace, token) })
+    expect(await states.finishByFlow({ localFlowId, handleHash })).toBe(true)
+  }
+  /** A hosted account that was connected and removed again, so its grant waits to be revoked. */
+  async function removedHostedAccount(workspace: string): Promise<string> {
+    const token = provider.authorize(workspace)
+    await completeHosted(await startHosted(), workspace, token)
+    await connectionService.remove((await accounts())[0]!.id)
+    expect(await jobs()).toMatchObject([{ clientAuthority: 'platform_broker' }])
+    return token
+  }
+
   /** Works through this file's due jobs. */
   async function revokeRetired() {
     const refs = (await jobs()).map((job) => job.credentialRef)
@@ -199,6 +247,7 @@ function harness() {
       repository: new DbIntegrationRevocationRepository(refs),
       credentials: secretsOf,
       connections: repository,
+      hasOpenBrokerAuthorization: (key) => states.hasOpenBrokerAuthorization(key),
       lease: new ConnectionAuthorizationLease(),
       resolvePlugin: () => plugin as never,
       revocationTransports: {
@@ -210,11 +259,32 @@ function harness() {
       // Drain.
     }
   }
-  return { provider, connectionService, install, revokeRetired }
+  return {
+    provider,
+    connectionService,
+    receipts,
+    install,
+    startHosted,
+    claimHosted,
+    completeHosted,
+    removedHostedAccount,
+    revokeRetired,
+  }
 }
 
 const jobs = () =>
   db.select().from(integrationRevocationJobs).where(eq(integrationRevocationJobs.providerKey, PROVIDER))
+
+/** Lets waiting jobs run now instead of after their delay. */
+const makeDue = () =>
+  db
+    .update(integrationRevocationJobs)
+    .set({ nextAttemptAt: new Date(0) })
+    .where(eq(integrationRevocationJobs.providerKey, PROVIDER))
+
+const past = new Date(Date.now() - 60_000)
+const setState = (localFlowId: string, values: { expiresAt?: Date; recoveryExpiresAt?: Date }) =>
+  db.update(integrationOauthStates).set(values).where(eq(integrationOauthStates.localFlowId, localFlowId))
 
 async function accounts() {
   const rows = await db
@@ -355,7 +425,7 @@ test('connecting again before a queued revocation runs keeps the new account con
   expect(provider.isValid((await accounts())[0]!.token)).toBe(true)
 })
 
-test('a revocation waits for a connect that already received the token', async () => {
+test('self-hosted: a revocation waits for a connect that already received the token', async () => {
   const { provider, install, revokeRetired, connectionService } = harness()
   await install('w1')
   await connectionService.remove((await accounts())[0]!.id)
@@ -375,7 +445,7 @@ test('a revocation waits for a connect that already received the token', async (
   expect(provider.isValid((await accounts())[0]!.token)).toBe(true)
 })
 
-test('a connect waits for a revocation that is on its way, and gets a new token', async () => {
+test('self-hosted: a connect waits for a revocation that is on its way, and gets a new token', async () => {
   const { provider, install, revokeRetired, connectionService } = harness()
   await install('w1')
   const [old] = await accounts()
@@ -404,3 +474,59 @@ test('a connect waits for a revocation that is on its way, and gets a new token'
   expect(account!.token).not.toBe(old!.token)
   expect(provider.isValid(account!.token)).toBe(true)
 })
+
+test('hosted: a token that the Platform already received is not revoked before Core redeems it', async () => {
+  const h = harness()
+  const old = await h.removedHostedAccount('w1')
+  const flow = await h.startHosted()
+  // The Platform exchanges the code now, before any install in Core takes the lease.
+  const token = h.provider.authorize('w1')
+  expect(token).toBe(old)
+
+  await h.revokeRetired()
+  expect(h.provider.revoked).toEqual([])
+  expect(await jobs()).toMatchObject([{ lastErrorCode: 'authorization_in_progress', attempts: 0 }])
+
+  await h.completeHosted(flow, 'w1', token)
+  await makeDue()
+  await h.revokeRetired()
+  const [account] = await accounts()
+  expect(account).toMatchObject({ token, enabled: true })
+  expect(h.provider.revoked).toEqual([])
+  expect(h.provider.isValid(token)).toBe(true)
+  expect(await jobs()).toEqual([])
+  expect(await skipReasons(account!.id)).toEqual(['token_in_use'])
+})
+
+test('hosted: an abandoned authorization holds the revocation up only until it expires', async () => {
+  const h = harness()
+  const old = await h.removedHostedAccount('w1')
+  const flow = await h.startHosted()
+  await h.revokeRetired()
+  expect(h.provider.revoked).toEqual([])
+
+  await setState(flow, { expiresAt: past })
+  await makeDue()
+  await h.revokeRetired()
+  expect(h.provider.revoked).toEqual([old])
+  expect(await jobs()).toEqual([])
+})
+
+test.each(['its recovery period ends', 'it fails for good'])(
+  'hosted: a claimed authorization that can still be retried holds the revocation up until %s',
+  async (ending) => {
+    const h = harness()
+    const old = await h.removedHostedAccount('w1')
+    const flow = await h.startHosted()
+    await h.claimHosted(flow)
+    await setState(flow, { expiresAt: past })
+    await h.revokeRetired()
+    expect(h.provider.revoked).toEqual([])
+
+    if (ending === 'it fails for good') await h.receipts.markTerminal(flow, 'completion_not_found')
+    else await setState(flow, { recoveryExpiresAt: past })
+    await makeDue()
+    await h.revokeRetired()
+    expect(h.provider.revoked).toEqual([old])
+  }
+)
