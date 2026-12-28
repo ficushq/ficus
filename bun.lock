@@ -135,7 +135,7 @@
         "@fontsource-variable/instrument-sans": "^6.0.0",
         "@fontsource-variable/jetbrains-mono": "^6.0.0",
         "@fontsource-variable/nunito": "^6.0.0",
-        "@fontsource-variable/shantell-sans": "^5.3.1",
+        "@fontsource-variable/shantell-sans": "^6.0.0",
         "@tanstack/react-query": "^5.108.10",
         "clsx": "^2.1.1",
         "react": "^19.3.1",
@@ -775,7 +775,7 @@
 
     "@fontsource-variable/nunito": ["@fontsource-variable/nunito@6.0.0", "", {}, "sha512-qByJzvwLcMfSxFI0w32xCHpchUTwcvzn2eKBpR7zz33fpDF6VX828xUqrl7JS0dA+IOEKbXHlmZM9Rszb5kpkg=="],
 
-    "@fontsource-variable/shantell-sans": ["@fontsource-variable/shantell-sans@5.3.1", "", {}, "sha512-Ex9nuKuoMfckWivJBjgZZHFg+EcFx5NlbWmhvFRGv4JCmggI2s5NpG+yDrrb5Xo1cNytY472zU8d0brZl0ZY8w=="],
+    "@fontsource-variable/shantell-sans": ["@fontsource-variable/shantell-sans@6.0.0", "", {}, "sha512-IgDxpAsfREYspL0Z5Wy1H4wmcZisK4LI825bLfuqROPoRf6OYT02i/vbHMkDf/8lMkzW88a7bH0UzW7ymIsTww=="],
 
     "@google-cloud/text-to-speech": ["@google-cloud/text-to-speech@7.3.1", "", { "dependencies": { "google-gax": "^6.18.1" } }, "sha512-ktpkepz4FexgfH5YxP829RoBDMfroKTSU5BnXxOAh3Xn9uR37v5CWyAxCx9mzA5sdHrxskJFWuAwrd/b0h8Q3w=="],
 
