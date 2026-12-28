@@ -130,7 +130,7 @@
         "@ficus/client-core": "workspace:*",
         "@ficus/client-react": "workspace:*",
         "@ficus/shared": "workspace:*",
-        "@fontsource-variable/fraunces": "^5.3.2",
+        "@fontsource-variable/fraunces": "^6.0.0",
         "@fontsource-variable/fredoka": "^5.3.1",
         "@fontsource-variable/instrument-sans": "^6.0.0",
         "@fontsource-variable/jetbrains-mono": "^5.3.1",
@@ -765,7 +765,7 @@
 
     "@ficus/shared": ["@ficus/shared@workspace:packages/shared"],
 
-    "@fontsource-variable/fraunces": ["@fontsource-variable/fraunces@5.3.2", "", {}, "sha512-OGyiJOTaae2Wf6PO26LGuXTAgZTV11gb0vqs+F6xpmk5OkUvnCArlIT//2yV78XgYGvrgDPUJzC4Gq9jdso7DQ=="],
+    "@fontsource-variable/fraunces": ["@fontsource-variable/fraunces@6.0.0", "", {}, "sha512-rjSW1m6lFOsvMnp1QvqaC6vjdaAMPCfmTO5SYgRiHQzI4pDytOBH5SrxdoU7nO+Pm/MUlVyLZv4geeRPJtZdqw=="],
 
     "@fontsource-variable/fredoka": ["@fontsource-variable/fredoka@5.3.1", "", {}, "sha512-3LRAz0YVjTw/B4oa9T3J0uN/cuEbrGYXEeWHRvAkqLuhYwgAnLRJA7aeTBC0K2VezY+wXSfYRbhgVLVvJtbr9w=="],
 
