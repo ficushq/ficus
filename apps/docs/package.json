@@ -17,10 +17,10 @@
     "build:embedded": "ASTRO_TELEMETRY_DISABLED=1 FICUS_DOCS_EMBEDDED=1 astro build && bun scripts/check-links.ts --embedded && bun scripts/check-embedded-base.ts"
   },
   "dependencies": {
-    "@astrojs/starlight": "0.43.3",
+    "@astrojs/starlight": "0.43.4",
     "@astrojs/markdown-remark": "7.4.0",
-    "astro": "7.5.2",
-    "js-yaml": "5.6.0"
+    "astro": "7.5.3",
+    "js-yaml": "5.6.1"
   },
   "devDependencies": {
     "@astrojs/check": "0.9.12",
