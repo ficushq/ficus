@@ -1,9 +1,9 @@
 {
-  "version": "1.11.0",
-  "ref": "968e93846beaa5c881d32ed95dd8b7be072e323f",
+  "version": "1.12.0",
+  "ref": "145f6b3a1f9239e82e587ad60a17290227ae1b55",
   "tarballSha1": {
-    "pi-coding-agent": "12922e5f21489b7a92766b3d0f691b29053f5e33",
-    "pi-ai": "3484f11996f4015496bfbe18bc54d66e3c0c1db2",
-    "pi-agent-core": "7a5a2b2d183c569876f64a46b36d70911f30aedb"
+    "pi-coding-agent": "5a23b5234b5053655486e445f0d1138980d54c5a",
+    "pi-ai": "9d4ccc359d0bad46fd1be2a43765de5ff2cd9000",
+    "pi-agent-core": "3275221669b99acba83cbf83f4eb9b119586f003"
   }
 }
