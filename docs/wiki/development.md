@@ -15,7 +15,7 @@ Use Node.js 24 LTS (minimum 22.19.0) for Node-based build tools, including Astro
 
 Beyond what setup installs, developing ficus wants:
 
-- [Bun](https://bun.sh) — the runtime and package manager (`curl -fsSL https://bun.sh/install | bash`). The pinned version is in `.bun-version`; `bun upgrade` if preflight complains.
+- [Bun](https://bun.sh) — the runtime and package manager (`curl -fsSL https://bun.sh/install | bash`). The pinned version is in `.bun-version`; `bun upgrade` if preflight complains. To change the pin, see [Pin and delivery contract](machines/host-bun-convergence.md#pin-and-delivery-contract): the Bun types move together with it.
 - [Docker](https://docs.docker.com/get-docker/) — for the PostgreSQL containers, the `docker-socket`/`docker-sysbox` runtimes, and k3d.
 - [GitHub CLI](https://cli.github.com/) — `gh auth login`, used by the git identity and signing setup below and by agents' GitHub flows.
 - [Pi Coding Agent](https://github.com/badlogic/pi-mono/tree/main/packages/coding-agent) — optional on the host; agents can also use provider credentials configured in the UI.

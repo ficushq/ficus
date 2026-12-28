@@ -14,6 +14,13 @@ keeps an equal literal, enforced by `host-bun.test.ts`: bootstrap is streamed
 without a checkout and shipped verbatim in immutable release `machine/` assets,
 so reading a relative `.bun-version` on the destination is not portable.
 
+The Bun types move together with the runtime. When the minor version of
+`.bun-version` changes, raise the `~` range of `@types/bun` in `apps/cli`,
+`apps/core`, `apps/docs` and `packages/sandbox-server` to it and run
+`bun install` in the same change. Dependabot only proposes patch updates of these
+types, and `.github/bun-version-gate.test.ts` fails while `bun.lock` resolves
+another minor version than `.bun-version`.
+
 The host stable executable is `/opt/ficus/bin/bun`, linked to
 `/opt/ficus/bun/bin/bun`. Both the installed CLI wrapper and box server units use
 it. Normal machine bootstrap hash drift delivers the effective release scripts;

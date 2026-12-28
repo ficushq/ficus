@@ -51,6 +51,13 @@ updates:
         update-types: ["minor", "patch"]
         # Pi and ntn updates always go to their groups above, never the catch-all.
         exclude-patterns: ["@earendil-works/*", "ntn"]
+    # The types must describe the Bun that runs. Types 1.5 on Bun 1.4.2 declare
+    # APIs that are undefined at runtime (Promise.allKeyed). Patch updates still
+    # arrive. A new minor version is raised by hand together with .bun-version;
+    # .github/bun-version-gate.test.ts fails if the two disagree.
+    ignore:
+      - dependency-name: "@types/bun"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     labels: ["dependencies"]
   - package-ecosystem: "github-actions"
     directory: "/"
