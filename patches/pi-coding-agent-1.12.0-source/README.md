@@ -1,4 +1,12 @@
-# Ficus's Pi 1.11.0 patch sources
+# Ficus's Pi 1.12.0 patch sources
+
+Upstream release: `earendil-works/pi` at `145f6b3a1f9239e82e587ad60a17290227ae1b55` (`v1.12.0`).
+
+The upgrade from 1.11.0 (`968e93846beaa5c881d32ed95dd8b7be072e323f`) preserved the signed lines of all 11 source overlay deltas and the published pi-ai patch. No upstream replacement or patch removal was accepted by the command.
+
+## Previous port evidence
+
+### Ficus's Pi 1.11.0 patch sources
 
 Upstream release: `earendil-works/pi` at `968e93846beaa5c881d32ed95dd8b7be072e323f` (`v1.11.0`).
 
