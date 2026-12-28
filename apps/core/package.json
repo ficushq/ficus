@@ -71,7 +71,7 @@
   },
   "devDependencies": {
     "@types/archiver": "^8.0.0",
-    "@types/bun": "^1.4.5",
+    "@types/bun": "~1.4.5",
     "@types/jsdom": "^30.0.0",
     "@types/micromatch": "^4.0.10",
     "@types/turndown": "^5.0.5",

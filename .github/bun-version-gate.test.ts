@@ -102,6 +102,35 @@ export function collectSetupScriptPins(): SetupBunPin[] {
   return pins
 }
 
+// @types/bun describes one Bun minor version. Newer types than the runtime
+// declare APIs that are undefined when called (types 1.5 on Bun 1.4 offered
+// Promise.allKeyed), and the typecheck cannot see it. The lockfile decides what
+// is installed, so the gate reads every resolved copy there, nested ones too.
+const BUN_TYPE_PACKAGES = ['@types/bun', 'bun-types']
+
+function collectBunTypes(lockfile: string): { name: string; version: string }[] {
+  return [...lockfile.matchAll(/^\s*"[^"]+": \["(@types\/bun|bun-types)@([^"]+)"/gm)].map((match) => ({
+    name: match[1],
+    version: match[2],
+  }))
+}
+
+function validateBunTypes(bunVersion: string, types: { name: string; version: string }[]): string[] {
+  const minor = (version: string) => version.split('.').slice(0, 2).join('.')
+  const missing = BUN_TYPE_PACKAGES.filter((name) => !types.some((entry) => entry.name === name))
+  return [
+    // A missing package means the lockfile format changed and the gate went blind.
+    ...missing.map((name) => `${name} not found in bun.lock — the gate cannot vacuously pass`),
+    ...types
+      .filter((entry) => minor(entry.version) !== minor(bunVersion))
+      .map(
+        (entry) =>
+          `bun.lock resolves ${entry.name} ${entry.version}, but .bun-version is ${bunVersion} — ` +
+          'keep them on the same minor version'
+      ),
+  ]
+}
+
 function bareBunTestPaths(command: string): string[] {
   const matches = command.matchAll(/(?:^|[;&|]\s*)bun\s+test\s+((?:apps|packages|\.github)\/\S+)/gm)
   return [...matches].map((match) => match[1])
@@ -176,6 +205,39 @@ describe('bun version pin', () => {
     expect(validateBunVersionAlignment('1.3.8', [])).toEqual([
       'no oven-sh/setup-bun pins found — the gate cannot vacuously pass',
     ])
+  })
+})
+
+describe('bun types', () => {
+  const lock = (types: string, nested = types) =>
+    [
+      `    "@types/bun": ["@types/bun@${types}", "", { "dependencies": { "bun-types": "${types}" } }, "sha512-x"],`,
+      `    "bun-types": ["bun-types@${types}", "", {}, "sha512-x"],`,
+      `    "@ficus/docs/@types/bun": ["@types/bun@${nested}", "", {}, "sha512-x"],`,
+    ].join('\n')
+
+  test('the installed types share the minor version of .bun-version', () => {
+    const lockfile = readFileSync(join(repoRoot, 'bun.lock'), 'utf8')
+    expect(validateBunTypes(readBunVersion(), collectBunTypes(lockfile))).toEqual([])
+  })
+
+  test('accepts another patch version of the same minor', () => {
+    expect(validateBunTypes('1.4.2', collectBunTypes(lock('1.4.5')))).toEqual([])
+  })
+
+  test('flags types ahead of the runtime and types left behind by it', () => {
+    expect(validateBunTypes('1.4.2', collectBunTypes(lock('1.5.0')))).toHaveLength(3)
+    expect(validateBunTypes('1.5.0', collectBunTypes(lock('1.4.5')))).toHaveLength(3)
+  })
+
+  test('flags a nested copy that differs from the top-level one', () => {
+    const errors = validateBunTypes('1.4.2', collectBunTypes(lock('1.4.5', '1.5.0')))
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toContain('@types/bun 1.5.0')
+  })
+
+  test('fails closed when the lockfile lists no Bun types', () => {
+    expect(validateBunTypes('1.4.2', collectBunTypes(''))).toHaveLength(2)
   })
 })
 
