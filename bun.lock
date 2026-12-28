@@ -182,7 +182,7 @@
         "react-markdown": "^10.1.0",
         "react-router": "^8.5.5",
         "react-syntax-highlighter": "^16.1.2",
-        "react-vega": "^8.0.0",
+        "react-vega": "^8.1.0",
         "remark-frontmatter": "^5.0.0",
         "remark-gfm": "^4.0.1",
         "three": "^0.187.0",
@@ -2693,7 +2693,7 @@
 
     "react-syntax-highlighter": ["react-syntax-highlighter@16.1.2", "", { "dependencies": { "@babel/runtime": "^7.28.4", "highlight.js": "^10.4.1", "highlightjs-vue": "^1.0.0", "lowlight": "^1.17.0", "prismjs": "^1.30.0", "refractor": "^5.0.0" }, "peerDependencies": { "react": ">= 0.14.0" } }, "sha512-4dM0+mYtfnhgwYWAvFx56fgyjIYk2yFopfiICFvMDhRfeSGRNd+ngFALdPD9q7llyGAmiE6pzOSOwI8Lf9ca1w=="],
 
-    "react-vega": ["react-vega@8.0.0", "", { "dependencies": { "fast-deep-equal": "^3.1.3" }, "peerDependencies": { "react": "^17 || ^18 || ^19", "react-dom": "^17 || ^18 || ^19", "vega-embed": "^7" } }, "sha512-euye4Gec2ScnUK1zbSA2tzZXUwBmbba8bfbzaRVhdEJTGQfaD78bSgqrccrl9b2fKZS1TZXR0NADEHVe6nxvBg=="],
+    "react-vega": ["react-vega@8.1.0", "", { "dependencies": { "fast-deep-equal": "^3.1.3" }, "peerDependencies": { "react": "^17 || ^18 || ^19", "react-dom": "^17 || ^18 || ^19", "vega-embed": "^7 || ^8" } }, "sha512-HEYlVKZeyu1qIfk+LAVrmFnBaHVo8K0fwDMKAhypfIeL5oTV/6OXfd1h1Hmz/Ma8ICsSSlQuSZmKvGfPYaURTw=="],
 
     "readable-stream": ["readable-stream@4.7.0", "", { "dependencies": { "abort-controller": "^3.0.0", "buffer": "^6.0.3", "events": "^3.3.0", "process": "^0.11.10", "string_decoder": "^1.3.0" } }, "sha512-oIGGmcpTLwPga8Bn6/Z75SVaH1z5dUut2ibSyAMVhmUggWpmDn2dapB0n7f8nwaSiRtepAsfJyfXIO5DCVAODg=="],
 
