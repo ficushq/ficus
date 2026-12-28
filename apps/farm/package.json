@@ -17,7 +17,7 @@
     "@ficus/client-react": "workspace:*",
     "@ficus/shared": "workspace:*",
     "@fontsource-variable/fraunces": "^6.0.0",
-    "@fontsource-variable/fredoka": "^5.3.1",
+    "@fontsource-variable/fredoka": "^6.0.0",
     "@fontsource-variable/instrument-sans": "^6.0.0",
     "@fontsource-variable/jetbrains-mono": "^6.0.0",
     "@fontsource-variable/nunito": "^5.3.1",

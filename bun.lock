@@ -131,7 +131,7 @@
         "@ficus/client-react": "workspace:*",
         "@ficus/shared": "workspace:*",
         "@fontsource-variable/fraunces": "^6.0.0",
-        "@fontsource-variable/fredoka": "^5.3.1",
+        "@fontsource-variable/fredoka": "^6.0.0",
         "@fontsource-variable/instrument-sans": "^6.0.0",
         "@fontsource-variable/jetbrains-mono": "^6.0.0",
         "@fontsource-variable/nunito": "^5.3.1",
@@ -767,7 +767,7 @@
 
     "@fontsource-variable/fraunces": ["@fontsource-variable/fraunces@6.0.0", "", {}, "sha512-rjSW1m6lFOsvMnp1QvqaC6vjdaAMPCfmTO5SYgRiHQzI4pDytOBH5SrxdoU7nO+Pm/MUlVyLZv4geeRPJtZdqw=="],
 
-    "@fontsource-variable/fredoka": ["@fontsource-variable/fredoka@5.3.1", "", {}, "sha512-3LRAz0YVjTw/B4oa9T3J0uN/cuEbrGYXEeWHRvAkqLuhYwgAnLRJA7aeTBC0K2VezY+wXSfYRbhgVLVvJtbr9w=="],
+    "@fontsource-variable/fredoka": ["@fontsource-variable/fredoka@6.0.0", "", {}, "sha512-QZaWCyfSs/bl+kb+txg5sSknBKN5kvmN/HOI4qBuzEBt+dLiaZa8pcNzpk6UB1KMCADozGAEHWBFidGniuFmIA=="],
 
     "@fontsource-variable/instrument-sans": ["@fontsource-variable/instrument-sans@6.0.0", "", {}, "sha512-UJWJYFz3JCywONO20dGkJZKIUUgQqQ0RmjMrI57pbz+YbujPUWU1bwyvLo+/mNy/e0Hi6H7qJwVdtkD0zrQn2A=="],
 
