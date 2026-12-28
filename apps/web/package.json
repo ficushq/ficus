@@ -45,7 +45,7 @@
     "three-spritetext": "^1.9.5",
     "unist-util-visit": "^5.2.0",
     "vega": "^6.4.3",
-    "vega-embed": "^7.5.0",
+    "vega-embed": "^8.0.0",
     "vega-lite": "^6.5.0",
     "zod": "^4.6.7"
   },
