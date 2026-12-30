@@ -6,20 +6,21 @@ import { notifyManager, QueryClient, QueryClientProvider } from '@tanstack/react
 import { acquireDomHarness } from '../../test/domHarness'
 import { untilSettled } from '../../test/untilRendered'
 import { queryKeys } from '../../queryKeys'
-import type { DeviceSummary } from '../../api/devices'
+import type { DeviceAuthorizationPreview, DeviceSummary } from '../../api/devices'
 import { StreamRingSection } from './StreamRingSection'
 import { DevicesSection } from './DevicesSection'
-import { deviceApprovalErrorMessage, devicePlatformLabel } from './deviceAuthorizationApprovalLogic'
+import { deviceApprovalErrorMessage, devicePlatformLabel, inspectedPlatform } from './deviceAuthorizationApprovalLogic'
 import { DeviceAuthorizationApproval } from './DeviceAuthorizationApproval'
 
 describe('Paired Devices platform labels', () => {
   it('renders known platforms and safely falls back for unknown values', () => {
-    expect(['ios', 'android', 'cli', 'desktop', 'paper', 'future'].map(devicePlatformLabel)).toEqual([
+    expect(['ios', 'android', 'cli', 'desktop', 'paper', 'pi-roam', 'future'].map(devicePlatformLabel)).toEqual([
       'iOS',
       'Android',
       'Ficus CLI',
       'Ficus Desktop',
       'Ficus Paper',
+      'Pi Roam',
       'Device',
     ])
   })
@@ -35,6 +36,12 @@ describe('Paired Devices platform labels', () => {
   it('phrases a Ficus Paper approval failure for a device with no command line', () => {
     expect(deviceApprovalErrorMessage(new Error(), 'paper')).toBe(
       'Approval failed because this request is expired or already used. Scan the new code on the device.'
+    )
+  })
+
+  it('sends a failed Pi Roam approval back to Pi Roam, not the CLI', () => {
+    expect(deviceApprovalErrorMessage(new Error(), 'pi-roam')).toBe(
+      'Approval failed because this request is expired or already used. Start pairing again from Pi Roam.'
     )
   })
 })
@@ -59,11 +66,39 @@ describe('DeviceAuthorizationApproval heading by platform', () => {
     expect(html).toContain('Approve Ficus Paper pairing')
   })
 
+  it('asks to approve Pi Roam for a Pi Roam pairing request', () => {
+    const html = renderToStaticMarkup(
+      <DeviceAuthorizationApproval preview={{ name: 'Pi Roam', platform: 'pi-roam', expiresAt }} onApprove={() => {}} />
+    )
+    expect(html).toContain('Approve Pi Roam pairing')
+    expect(html).not.toContain('Ficus CLI')
+  })
+
   it('renders the Ficus CLI heading for a cli pairing request', () => {
     const html = renderToStaticMarkup(
       <DeviceAuthorizationApproval preview={{ name: 'atlas', platform: 'cli', expiresAt }} onApprove={() => {}} />
     )
     expect(html).toContain('Approve Ficus CLI login')
+  })
+
+  it('names no client while the request loads or when it expired before it could be inspected', () => {
+    for (const state of [{ isLoading: true }, { invalid: true }]) {
+      const html = renderToStaticMarkup(<DeviceAuthorizationApproval {...state} onApprove={() => {}} />)
+      expect(html).toContain('Approve device pairing')
+      expect(html).not.toContain('Ficus CLI')
+    }
+    const message = deviceApprovalErrorMessage(new Error(), inspectedPlatform(undefined))
+    expect(message).toContain('Start pairing again from the device or app you want to connect.')
+    expect(message).not.toContain('ficus auth login')
+  })
+
+  it('keeps the CLI wording for an inspected request that carries no platform', () => {
+    const { platform: _platform, ...preview } = { name: 'atlas', platform: 'cli' as const, expiresAt }
+    const html = renderToStaticMarkup(
+      <DeviceAuthorizationApproval preview={preview as DeviceAuthorizationPreview} onApprove={() => {}} />
+    )
+    expect(html).toContain('Approve Ficus CLI login')
+    expect(deviceApprovalErrorMessage(new Error(), inspectedPlatform(preview))).toContain('ficus auth login')
   })
 })
 
@@ -148,7 +183,7 @@ describe('approving a device pairing keeps the user signed in', () => {
   // The reported bug: after Approve, invalidating every devices query refetched the
   // approval preview, POST /auth/device/inspect answered 401 for the now-spent code,
   // and the global 401 interceptor signed a valid session out to the passkey screen.
-  for (const platform of ['cli', 'desktop', 'paper'] as const) {
+  for (const platform of ['cli', 'desktop', 'paper', 'pi-roam'] as const) {
     it(`stays signed in and lists the new ${platform} device after approval`, async () => {
       const dom = await acquireDomHarness({
         url: 'https://ficus.example.com/settings?section=devices#device_request=ABCD-EFGH',

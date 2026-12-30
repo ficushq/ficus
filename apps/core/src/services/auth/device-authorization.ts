@@ -19,7 +19,8 @@ export type DeviceTokenPollResult =
 
 // `paper` is the Ficus Paper e-paper device: it has no camera, so it pairs by showing a code
 // for a signed-in user to approve, the same way the CLI and Ficus Desktop do.
-export const DEVICE_AUTHORIZATION_PLATFORMS = ['cli', 'desktop', 'paper'] as const
+// `pi-roam` is the Pi Roam plugin, paired from Pi's server through the same flow.
+export const DEVICE_AUTHORIZATION_PLATFORMS = ['cli', 'desktop', 'paper', 'pi-roam'] as const
 export type DeviceAuthorizationPlatform = (typeof DEVICE_AUTHORIZATION_PLATFORMS)[number]
 export function isDeviceAuthorizationPlatform(value: unknown): value is DeviceAuthorizationPlatform {
   return DEVICE_AUTHORIZATION_PLATFORMS.includes(value as DeviceAuthorizationPlatform)
@@ -28,6 +29,7 @@ const DEFAULT_NAMES: Record<DeviceAuthorizationPlatform, string> = {
   cli: 'Ficus CLI',
   desktop: 'Ficus Desktop',
   paper: 'Ficus Paper',
+  'pi-roam': 'Pi Roam',
 }
 
 export async function createDeviceAuthorization(input: { name: string; platform?: DeviceAuthorizationPlatform }) {

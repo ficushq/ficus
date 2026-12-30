@@ -38,7 +38,7 @@ In passkey mode, Account shows the user profile and controls to add, rename, or 
 
 ### Paired Devices and Sessions
 
-**Paired Devices** lists mobile and CLI devices and supports individual revocation. **Sessions** lists active browser sessions and can revoke one or all sessions.
+**Paired Devices** lists paired clients (mobile, CLI, Ficus Desktop, Ficus Paper and Pi Roam) and supports individual revocation. **Sessions** lists active browser sessions and can revoke one or all sessions.
 
 ### Help & feedback
 
