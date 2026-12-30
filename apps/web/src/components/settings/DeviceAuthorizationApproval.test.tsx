@@ -46,7 +46,7 @@ describe('DeviceAuthorizationApproval', () => {
     }).catch((cause) => cause)
 
     expect(cleared).toBe(false)
-    const message = deviceApprovalErrorMessage(error)
+    const message = deviceApprovalErrorMessage(error, preview.platform)
     expect(message).toContain('expired or already used')
     expect(message).toContain('ficus auth login')
     expect(

@@ -6,10 +6,10 @@ import { notifyManager, QueryClient, QueryClientProvider } from '@tanstack/react
 import { acquireDomHarness } from '../../test/domHarness'
 import { untilSettled } from '../../test/untilRendered'
 import { queryKeys } from '../../queryKeys'
-import type { DeviceSummary } from '../../api/devices'
+import type { DeviceAuthorizationPreview, DeviceSummary } from '../../api/devices'
 import { StreamRingSection } from './StreamRingSection'
 import { DevicesSection } from './DevicesSection'
-import { deviceApprovalErrorMessage, devicePlatformLabel } from './deviceAuthorizationApprovalLogic'
+import { deviceApprovalErrorMessage, devicePlatformLabel, inspectedPlatform } from './deviceAuthorizationApprovalLogic'
 import { DeviceAuthorizationApproval } from './DeviceAuthorizationApproval'
 
 describe('Paired Devices platform labels', () => {
@@ -79,6 +79,26 @@ describe('DeviceAuthorizationApproval heading by platform', () => {
       <DeviceAuthorizationApproval preview={{ name: 'atlas', platform: 'cli', expiresAt }} onApprove={() => {}} />
     )
     expect(html).toContain('Approve Ficus CLI login')
+  })
+
+  it('names no client while the request loads or when it expired before it could be inspected', () => {
+    for (const state of [{ isLoading: true }, { invalid: true }]) {
+      const html = renderToStaticMarkup(<DeviceAuthorizationApproval {...state} onApprove={() => {}} />)
+      expect(html).toContain('Approve device pairing')
+      expect(html).not.toContain('Ficus CLI')
+    }
+    const message = deviceApprovalErrorMessage(new Error(), inspectedPlatform(undefined))
+    expect(message).toContain('Start pairing again from the device or app you want to connect.')
+    expect(message).not.toContain('ficus auth login')
+  })
+
+  it('keeps the CLI wording for an inspected request that carries no platform', () => {
+    const { platform: _platform, ...preview } = { name: 'atlas', platform: 'cli' as const, expiresAt }
+    const html = renderToStaticMarkup(
+      <DeviceAuthorizationApproval preview={preview as DeviceAuthorizationPreview} onApprove={() => {}} />
+    )
+    expect(html).toContain('Approve Ficus CLI login')
+    expect(deviceApprovalErrorMessage(new Error(), inspectedPlatform(preview))).toContain('ficus auth login')
   })
 })
 

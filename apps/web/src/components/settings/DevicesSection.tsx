@@ -14,6 +14,7 @@ import {
   approveDeviceRequest,
   deviceApprovalErrorMessage,
   devicePlatformLabel,
+  inspectedPlatform,
   parseDeviceRequest,
 } from './deviceAuthorizationApprovalLogic'
 
@@ -83,7 +84,7 @@ export function DevicesSection() {
             isSuccess={approveMutation.isSuccess}
             error={
               approveMutation.isError
-                ? deviceApprovalErrorMessage(approveMutation.error, authorization.data?.platform)
+                ? deviceApprovalErrorMessage(approveMutation.error, inspectedPlatform(authorization.data))
                 : null
             }
             onApprove={() => approveMutation.mutate()}
