@@ -2,6 +2,7 @@ import { afterAll, beforeEach, describe, expect, it } from 'bun:test'
 import { app } from '../index'
 import { authHeaders, cleanupTestRbac, createTestUser } from '../test-utils/rbac'
 import { deviceAuthorizationStartLimiter } from '../services/auth/device-auth-rate-limit'
+import { createPairingCode } from '../services/auth/pairing'
 import { attachPeerAddress } from '../lib/client-address'
 
 const prefix = 'device-auth-route'
@@ -250,4 +251,65 @@ describe('device authorization routes', () => {
       expect(((await start.json()) as { platform: string }).platform).toBe('paper')
     })
   })
+
+  it('pairs Pi Roam from start through approval to a pi-roam device token', async () => {
+    const user = await createTestUser({ prefix })
+    const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
+      app.request(`/api/auth/device/${path}`, {
+        method: 'POST',
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+    await withWebOrigin('https://ficus.example.test', async () => {
+      const start = await post('start', { platform: 'pi-roam' })
+      expect(start.status).toBe(200)
+      const grant = (await start.json()) as { deviceCode: string; verificationUri: string; platform: string }
+      expect(grant.platform).toBe('pi-roam')
+
+      const verificationCode = new URL(grant.verificationUri).hash.split('=')[1]
+      const inspect = await post('inspect', { verificationCode }, authHeaders(user.token))
+      expect(await inspect.json()).toMatchObject({ name: 'Pi Roam', platform: 'pi-roam' })
+      expect((await post('approve', { verificationCode }, authHeaders(user.token))).status).toBe(200)
+
+      const token = await post('token', { deviceCode: grant.deviceCode })
+      expect(token.status).toBe(200)
+      const minted = (await token.json()) as { token: string; deviceId: string }
+      const listed = await app.request('/api/auth/devices', { headers: authHeaders(minted.token) })
+      expect(await listed.json()).toContainEqual(
+        expect.objectContaining({ id: minted.deviceId, name: 'Pi Roam', platform: 'pi-roam' })
+      )
+      // Pairing alone registers no push destination.
+      const push = await app.request('/api/push/device', { headers: authHeaders(minted.token) })
+      expect(push.status).toBe(200)
+      expect(await push.json()).toEqual([])
+    })
+  })
+})
+
+describe('pairing code claim platforms', () => {
+  afterAll(() => cleanupTestRbac(prefix))
+
+  for (const [sent, platform, name] of [
+    ['ios', 'ios', 'iOS device'],
+    ['android', 'android', 'Android device'],
+    ['cli', 'cli', 'Ficus CLI'],
+    ['pi-roam', 'pi-roam', 'Pi Roam'],
+    // Unknown and missing values keep registering as iOS, as older apps expect.
+    ['toaster', 'ios', 'iOS device'],
+    [undefined, 'ios', 'iOS device'],
+  ] as const) {
+    it(`registers a claim sent as ${sent ?? 'no platform'} as ${platform}`, async () => {
+      const user = await createTestUser({ prefix })
+      const { code } = await createPairingCode(user.id)
+      const claim = await app.request('/api/auth/pair/claim', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ code, platform: sent }),
+      })
+      expect(claim.status).toBe(200)
+      const { token, deviceId } = (await claim.json()) as { token: string; deviceId: string }
+      const listed = await app.request('/api/auth/devices', { headers: authHeaders(token) })
+      expect(await listed.json()).toEqual([expect.objectContaining({ id: deviceId, name, platform })])
+    })
+  }
 })

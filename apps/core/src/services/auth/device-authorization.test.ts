@@ -122,6 +122,24 @@ describe('device authorization grants', () => {
     })
   })
 
+  test('a Pi Roam grant mints a pi-roam device token and defaults its name', async () => {
+    const user = await createTestUser({ prefix })
+    const grant = await createDeviceAuthorization({ name: '', platform: 'pi-roam' })
+    grantHashes.push(hash(grant.deviceCode))
+    expect(await inspectDeviceAuthorization(grant.verificationCode)).toMatchObject({
+      name: 'Pi Roam',
+      platform: 'pi-roam',
+    })
+    expect(await approveDeviceAuthorization(grant.verificationCode, user.id)).toBe(true)
+    const result = await exchangeDeviceAuthorization(grant.deviceCode)
+    expect(result.status).toBe('authorized')
+    const devices = await listDeviceTokens(user.id)
+    expect(devices.find((d) => d.id === (result as { deviceId: string }).deviceId)).toMatchObject({
+      name: 'Pi Roam',
+      platform: 'pi-roam',
+    })
+  })
+
   test('an unspecified platform stays a CLI grant', async () => {
     const grant = await createDeviceAuthorization({ name: '' })
     grantHashes.push(hash(grant.deviceCode))

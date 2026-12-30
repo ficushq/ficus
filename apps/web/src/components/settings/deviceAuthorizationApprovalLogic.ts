@@ -4,12 +4,14 @@ export function devicePlatformLabel(platform: string): string {
   if (platform === 'cli') return 'Ficus CLI'
   if (platform === 'desktop') return 'Ficus Desktop'
   if (platform === 'paper') return 'Ficus Paper'
+  if (platform === 'pi-roam') return 'Pi Roam'
   return 'Device'
 }
 
 export function deviceApprovalHeading(platform?: string): string {
   if (platform === 'desktop') return 'Approve Ficus Desktop sign-in'
   if (platform === 'paper') return 'Approve Ficus Paper pairing'
+  if (platform === 'pi-roam') return 'Approve Pi Roam pairing'
   return 'Approve Ficus CLI login'
 }
 
@@ -38,6 +40,8 @@ export function deviceApprovalErrorMessage(_error: unknown, platform?: string): 
       ? 'Start again from Ficus Desktop.'
       : platform === 'paper'
         ? 'Scan the new code on the device.'
-        : 'Run ficus auth login again to create a new request.'
+        : platform === 'pi-roam'
+          ? 'Start pairing again from Pi Roam.'
+          : 'Run ficus auth login again to create a new request.'
   return `Approval failed because this request is expired or already used. ${retry}`
 }
